@@ -599,6 +599,36 @@ def _normalize_cheats_settings(raw_cheats):
     return merged
 
 
+def _normalize_notifications_settings(raw_notifications):
+    defaults = (DEFAULT_SETTINGS.get('notifications', {}) or {}).get('telegram', {}) or {}
+    raw_telegram = {}
+    if isinstance(raw_notifications, dict) and isinstance(raw_notifications.get('telegram'), dict):
+        raw_telegram = raw_notifications.get('telegram')
+    merged = dict(defaults)
+    merged.update(raw_telegram)
+
+    merged['enabled'] = _coerce_bool(merged.get('enabled'), default=defaults.get('enabled', False))
+    merged['bot_token'] = str(merged.get('bot_token') or '').strip()
+    merged['chat_id'] = str(merged.get('chat_id') or '').strip()
+    template = merged.get('message_template')
+    if not isinstance(template, str) or not template.strip():
+        template = defaults.get('message_template', '')
+    merged['message_template'] = template
+
+    raw_types = merged.get('content_types')
+    if isinstance(raw_types, str):
+        raw_types = [part for part in raw_types.split(',')]
+    if not isinstance(raw_types, (list, tuple)):
+        raw_types = list(defaults.get('content_types') or [])
+    content_types = []
+    for item in raw_types:
+        value = str(item or '').strip().lower()
+        if value in NOTIFICATION_CONTENT_TYPES and value not in content_types:
+            content_types.append(value)
+    merged['content_types'] = content_types
+    return {'telegram': merged}
+
+
 def _validate_shop_public_key(public_key_pem):
     key_text = str(public_key_pem or '').strip()
     if not key_text:
@@ -783,6 +813,7 @@ def load_settings(force_reload=False):
         settings['shop'] = _normalize_shop_settings(settings.get('shop'))
         settings['cheats'] = _normalize_cheats_settings(settings.get('cheats'))
         settings['content_filter'] = _normalize_content_filter_settings(settings.get('content_filter'))
+        settings['notifications'] = _normalize_notifications_settings(settings.get('notifications'))
         settings['library']['conversion_staging_dir'] = _normalize_conversion_staging_dir(
             settings['library'].get('conversion_staging_dir')
         )
@@ -1030,6 +1061,27 @@ def set_content_filter_settings(data):
     settings.setdefault('content_filter', {})
     settings['content_filter'].update(data or {})
     settings['content_filter'] = _normalize_content_filter_settings(settings.get('content_filter'))
+    with open(CONFIG_FILE, 'w') as yaml_file:
+        yaml.dump(settings, yaml_file)
+    _invalidate_settings_cache()
+
+
+def set_telegram_notification_settings(data):
+    """Merge Telegram notification updates into settings.
+
+    An empty or missing ``bot_token`` keeps the stored token so the UI never has
+    to echo the secret back; pass ``clear_bot_token=True`` to remove it.
+    """
+    settings = load_settings(force_reload=True)
+    current = dict(((settings.get('notifications') or {}).get('telegram') or {}))
+    incoming = dict(data or {})
+    clear_token = bool(incoming.pop('clear_bot_token', False))
+    if not str(incoming.get('bot_token') or '').strip():
+        incoming.pop('bot_token', None)
+    current.update(incoming)
+    if clear_token:
+        current['bot_token'] = ''
+    settings['notifications'] = _normalize_notifications_settings({'telegram': current})
     with open(CONFIG_FILE, 'w') as yaml_file:
         yaml.dump(settings, yaml_file)
     _invalidate_settings_cache()

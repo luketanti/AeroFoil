@@ -180,8 +180,24 @@ DEFAULT_SETTINGS = {
         # that have no known rating (homebrew, unidentified files, or titles
         # missing from TitleDB). True = fail-closed (safest for child accounts).
         "block_unrated": True,
-    }
+    },
+    "notifications": {
+        "telegram": {
+            "enabled": False,
+            "bot_token": "",
+            "chat_id": "",
+            "message_template": (
+                "{username} started downloading {title_name} ({content_type} v{version})\n"
+                "File: {filename} ({size})"
+            ),
+            # Which content types trigger a notification: base, update, dlc.
+            "content_types": ["base", "update", "dlc"],
+        },
+    },
 }
+
+# Content types that can trigger download notifications.
+NOTIFICATION_CONTENT_TYPES = ('base', 'update', 'dlc')
 
 BUILTIN_TITLE_MANUAL_OVERRIDES = {
     "018FCC923D8D0000": {

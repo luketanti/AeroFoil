@@ -56,6 +56,7 @@ from urllib.parse import quote
 
 from app import discovery
 from app import compressed_stream
+from app import notifications
 
 from app.db import add_access_event, get_access_events
 
@@ -3312,8 +3313,91 @@ def _transfer_session_start(user, remote_addr, user_agent, title_id, file_id, fi
             remote_addr=remote_addr,
             user_agent=user_agent,
         )
+        _maybe_notify_download_started(
+            user=user,
+            remote_addr=remote_addr,
+            user_agent=user_agent,
+            title_id=title_id,
+            file_id=file_id,
+            filename=filename,
+            resp_status_code=resp_status_code,
+        )
 
     return key
+
+
+def _maybe_notify_download_started(user, remote_addr, user_agent, title_id, file_id, filename, resp_status_code=None):
+    """Queue a Telegram notification for a new download session, if configured.
+
+    Called once per transfer session, so sequential range requests for the same
+    file by the same client only notify once.
+    """
+    try:
+        if resp_status_code is not None and int(resp_status_code) >= 400:
+            return
+        config = notifications.get_telegram_config(app_settings)
+        if not notifications.is_telegram_configured(config):
+            return
+        rows = (
+            db.session.query(
+                Apps.app_type.label('app_type'),
+                Apps.app_id.label('app_id'),
+                Apps.app_version.label('app_version'),
+                Files.size.label('size'),
+            )
+            .select_from(Files)
+            .outerjoin(app_files, app_files.c.file_id == Files.id)
+            .outerjoin(Apps, Apps.id == app_files.c.app_id)
+            .filter(Files.id == file_id)
+            .all()
+        )
+        apps = [
+            {'app_type': row.app_type, 'app_id': row.app_id, 'app_version': row.app_version}
+            for row in rows
+            if row.app_type
+        ]
+        if not notifications.should_notify(config, apps):
+            return
+        primary = notifications.select_primary_app(apps, config.get('content_types')) or {}
+        content_type = notifications.content_type_from_app_type(primary.get('app_type'))
+        app_id = str(primary.get('app_id') or '').strip().upper() or None
+        size = next((row.size for row in rows if row.size is not None), None)
+
+        def _build_event():
+            title_name = None
+            dlc_name = None
+            try:
+                with app.app_context():
+                    with titles.titledb_session():
+                        if title_id:
+                            title_name = (titles.get_game_info(title_id) or {}).get('name')
+                        if content_type == 'dlc' and app_id:
+                            dlc_name = (titles.get_game_info(app_id) or {}).get('name')
+                # Unknown DLC IDs fall back to the base title (or "Unrecognized").
+                if dlc_name in (title_name, 'Unrecognized'):
+                    dlc_name = None
+            except Exception:
+                logger.debug('Could not resolve title names for download notification', exc_info=True)
+            return {
+                'username': user,
+                'title_name': title_name,
+                'title_id': title_id,
+                'app_id': app_id,
+                'dlc_name': dlc_name,
+                'content_type': content_type,
+                'version': primary.get('app_version'),
+                'filename': filename,
+                'size': size,
+                'remote_addr': remote_addr,
+                'user_agent': user_agent,
+            }
+
+        notifications.dispatch_download_notification(config, _build_event)
+    except Exception:
+        try:
+            logger.exception('Failed to queue download notification')
+        except Exception:
+            pass
 
 
 def _transfer_session_progress(key, bytes_sent):
@@ -4865,7 +4949,109 @@ def get_settings_api():
     settings.setdefault('downloads', {})
     settings['downloads']['client_capabilities'] = get_supported_download_clients()
     settings['metadata_source_status'] = metadata_sources.get_metadata_source_status()
+    # Never echo the Telegram bot token back to the browser.
+    telegram_settings = (settings.setdefault('notifications', {})).setdefault('telegram', {})
+    telegram_settings['bot_token_set'] = bool(telegram_settings.get('bot_token'))
+    telegram_settings['bot_token'] = ''
+    telegram_settings['template_variables'] = list(notifications.TEMPLATE_VARIABLES)
     return jsonify(settings)
+
+
+def _parse_telegram_settings_payload(data):
+    """Validate a Telegram settings payload. Returns ``(updates, errors)``."""
+    updates = {}
+    errors = []
+    if 'enabled' in data:
+        updates['enabled'] = bool(data.get('enabled'))
+    if 'bot_token' in data:
+        token = str(data.get('bot_token') or '').strip()
+        if token and not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token):
+            errors.append({'path': 'notifications/telegram/bot_token',
+                           'error': 'Bot token format looks invalid (expected <id>:<secret>).'})
+        updates['bot_token'] = token
+    if 'clear_bot_token' in data:
+        updates['clear_bot_token'] = bool(data.get('clear_bot_token'))
+    if 'chat_id' in data:
+        chat_id = str(data.get('chat_id') or '').strip()
+        if chat_id and not re.fullmatch(r'-?\d+|@[A-Za-z0-9_]{5,}', chat_id):
+            errors.append({'path': 'notifications/telegram/chat_id',
+                           'error': 'Chat ID must be a numeric ID or an @channel username.'})
+        updates['chat_id'] = chat_id
+    if 'message_template' in data:
+        template = data.get('message_template')
+        if not isinstance(template, str) or not template.strip():
+            errors.append({'path': 'notifications/telegram/message_template',
+                           'error': 'Message template cannot be empty.'})
+        elif len(template) > notifications.TELEGRAM_MAX_MESSAGE_LENGTH:
+            errors.append({'path': 'notifications/telegram/message_template',
+                           'error': 'Message template is too long.'})
+        else:
+            updates['message_template'] = template
+    if 'content_types' in data:
+        raw_types = data.get('content_types')
+        if not isinstance(raw_types, list):
+            errors.append({'path': 'notifications/telegram/content_types',
+                           'error': 'content_types must be a list.'})
+        else:
+            invalid = [t for t in raw_types if str(t or '').strip().lower() not in NOTIFICATION_CONTENT_TYPES]
+            if invalid:
+                errors.append({'path': 'notifications/telegram/content_types',
+                               'error': 'Unknown content types: ' + ', '.join(str(t) for t in invalid)})
+            else:
+                updates['content_types'] = [str(t).strip().lower() for t in raw_types]
+    return updates, errors
+
+
+@app.post('/api/settings/notifications/telegram')
+@access_required('admin')
+def set_telegram_notification_settings_api():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'errors': [{'path': 'notifications/telegram', 'error': 'Invalid payload.'}]}), 400
+    updates, errors = _parse_telegram_settings_payload(data)
+    if errors:
+        return jsonify({'success': False, 'errors': errors}), 400
+    set_telegram_notification_settings(updates)
+    reload_conf()
+    config = notifications.get_telegram_config(app_settings)
+    if config.get('enabled') and not (config.get('bot_token') and config.get('chat_id')):
+        return jsonify({'success': True, 'errors': [],
+                        'warning': 'Notifications are enabled but the bot token or chat ID is missing.',
+                        'bot_token_set': bool(config.get('bot_token'))})
+    return jsonify({'success': True, 'errors': [], 'bot_token_set': bool(config.get('bot_token'))})
+
+
+@app.post('/api/settings/notifications/telegram/test')
+@access_required('admin')
+def test_telegram_notification_api():
+    """Send a sample message using the form values (falls back to saved ones)."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+    updates, errors = _parse_telegram_settings_payload(data)
+    if errors:
+        return jsonify({'success': False, 'errors': errors}), 400
+    saved = notifications.get_telegram_config(app_settings)
+    bot_token = updates.get('bot_token') or saved.get('bot_token')
+    chat_id = updates.get('chat_id') or saved.get('chat_id')
+    template = updates.get('message_template') or saved.get('message_template')
+    sample_event = {
+        'username': _get_request_user() or 'admin',
+        'title_name': 'Example Title',
+        'title_id': '0100000000010000',
+        'app_id': '0100000000010000',
+        'content_type': 'base',
+        'version': '0',
+        'filename': 'Example Title [0100000000010000][v0].nsp',
+        'size': 1610612736,
+        'remote_addr': _effective_remote_addr(),
+        'user_agent': request.headers.get('User-Agent') or '',
+    }
+    text = notifications.render_template(template, notifications.build_template_values(sample_event))
+    ok, error = notifications.send_telegram_message(bot_token, chat_id, text)
+    if not ok:
+        return jsonify({'success': False, 'error': error}), 400
+    return jsonify({'success': True})
 
 @app.post('/api/settings/content-filter')
 @access_required('admin')

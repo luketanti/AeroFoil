@@ -349,6 +349,15 @@
                         <span class="settings-nav-subtitle">Title information and update versions</span>
                     </span>
                 </a>
+                <a class="nav-link" href="#" data-section="notifications">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true" style="vertical-align: -0.125em; margin-right: 0.5rem;">
+                        <path d="M8 16a2 2 0 0 0 2-2H6a2 2 0 0 0 2 2zM8 1.918l-.797.161A4.002 4.002 0 0 0 4 6c0 .628-.134 2.197-.459 3.742-.16.767-.376 1.566-.663 2.258h10.244c-.287-.692-.502-1.49-.663-2.258C12.134 8.197 12 6.628 12 6a4.002 4.002 0 0 0-3.203-3.92L8 1.917zM14.22 12c.223.447.481.801.78 1H1c.299-.199.557-.553.78-1C2.68 10.2 3 6.88 3 6c0-2.42 1.72-4.44 4.005-4.901a1 1 0 1 1 1.99 0A5.002 5.002 0 0 1 13 6c0 .88.32 4.2 1.22 6z"/>
+                    </svg>
+                    <span class="settings-nav-copy">
+                        <span class="settings-nav-title">Notifications</span>
+                        <span class="settings-nav-subtitle">Telegram alerts when files are downloaded</span>
+                    </span>
+                </a>
             </nav>
         </div>
         
@@ -682,6 +691,83 @@
                             </div>
                             <button type="button" id="submitMetadataSourcesBtn" class="btn btn-primary" onclick="submitMetadataSourcesSettings()">Save metadata sources</button>
                             <div id="metadataSourcesStatus" class="form-text" role="status" aria-live="polite"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Notifications Section -->
+                <div class="settings-section d-none" id="section-notifications" data-section="notifications">
+                    <div class="settings-section-header">
+                        <h3 class="mb-1">Notifications</h3>
+                        <div class="settings-section-subtitle">Send a Telegram message when someone starts downloading a file from the shop.</div>
+                    </div>
+                    <div class="settings-panel activity-section aerofoil-card">
+                        <div class="card-body">
+                            <div class="settings-panel-header">
+                                <h5 class="card-title">Telegram Bot</h5>
+                                <div class="text-muted small">Create a bot with <code>@BotFather</code>, add it to your chat or channel, then paste its token and the chat ID below.</div>
+                            </div>
+
+                            <div class="form-check form-switch mb-3">
+                                <input type="checkbox" class="form-check-input" id="telegramEnabledCheck">
+                                <label class="form-check-label" for="telegramEnabledCheck">Enable Telegram download notifications</label>
+                            </div>
+
+                            <div class="row g-3 mb-3">
+                                <div class="col-lg-7">
+                                    <label for="telegramBotTokenInput" class="form-label">Bot token</label>
+                                    <div class="input-group">
+                                        <input type="password" class="form-control font-monospace" id="telegramBotTokenInput"
+                                            autocomplete="off" aria-describedby="telegramBotTokenHelp" placeholder="123456789:ABC...">
+                                        <button type="button" class="btn btn-outline-secondary" id="telegramClearTokenBtn">Clear</button>
+                                    </div>
+                                    <div id="telegramBotTokenHelp" class="form-text">The saved token is never displayed. Leave blank to keep the current one.</div>
+                                </div>
+                                <div class="col-lg-5">
+                                    <label for="telegramChatIdInput" class="form-label">Chat ID</label>
+                                    <input type="text" class="form-control font-monospace" id="telegramChatIdInput"
+                                        autocomplete="off" aria-describedby="telegramChatIdHelp" placeholder="-1001234567890 or @channel">
+                                    <div id="telegramChatIdHelp" class="form-text">Numeric user/group ID, or <code>@channelname</code> for public channels.</div>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <div class="form-label mb-1">Notify for</div>
+                                <div class="d-flex flex-wrap gap-3" id="telegramContentTypes" aria-describedby="telegramContentTypesHelp">
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeBaseCheck" value="base">
+                                        <label class="form-check-label" for="telegramTypeBaseCheck">Base games</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeUpdateCheck" value="update">
+                                        <label class="form-check-label" for="telegramTypeUpdateCheck">Updates</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeDlcCheck" value="dlc">
+                                        <label class="form-check-label" for="telegramTypeDlcCheck">DLC</label>
+                                    </div>
+                                </div>
+                                <div id="telegramContentTypesHelp" class="form-text">Unidentified files never trigger a notification.</div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label for="telegramTemplateInput" class="form-label">Message template</label>
+                                <textarea class="form-control font-monospace" id="telegramTemplateInput" rows="4"
+                                    aria-describedby="telegramTemplateHelp"></textarea>
+                                <div id="telegramTemplateHelp" class="form-text">
+                                    Sent as plain text. Supported variables:
+                                    <code>{username}</code>, <code>{title_name}</code>, <code>{title_id}</code>, <code>{app_id}</code>,
+                                    <code>{dlc_name}</code>, <code>{content_type}</code>, <code>{version}</code>, <code>{filename}</code>,
+                                    <code>{size}</code>, <code>{remote_addr}</code>, <code>{user_agent}</code>, <code>{date}</code>,
+                                    <code>{time}</code>, <code>{datetime}</code>.
+                                </div>
+                            </div>
+
+                            <div class="d-flex flex-wrap gap-2">
+                                <button type="button" id="submitTelegramSettingsBtn" class="btn btn-primary" onclick="submitTelegramSettings()">Save notification settings</button>
+                                <button type="button" id="testTelegramBtn" class="btn btn-outline-secondary" onclick="testTelegramNotification()">Send test message</button>
+                            </div>
+                            <div id="telegramStatus" class="form-text" role="status" aria-live="polite"></div>
                         </div>
                     </div>
                 </div>
@@ -1763,6 +1849,115 @@
             },
             complete: function () {
                 $('#submitMetadataSourcesBtn').prop('disabled', false);
+            }
+        });
+    }
+
+    let telegramBotTokenSet = false;
+    let telegramClearTokenRequested = false;
+
+    function fillTelegramSettings(notificationSettings) {
+        const telegram = (notificationSettings || {}).telegram || {};
+        $('#telegramEnabledCheck').prop('checked', !!telegram.enabled);
+        setInputVal('telegramBotTokenInput', '');
+        setInputVal('telegramChatIdInput', telegram.chat_id || '');
+        setInputVal('telegramTemplateInput', telegram.message_template || '');
+        const types = Array.isArray(telegram.content_types) ? telegram.content_types : [];
+        $('.telegram-content-type').each(function () {
+            $(this).prop('checked', types.includes($(this).val()));
+        });
+        telegramBotTokenSet = !!telegram.bot_token_set;
+        telegramClearTokenRequested = false;
+        updateTelegramTokenPlaceholder();
+    }
+
+    function updateTelegramTokenPlaceholder() {
+        $('#telegramBotTokenInput').attr('placeholder',
+            telegramClearTokenRequested ? 'Token will be removed on save'
+                : (telegramBotTokenSet ? 'Saved token (hidden)' : '123456789:ABC...'));
+    }
+
+    function collectTelegramSettings() {
+        const contentTypes = [];
+        $('.telegram-content-type:checked').each(function () {
+            contentTypes.push($(this).val());
+        });
+        return {
+            enabled: $('#telegramEnabledCheck').is(':checked'),
+            bot_token: ($('#telegramBotTokenInput').val() || '').trim(),
+            clear_bot_token: telegramClearTokenRequested,
+            chat_id: ($('#telegramChatIdInput').val() || '').trim(),
+            message_template: $('#telegramTemplateInput').val() || '',
+            content_types: contentTypes,
+        };
+    }
+
+    function telegramErrorText(xhr, fallback) {
+        const result = xhr && xhr.responseJSON ? xhr.responseJSON : {};
+        if (result.error) return result.error;
+        if (Array.isArray(result.errors) && result.errors.length) {
+            return result.errors.map(e => (e && e.error) || '').filter(Boolean).join(' ');
+        }
+        return fallback;
+    }
+
+    $('#telegramClearTokenBtn').on('click', function () {
+        setInputVal('telegramBotTokenInput', '');
+        telegramClearTokenRequested = true;
+        updateTelegramTokenPlaceholder();
+    });
+
+    $('#telegramBotTokenInput').on('input', function () {
+        if (($(this).val() || '').trim()) {
+            telegramClearTokenRequested = false;
+            updateTelegramTokenPlaceholder();
+        }
+    });
+
+    function submitTelegramSettings() {
+        $('#submitTelegramSettingsBtn').prop('disabled', true);
+        $('#telegramStatus').removeClass('text-danger').text('Saving...');
+        $.ajax({
+            url: '/api/settings/notifications/telegram',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify(collectTelegramSettings()),
+            success: function (result) {
+                telegramBotTokenSet = !!(result && result.bot_token_set);
+                telegramClearTokenRequested = false;
+                setInputVal('telegramBotTokenInput', '');
+                updateTelegramTokenPlaceholder();
+                $('#telegramStatus').text((result && result.warning) || 'Notification settings saved.');
+            },
+            error: function (xhr) {
+                $('#telegramStatus').addClass('text-danger').text(telegramErrorText(xhr, 'Could not save notification settings.'));
+            },
+            complete: function () {
+                $('#submitTelegramSettingsBtn').prop('disabled', false);
+            }
+        });
+    }
+
+    function testTelegramNotification() {
+        const payload = collectTelegramSettings();
+        delete payload.enabled;
+        delete payload.clear_bot_token;
+        delete payload.content_types;
+        $('#testTelegramBtn').prop('disabled', true);
+        $('#telegramStatus').removeClass('text-danger').text('Sending test message...');
+        $.ajax({
+            url: '/api/settings/notifications/telegram/test',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify(payload),
+            success: function () {
+                $('#telegramStatus').text('Test message sent.');
+            },
+            error: function (xhr) {
+                $('#telegramStatus').addClass('text-danger').text(telegramErrorText(xhr, 'Could not send the test message.'));
+            },
+            complete: function () {
+                $('#testTelegramBtn').prop('disabled', false);
             }
         });
     }
@@ -3012,7 +3207,7 @@
     // Handle URL hash for direct navigation
     function handleHashNavigation() {
         const hash = window.location.hash.substring(1);
-        if (['library', 'shop', 'downloads', 'metadata-sources'].includes(hash)) {
+        if (['library', 'shop', 'downloads', 'metadata-sources', 'notifications'].includes(hash)) {
             showSettingsSection(hash);
         } else {
             // Default to library if no hash
@@ -3130,6 +3325,7 @@
             titlesSettings = result['titles'];
             $('#nxVersionsEnabledCheck').prop('checked', !!(result.metadata_sources || {}).nx_versions_enabled);
             fillMetadataSourceStatus(result.metadata_source_status);
+            fillTelegramSettings(result.notifications);
 
             // Fill region and language
             setInputVal("selectRegion", titlesSettings['region']);
