@@ -49,6 +49,13 @@ class TelegramSettingsNormalizationTests(unittest.TestCase):
         telegram = settings._normalize_notifications_settings({'telegram': {'content_types': []}})['telegram']
         self.assertEqual(telegram['content_types'], [])
 
+    def test_image_choice_defaults_to_none_and_is_validated(self):
+        normalize = settings._normalize_notifications_settings
+        self.assertEqual(normalize({})['telegram']['image'], 'none')
+        self.assertEqual(normalize({'telegram': {'image': 'BANNER'}})['telegram']['image'], 'banner')
+        self.assertEqual(normalize({'telegram': {'image': 'icon'}})['telegram']['image'], 'icon')
+        self.assertEqual(normalize({'telegram': {'image': 'poster'}})['telegram']['image'], 'none')
+
 
 class TelegramSettingsPersistenceTests(unittest.TestCase):
     def setUp(self):
@@ -169,7 +176,110 @@ class TelegramSendTests(unittest.TestCase):
         with patch.object(notifications.requests, 'post') as post:
             self.assertFalse(notifications.send_telegram_message('', '42', 'hello')[0])
             self.assertFalse(notifications.send_telegram_message(BOT_TOKEN, '', 'hello')[0])
+            self.assertFalse(notifications.send_telegram_photo(BOT_TOKEN, '', b'img')[0])
         post.assert_not_called()
+
+
+def _ok_response():
+    response = Mock(status_code=200)
+    response.json.return_value = {'ok': True}
+    return response
+
+
+def _error_response(description='Bad Request: wrong file'):
+    response = Mock(status_code=400)
+    response.json.return_value = {'ok': False, 'description': description}
+    return response
+
+
+class TelegramPhotoTests(unittest.TestCase):
+    def test_send_photo_uploads_multipart_with_caption(self):
+        with patch.object(notifications.requests, 'post', return_value=_ok_response()) as post:
+            ok, error = notifications.send_telegram_photo(BOT_TOKEN, '42', b'img-bytes', 'icon.jpg', caption='hi')
+        self.assertTrue(ok)
+        self.assertIsNone(error)
+        self.assertTrue(post.call_args.args[0].endswith('/sendPhoto'))
+        self.assertEqual(post.call_args.kwargs['data'], {'chat_id': '42', 'caption': 'hi'})
+        self.assertEqual(post.call_args.kwargs['files'], {'photo': ('icon.jpg', b'img-bytes')})
+
+    def test_notification_with_image_sends_single_photo(self):
+        with patch.object(notifications.requests, 'post', return_value=_ok_response()) as post:
+            ok, _ = notifications.send_telegram_notification(BOT_TOKEN, '42', 'hello', image=(b'img', 'a.jpg'))
+        self.assertTrue(ok)
+        self.assertEqual(post.call_count, 1)
+        self.assertTrue(post.call_args.args[0].endswith('/sendPhoto'))
+
+    def test_notification_falls_back_to_text_when_photo_fails(self):
+        with patch.object(notifications.requests, 'post',
+                          side_effect=[_error_response(), _ok_response()]) as post:
+            ok, _ = notifications.send_telegram_notification(BOT_TOKEN, '42', 'hello', image=(b'img', 'a.jpg'))
+        self.assertTrue(ok)
+        methods = [call.args[0].rsplit('/', 1)[-1] for call in post.call_args_list]
+        self.assertEqual(methods, ['sendPhoto', 'sendMessage'])
+        self.assertEqual(post.call_args.kwargs['json']['text'], 'hello')
+
+    def test_long_text_drops_the_photo(self):
+        text = 'x' * (notifications.TELEGRAM_MAX_CAPTION_LENGTH + 1)
+        with patch.object(notifications.requests, 'post', return_value=_ok_response()) as post:
+            ok, _ = notifications.send_telegram_notification(BOT_TOKEN, '42', text, image=(b'img', 'a.jpg'))
+        self.assertTrue(ok)
+        self.assertEqual(post.call_count, 1)
+        self.assertTrue(post.call_args.args[0].endswith('/sendMessage'))
+        self.assertEqual(post.call_args.kwargs['json']['text'], text)
+
+    def test_text_at_caption_limit_keeps_the_photo(self):
+        text = 'x' * notifications.TELEGRAM_MAX_CAPTION_LENGTH
+        with patch.object(notifications.requests, 'post', return_value=_ok_response()) as post:
+            notifications.send_telegram_notification(BOT_TOKEN, '42', text, image=(b'img', 'a.jpg'))
+        self.assertEqual(post.call_count, 1)
+        self.assertTrue(post.call_args.args[0].endswith('/sendPhoto'))
+
+    def test_notification_without_image_sends_text(self):
+        with patch.object(notifications.requests, 'post', return_value=_ok_response()) as post:
+            notifications.send_telegram_notification(BOT_TOKEN, '42', 'hello', image=None)
+        self.assertTrue(post.call_args.args[0].endswith('/sendMessage'))
+
+
+class TelegramLoadImageTests(unittest.TestCase):
+    def setUp(self):
+        os.makedirs('.tmp', exist_ok=True)
+        self.temp = TemporaryDirectory(dir='.tmp')
+        self.addCleanup(self.temp.cleanup)
+
+    def test_reads_local_file(self):
+        path = os.path.join(self.temp.name, '0100000000010000.jpg')
+        with open(path, 'wb') as handle:
+            handle.write(b'jpeg-bytes')
+        with patch.object(notifications.requests, 'get') as get:
+            self.assertEqual(notifications.load_image(path=path, url='https://example.com/x.jpg'),
+                             (b'jpeg-bytes', '0100000000010000.jpg'))
+        get.assert_not_called()
+
+    def test_downloads_url_when_no_local_file(self):
+        response = Mock(status_code=200)
+        response.iter_content.return_value = [b'abc', b'def']
+        with patch.object(notifications.requests, 'get', return_value=response) as get:
+            image = notifications.load_image(path=os.path.join(self.temp.name, 'missing.jpg'),
+                                             url='//example.com/media/icon.jpg?w=200')
+        self.assertEqual(image, (b'abcdef', 'icon.jpg'))
+        self.assertEqual(get.call_args.args[0], 'https://example.com/media/icon.jpg?w=200')
+
+    def test_rejects_placeholder_unsupported_and_oversized(self):
+        with patch.object(notifications.requests, 'get') as get:
+            self.assertIsNone(notifications.load_image(url='//placehold.it/400x200'))
+            self.assertIsNone(notifications.load_image(url='ftp://example.com/a.jpg'))
+            self.assertIsNone(notifications.load_image())
+        get.assert_not_called()
+        response = Mock(status_code=200)
+        response.iter_content.return_value = [b'x' * 8, b'x' * 8]
+        with patch.object(notifications.requests, 'get', return_value=response):
+            self.assertIsNone(notifications.load_image(url='https://example.com/a.jpg', max_bytes=10))
+
+    def test_download_errors_return_none(self):
+        with patch.object(notifications.requests, 'get', side_effect=requests.ConnectionError('down')):
+            self.assertIsNone(notifications.load_image(url='https://example.com/a.jpg'))
+        with patch.object(notifications.requests, 'get', return_value=Mock(status_code=404)):
+            self.assertIsNone(notifications.load_image(url='https://example.com/a.jpg'))
 
 
 class TelegramAppIntegrationTests(unittest.TestCase):
@@ -228,6 +338,71 @@ class TelegramAppIntegrationTests(unittest.TestCase):
         self.assertEqual(event['title_name'], 'Example Title')
         self.assertIsNone(event['dlc_name'])
 
+    def test_event_includes_image_source_when_enabled(self):
+        module = self.module
+        rows = [SimpleNamespace(app_type='BASE', app_id='0100000000010000', app_version='0', size=1)]
+        config = dict(CONFIGURED, image='banner')
+
+        @contextmanager
+        def _fake_session():
+            yield True
+
+        with patch.object(module, 'app_settings', {'notifications': {'telegram': config}}), \
+                self._patch_file_rows(rows), \
+                patch.object(module.notifications, 'dispatch_download_notification') as dispatch:
+            with module.app.app_context():
+                self._notify()
+        builder = dispatch.call_args.args[1]
+        info = {'name': 'Example Title', 'bannerUrl': 'https://example.com/banner.jpg'}
+        with patch.object(module.titles, 'titledb_session', _fake_session), \
+                patch.object(module.titles, 'get_game_info', return_value=info), \
+                patch.object(module, 'CACHE_DIR', os.path.join('.tmp', 'missing-cache-dir')):
+            event = builder()
+        self.assertEqual(event['image'], {'url': 'https://example.com/banner.jpg'})
+
+        # Image disabled: no image lookup at all.
+        with patch.object(module, 'app_settings', {'notifications': {'telegram': dict(CONFIGURED, image='none')}}), \
+                self._patch_file_rows(rows), \
+                patch.object(module.notifications, 'dispatch_download_notification') as dispatch:
+            with module.app.app_context():
+                self._notify()
+        with patch.object(module.titles, 'titledb_session', _fake_session), \
+                patch.object(module.titles, 'get_game_info', return_value=info):
+            event = dispatch.call_args.args[1]()
+        self.assertIsNone(event['image'])
+
+    def test_resolve_image_prefers_cache_then_dlc_then_title_url(self):
+        module = self.module
+        os.makedirs('.tmp', exist_ok=True)
+        temp = TemporaryDirectory(dir='.tmp')
+        self.addCleanup(temp.cleanup)
+        icons_dir = os.path.join(temp.name, 'icons')
+        os.makedirs(icons_dir)
+        base_id, dlc_id = '0100000000020000', '0100000000021001'
+        infos = {
+            base_id: {'iconUrl': 'https://example.com/base.jpg'},
+            dlc_id: {'iconUrl': 'https://example.com/dlc.jpg'},
+        }
+        with patch.object(module, 'CACHE_DIR', temp.name):
+            resolve = module._resolve_notification_image
+            # No cache: DLC uses its own icon URL, base content the title's.
+            self.assertEqual(resolve('icon', base_id, dlc_id, 'dlc', infos), {'url': 'https://example.com/dlc.jpg'})
+            self.assertEqual(resolve('icon', base_id, base_id, 'base', infos), {'url': 'https://example.com/base.jpg'})
+            # Unknown DLC artwork falls back to the base title.
+            self.assertEqual(resolve('icon', base_id, dlc_id, 'dlc', {base_id: infos[base_id]}),
+                             {'url': 'https://example.com/base.jpg'})
+            # Unknown DLC IDs get a relative shop URL from TitleDB lookups: skip it.
+            relative = {base_id: infos[base_id], dlc_id: {'iconUrl': f'/api/shop/icon/{dlc_id}'}}
+            self.assertEqual(resolve('icon', base_id, dlc_id, 'dlc', relative),
+                             {'url': 'https://example.com/base.jpg'})
+            # Placeholder URLs are ignored.
+            self.assertIsNone(resolve('icon', base_id, base_id, 'base', {base_id: {'iconUrl': '//placehold.it/1'}}))
+            # A cached shop icon wins over the remote URL.
+            cached = os.path.join(icons_dir, f'{base_id}.jpg')
+            with open(cached, 'wb') as handle:
+                handle.write(b'jpeg')
+            self.assertEqual(resolve('icon', base_id, base_id, 'base', infos), {'path': cached})
+
     def test_skips_unselected_types_disabled_config_and_errors(self):
         module = self.module
         update_rows = [SimpleNamespace(app_type='UPDATE', app_id='0100000000010800', app_version='65536', size=1)]
@@ -275,6 +450,7 @@ class TelegramApiTests(unittest.TestCase):
             {'message_template': '   '},
             {'content_types': ['base', 'other']},
             {'content_types': 'base'},
+            {'image': 'poster'},
         ]
         for payload in invalid_payloads:
             with self.subTest(payload=payload), module.app.test_request_context(
@@ -293,6 +469,7 @@ class TelegramApiTests(unittest.TestCase):
             'chat_id': '-1001234567890',
             'message_template': '{username}',
             'content_types': ['dlc'],
+            'image': 'icon',
         }
         with module.app.test_request_context('/api/settings/notifications/telegram', method='POST', json=payload), \
                 patch.object(module, 'set_telegram_notification_settings') as save, \
@@ -313,6 +490,26 @@ class TelegramApiTests(unittest.TestCase):
             response = module.test_telegram_notification_api.__wrapped__()
         self.assertTrue(response.get_json()['success'])
         send.assert_called_once_with(BOT_TOKEN, CONFIGURED['chat_id'], 'Hi admin')
+
+    def test_test_endpoint_sends_sample_photo_when_image_selected(self):
+        module = self.module
+        with module.app.test_request_context(
+            '/api/settings/notifications/telegram/test', method='POST',
+            json={'message_template': 'Hi {username}', 'image': 'banner'},
+        ), patch.object(module, 'app_settings', {'notifications': {'telegram': dict(CONFIGURED)}}), \
+                patch.object(module, '_get_request_user', return_value='admin'), \
+                patch.object(module.notifications, 'send_telegram_photo',
+                             return_value=(False, 'Telegram API error: wrong type')) as send_photo, \
+                patch.object(module.notifications, 'send_telegram_message') as send_message:
+            response, status = module.test_telegram_notification_api.__wrapped__()
+        # Photo errors are reported, not hidden behind a text-only fallback.
+        self.assertEqual(status, 400)
+        self.assertIn('wrong type', response.get_json()['error'])
+        send_message.assert_not_called()
+        args = send_photo.call_args
+        self.assertEqual(args.args[:2], (BOT_TOKEN, CONFIGURED['chat_id']))
+        self.assertEqual(args.args[3], 'banner-400.png')
+        self.assertEqual(args.kwargs['caption'], 'Hi admin')
 
     def test_non_admin_cannot_save(self):
         module = self.module

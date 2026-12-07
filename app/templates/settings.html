@@ -751,6 +751,16 @@
                             </div>
 
                             <div class="mb-3">
+                                <label for="telegramImageSelect" class="form-label">Game image</label>
+                                <select class="form-select" id="telegramImageSelect" aria-describedby="telegramImageHelp" style="max-width: 22rem;">
+                                    <option value="none">None (text only)</option>
+                                    <option value="icon">Icon (square)</option>
+                                    <option value="banner">Banner (wide)</option>
+                                </select>
+                                <div id="telegramImageHelp" class="form-text">Sends the game picture with the message as its caption. DLC use their own icon when available. The text is sent alone if no picture is found or the message is longer than 1024 characters.</div>
+                            </div>
+
+                            <div class="mb-3">
                                 <label for="telegramTemplateInput" class="form-label">Message template</label>
                                 <textarea class="form-control font-monospace" id="telegramTemplateInput" rows="4"
                                     aria-describedby="telegramTemplateHelp"></textarea>
@@ -1862,6 +1872,7 @@
         setInputVal('telegramBotTokenInput', '');
         setInputVal('telegramChatIdInput', telegram.chat_id || '');
         setInputVal('telegramTemplateInput', telegram.message_template || '');
+        setInputVal('telegramImageSelect', ['icon', 'banner'].includes(telegram.image) ? telegram.image : 'none');
         const types = Array.isArray(telegram.content_types) ? telegram.content_types : [];
         $('.telegram-content-type').each(function () {
             $(this).prop('checked', types.includes($(this).val()));
@@ -1889,6 +1900,7 @@
             chat_id: ($('#telegramChatIdInput').val() || '').trim(),
             message_template: $('#telegramTemplateInput').val() || '',
             content_types: contentTypes,
+            image: $('#telegramImageSelect').val() || 'none',
         };
     }
 

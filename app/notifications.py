@@ -1,5 +1,6 @@
 """Download notifications (Telegram)."""
 import logging
+import os
 import re
 import threading
 import time
@@ -14,6 +15,11 @@ TELEGRAM_API_BASE = 'https://api.telegram.org'
 TELEGRAM_TIMEOUT_S = 10
 # Telegram rejects messages longer than 4096 characters.
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+# Photo captions are limited to 1024 characters.
+TELEGRAM_MAX_CAPTION_LENGTH = 1024
+# Telegram accepts uploaded photos up to 10 MB.
+TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
+IMAGE_DOWNLOAD_TIMEOUT_S = 10
 
 CONTENT_TYPE_BY_APP_TYPE = {
     APP_TYPE_BASE: 'base',
@@ -138,23 +144,19 @@ def _redact(text, secret):
     return text
 
 
-def send_telegram_message(bot_token, chat_id, text, timeout=TELEGRAM_TIMEOUT_S):
-    """Send a plain-text message. Returns ``(ok, error_message)``."""
-    bot_token = str(bot_token or '').strip()
-    chat_id = str(chat_id or '').strip()
+def _check_credentials(bot_token, chat_id):
     if not bot_token:
-        return False, 'Missing bot token.'
+        return 'Missing bot token.'
     if not chat_id:
-        return False, 'Missing chat ID.'
-    if not str(text or '').strip():
-        return False, 'Message is empty.'
-    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/sendMessage"
+        return 'Missing chat ID.'
+    return None
+
+
+def _call_telegram(bot_token, method, timeout=TELEGRAM_TIMEOUT_S, **request_kwargs):
+    """POST to a Bot API method. Returns ``(ok, error_message)``."""
+    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/{method}"
     try:
-        response = requests.post(
-            url,
-            json={'chat_id': chat_id, 'text': text, 'disable_web_page_preview': True},
-            timeout=timeout,
-        )
+        response = requests.post(url, timeout=timeout, **request_kwargs)
     except requests.RequestException as exc:
         # Request exceptions embed the URL, which contains the bot token.
         return False, _redact(f"Telegram request failed: {exc}", bot_token)
@@ -168,11 +170,108 @@ def send_telegram_message(bot_token, chat_id, text, timeout=TELEGRAM_TIMEOUT_S):
     return False, _redact(f"Telegram API error: {description}", bot_token)
 
 
+def send_telegram_message(bot_token, chat_id, text, timeout=TELEGRAM_TIMEOUT_S):
+    """Send a plain-text message. Returns ``(ok, error_message)``."""
+    bot_token = str(bot_token or '').strip()
+    chat_id = str(chat_id or '').strip()
+    error = _check_credentials(bot_token, chat_id)
+    if error:
+        return False, error
+    if not str(text or '').strip():
+        return False, 'Message is empty.'
+    return _call_telegram(
+        bot_token, 'sendMessage', timeout=timeout,
+        json={'chat_id': chat_id, 'text': text, 'disable_web_page_preview': True},
+    )
+
+
+def send_telegram_photo(bot_token, chat_id, photo_bytes, filename='image.jpg', caption=None,
+                        timeout=TELEGRAM_TIMEOUT_S):
+    """Upload a photo with an optional plain-text caption. Returns ``(ok, error_message)``."""
+    bot_token = str(bot_token or '').strip()
+    chat_id = str(chat_id or '').strip()
+    error = _check_credentials(bot_token, chat_id)
+    if error:
+        return False, error
+    if not photo_bytes:
+        return False, 'Image is empty.'
+    data = {'chat_id': chat_id}
+    if caption:
+        data['caption'] = caption
+    return _call_telegram(
+        bot_token, 'sendPhoto', timeout=timeout,
+        data=data, files={'photo': (filename or 'image.jpg', photo_bytes)},
+    )
+
+
+def load_image(path=None, url=None, max_bytes=TELEGRAM_MAX_PHOTO_BYTES):
+    """Load image bytes from a local file, else download ``url``.
+
+    Returns ``(bytes, filename)`` or ``None`` when no usable image is found.
+    """
+    if path:
+        try:
+            if os.path.isfile(path) and 0 < os.path.getsize(path) <= max_bytes:
+                with open(path, 'rb') as handle:
+                    return handle.read(), os.path.basename(path)
+        except OSError:
+            pass
+    url = str(url or '').strip()
+    if url.startswith('//'):
+        url = 'https:' + url
+    if not url.lower().startswith(('http://', 'https://')) or 'placehold.it' in url:
+        return None
+    response = None
+    try:
+        response = requests.get(url, timeout=IMAGE_DOWNLOAD_TIMEOUT_S, stream=True)
+        if response.status_code != 200:
+            return None
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(64 * 1024):
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        content = b''.join(chunks)
+    except requests.RequestException:
+        return None
+    finally:
+        # Release the streamed connection, including on early returns.
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+    if not content:
+        return None
+    filename = os.path.basename(url.split('?', 1)[0]) or 'image.jpg'
+    return content, filename
+
+
+def send_telegram_notification(bot_token, chat_id, text, image=None):
+    """Send ``text``, with ``image`` (``(bytes, filename)``) attached when given.
+
+    The image is dropped when ``text`` is too long for a photo caption, and a
+    text-only message is sent if the photo cannot be uploaded, so a bad image
+    never loses the notification. Returns ``(ok, error_message)``.
+    """
+    if image and len(text or '') <= TELEGRAM_MAX_CAPTION_LENGTH:
+        photo_bytes, filename = image
+        ok, error = send_telegram_photo(bot_token, chat_id, photo_bytes, filename, caption=text)
+        if ok:
+            return True, None
+        logger.warning('Telegram photo upload failed, sending text only: %s', error)
+    return send_telegram_message(bot_token, chat_id, text)
+
+
 def dispatch_download_notification(config, event_builder):
     """Send a download notification in a background thread.
 
     ``event_builder`` is a callable returning the event dict; it runs in the
-    background thread so slow lookups (TitleDB names) never delay the transfer.
+    background thread so slow lookups (TitleDB names, images) never delay the
+    transfer. An optional ``image`` entry (``{'path': ..., 'url': ...}``) in the
+    event attaches the game image.
     """
     config = dict(config or {})
 
@@ -180,7 +279,13 @@ def dispatch_download_notification(config, event_builder):
         try:
             event = event_builder() if callable(event_builder) else dict(event_builder or {})
             text = render_template(config.get('message_template'), build_template_values(event))
-            ok, error = send_telegram_message(config.get('bot_token'), config.get('chat_id'), text)
+            image = None
+            image_source = event.get('image')
+            if isinstance(image_source, dict):
+                image = load_image(path=image_source.get('path'), url=image_source.get('url'))
+            ok, error = send_telegram_notification(
+                config.get('bot_token'), config.get('chat_id'), text, image=image,
+            )
             if not ok:
                 logger.warning('Telegram download notification failed: %s', error)
         except Exception as exc:
@@ -203,8 +308,11 @@ __all__ = [
     'format_size',
     'get_telegram_config',
     'is_telegram_configured',
+    'load_image',
     'render_template',
     'select_primary_app',
     'send_telegram_message',
+    'send_telegram_notification',
+    'send_telegram_photo',
     'should_notify',
 ]

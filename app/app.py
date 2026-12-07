@@ -3326,6 +3326,32 @@ def _transfer_session_start(user, remote_addr, user_agent, title_id, file_id, fi
     return key
 
 
+def _resolve_notification_image(image_kind, title_id, app_id, content_type, infos):
+    """Pick the game image for a notification as ``{'path': ..., 'url': ...}``.
+
+    Prefers the shop media cache, then the TitleDB URL. DLC icons use the DLC's
+    own artwork when known, otherwise the base title's.
+    """
+    media_dir = os.path.join(CACHE_DIR, 'icons' if image_kind == 'icon' else 'banners')
+    url_key = 'iconUrl' if image_kind == 'icon' else 'bannerUrl'
+    candidates = []
+    if content_type == 'dlc' and app_id:
+        candidates.append(app_id)
+    if title_id:
+        candidates.append(title_id)
+    for candidate in candidates:
+        if os.path.isdir(media_dir):
+            cached_name = _get_cached_media_filename(media_dir, candidate, media_kind=image_kind)
+            if cached_name:
+                return {'path': os.path.join(media_dir, cached_name)}
+        url = str((infos.get(candidate) or {}).get(url_key) or '').strip()
+        # Unknown IDs get relative shop URLs (/api/shop/...) or placeholders:
+        # skip them so the next candidate (the base title) can be used.
+        if url.lower().startswith(('http://', 'https://', '//')) and 'placehold.it' not in url:
+            return {'url': url}
+    return None
+
+
 def _maybe_notify_download_started(user, remote_addr, user_agent, title_id, file_id, filename, resp_status_code=None):
     """Queue a Telegram notification for a new download session, if configured.
 
@@ -3363,22 +3389,34 @@ def _maybe_notify_download_started(user, remote_addr, user_agent, title_id, file
         app_id = str(primary.get('app_id') or '').strip().upper() or None
         size = next((row.size for row in rows if row.size is not None), None)
 
+        image_kind = config.get('image') if config.get('image') in ('icon', 'banner') else None
+
         def _build_event():
             title_name = None
             dlc_name = None
+            infos = {}
             try:
                 with app.app_context():
                     with titles.titledb_session():
                         if title_id:
-                            title_name = (titles.get_game_info(title_id) or {}).get('name')
+                            infos[title_id] = titles.get_game_info(title_id) or {}
+                            title_name = infos[title_id].get('name')
                         if content_type == 'dlc' and app_id:
-                            dlc_name = (titles.get_game_info(app_id) or {}).get('name')
+                            infos[app_id] = titles.get_game_info(app_id) or {}
+                            dlc_name = infos[app_id].get('name')
                 # Unknown DLC IDs fall back to the base title (or "Unrecognized").
                 if dlc_name in (title_name, 'Unrecognized'):
                     dlc_name = None
             except Exception:
                 logger.debug('Could not resolve title names for download notification', exc_info=True)
+            image = None
+            if image_kind:
+                try:
+                    image = _resolve_notification_image(image_kind, title_id, app_id, content_type, infos)
+                except Exception:
+                    logger.debug('Could not resolve image for download notification', exc_info=True)
             return {
+                'image': image,
                 'username': user,
                 'title_name': title_name,
                 'title_id': title_id,
@@ -4999,6 +5037,13 @@ def _parse_telegram_settings_payload(data):
                                'error': 'Unknown content types: ' + ', '.join(str(t) for t in invalid)})
             else:
                 updates['content_types'] = [str(t).strip().lower() for t in raw_types]
+    if 'image' in data:
+        image = str(data.get('image') or '').strip().lower()
+        if image not in NOTIFICATION_IMAGE_TYPES:
+            errors.append({'path': 'notifications/telegram/image',
+                           'error': 'Image must be one of: ' + ', '.join(NOTIFICATION_IMAGE_TYPES) + '.'})
+        else:
+            updates['image'] = image
     return updates, errors
 
 
@@ -5048,7 +5093,16 @@ def test_telegram_notification_api():
         'user_agent': request.headers.get('User-Agent') or '',
     }
     text = notifications.render_template(template, notifications.build_template_values(sample_event))
-    ok, error = notifications.send_telegram_message(bot_token, chat_id, text)
+    image_choice = updates.get('image') or saved.get('image') or 'none'
+    image = None
+    if image_choice in ('icon', 'banner'):
+        # No real title here: use the AeroFoil banner as the sample picture.
+        image = notifications.load_image(path=os.path.join(app.static_folder, 'banner-400.png'))
+    if image and len(text) <= notifications.TELEGRAM_MAX_CAPTION_LENGTH:
+        # Report photo errors directly instead of silently falling back to text.
+        ok, error = notifications.send_telegram_photo(bot_token, chat_id, image[0], image[1], caption=text)
+    else:
+        ok, error = notifications.send_telegram_notification(bot_token, chat_id, text, image=image)
     if not ok:
         return jsonify({'success': False, 'error': error}), 400
     return jsonify({'success': True})

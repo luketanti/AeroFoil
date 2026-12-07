@@ -626,6 +626,10 @@ def _normalize_notifications_settings(raw_notifications):
         if value in NOTIFICATION_CONTENT_TYPES and value not in content_types:
             content_types.append(value)
     merged['content_types'] = content_types
+    image = str(merged.get('image') or '').strip().lower()
+    if image not in NOTIFICATION_IMAGE_TYPES:
+        image = defaults.get('image', 'none')
+    merged['image'] = image
     return {'telegram': merged}
 
 

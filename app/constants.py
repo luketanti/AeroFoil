@@ -192,12 +192,16 @@ DEFAULT_SETTINGS = {
             ),
             # Which content types trigger a notification: base, update, dlc.
             "content_types": ["base", "update", "dlc"],
+            # Game image attached to the message: none, icon or banner.
+            "image": "none",
         },
     },
 }
 
 # Content types that can trigger download notifications.
 NOTIFICATION_CONTENT_TYPES = ('base', 'update', 'dlc')
+# Game image choices for download notifications.
+NOTIFICATION_IMAGE_TYPES = ('none', 'icon', 'banner')
 
 BUILTIN_TITLE_MANUAL_OVERRIDES = {
     "018FCC923D8D0000": {
