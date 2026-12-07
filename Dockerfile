@@ -44,6 +44,8 @@ RUN apt-get update \
         libcairo2 \
         libpango-1.0-0 \
         libgdk-pixbuf-2.0-0 \
+        7zip \
+        unar \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
