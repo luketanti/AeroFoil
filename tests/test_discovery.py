@@ -110,6 +110,7 @@ class DiscoveryTests(unittest.TestCase):
             'set_shop_settings': calls.save,
             'discovery': SimpleNamespace(reconcile=calls.reconcile),
             'set_security_settings': calls.security,
+            'get_security_env_overrides': Mock(return_value={}),
             'reload_conf': calls.reload,
             '_invalidate_shop_root_cache': calls.invalidate,
             'jsonify': lambda value: value,

@@ -4,6 +4,7 @@ import os
 from urllib.parse import urlparse
 import time
 import hashlib
+import ipaddress
 import threading
 from Crypto.PublicKey import RSA
 
@@ -379,6 +380,25 @@ def _read_env_csv(key):
         return []
     return [item.strip() for item in raw.split(',') if item.strip()]
 
+def _read_env_trust_proxy_headers():
+    value = _read_env_bool('AEROFOIL_TRUST_PROXY_HEADERS')
+    if value is None:
+        value = _read_env_bool('OWNFOIL_TRUST_PROXY_HEADERS')
+    return value
+
+def _read_env_trusted_proxies():
+    value = _read_env_csv('AEROFOIL_TRUSTED_PROXIES')
+    if value is None:
+        value = _read_env_csv('OWNFOIL_TRUSTED_PROXIES')
+    return value
+
+def get_security_env_overrides():
+    """Report which proxy trust settings are forced by environment variables."""
+    return {
+        'trust_proxy_headers': _read_env_trust_proxy_headers() is not None,
+        'trusted_proxies': _read_env_trusted_proxies() is not None,
+    }
+
 def _resolve_env_conversion_staging_dir():
     enabled = _read_env_bool('AEROFOIL_CONVERSION_STAGING_ENABLED')
     if enabled is None:
@@ -629,6 +649,19 @@ def _validate_shop_motd_api_url(value):
         return False, 'MOTD API URL must include a host.'
     return True, None
 
+def _validate_trusted_proxy_entries(raw_entries):
+    for entry in _normalize_ip_entries(raw_entries):
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            return False, f'Invalid trusted proxy "{entry}". Use an IP address or CIDR range.'
+        if network.prefixlen == 0:
+            return False, (
+                f'Trusting "{entry}" would let any client spoof its IP address. '
+                'List only your reverse proxy IPs or subnets.'
+            )
+    return True, ''
+
 def load_keys(key_file=KEYS_FILE):
     try:
         file_path = os.path.abspath(str(key_file or KEYS_FILE))
@@ -748,15 +781,11 @@ def load_settings(force_reload=False):
         _merge_section('cheats')
         _merge_section('content_filter')
 
-        env_trust = _read_env_bool('AEROFOIL_TRUST_PROXY_HEADERS')
-        if env_trust is None:
-            env_trust = _read_env_bool('OWNFOIL_TRUST_PROXY_HEADERS')
+        env_trust = _read_env_trust_proxy_headers()
         if env_trust is not None:
             settings['security']['trust_proxy_headers'] = env_trust
 
-        env_proxies = _read_env_csv('AEROFOIL_TRUSTED_PROXIES')
-        if env_proxies is None:
-            env_proxies = _read_env_csv('OWNFOIL_TRUSTED_PROXIES')
+        env_proxies = _read_env_trusted_proxies()
         if env_proxies is not None:
             settings['security']['trusted_proxies'] = env_proxies
 
@@ -902,6 +931,15 @@ def verify_settings(section, data):
                 'path': 'shop/motd_api_url',
                 'error': motd_api_error,
             })
+    elif section == 'security':
+        if 'trusted_proxies' in data:
+            proxies_ok, proxies_error = _validate_trusted_proxy_entries(data.get('trusted_proxies'))
+            if not proxies_ok:
+                success = False
+                errors.append({
+                    'path': 'security/trusted_proxies',
+                    'error': proxies_error,
+                })
     return success, errors
 
 def add_library_path_to_settings(path):

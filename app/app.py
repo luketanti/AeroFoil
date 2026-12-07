@@ -4853,6 +4853,14 @@ def get_settings_api():
 
     # Surface the effective public key in the UI even if it isn't in settings.yaml yet.
     settings['shop']['public_key'] = settings['shop'].get('public_key') or TINFOIL_PUBLIC_KEY
+    settings.setdefault('security', {})
+    settings['security']['env_overrides'] = get_security_env_overrides()
+    # Help admins identify which address their reverse proxy connects from.
+    settings['security']['request_diagnostics'] = {
+        'peer_addr': (request.remote_addr or '').strip(),
+        'x_forwarded_for': (request.headers.get('X-Forwarded-For') or '').strip(),
+        'effective_client_ip': _effective_client_ip(app_settings),
+    }
     try:
         scheduler = getattr(app, 'scheduler', None)
         if scheduler:
@@ -4947,6 +4955,8 @@ def set_shop_settings_api():
         'auth_permanent_ip_blacklist',
         'auth_blocked_country_codes',
         'auth_allowed_country_codes',
+        'trust_proxy_headers',
+        'trusted_proxies',
     }
     shop_data = dict(data)
     security_data = {}
@@ -4954,13 +4964,20 @@ def set_shop_settings_api():
         if key in security_fields:
             security_data[key] = shop_data.pop(key)
 
+    # Environment variables take precedence over settings.yaml; ignore UI edits
+    # for proxy trust values that are pinned by the environment.
+    for key, env_locked in get_security_env_overrides().items():
+        if env_locked:
+            security_data.pop(key, None)
+
     shop_data.setdefault('host', '')
     current_settings = load_settings(force_reload=True)
     merged_shop = dict(current_settings.get('shop', {}))
     merged_shop.update(shop_data)
     success, errors = verify_settings('shop', merged_shop)
-    if not success:
-        return jsonify({'success': False, 'errors': errors}), 400
+    security_success, security_errors = verify_settings('security', security_data)
+    if not (success and security_success):
+        return jsonify({'success': False, 'errors': errors + security_errors}), 400
     set_shop_settings(shop_data)
     discovery.reconcile()
     if security_data:
