@@ -36,10 +36,15 @@ _state = {
     "last_run": 0.0,
     "pending": {},  # key -> info
     "completed": set(),
+    "completed_at": {},  # key -> time the key was completed
     "completed_identities": set(),
     "duplicates": [],
 }
 _state_loaded = False
+# A completed search key blocks new searches for the same update this long, unless the
+# requested version is known to be present. Long enough to avoid re-downloading a
+# release that turned out not to contain it, short enough to retry another release.
+_COMPLETED_KEY_COOLDOWN_SECONDS = 24 * 60 * 60
 _DOWNLOADS_STATE_FILE = os.path.join(DATA_DIR, "downloads_state.json")
 _DOWNLOADS_CONTENT_INDEX_FILE = os.path.join(DATA_DIR, "downloads_content.index.sqlite3")
 _SNAKE_PASS_BASE_TITLE_ID = "0100B3A017864000"
@@ -326,6 +331,11 @@ def _serialize_downloads_state_locked():
         "last_run": float(_state.get("last_run") or 0.0),
         "pending": pending,
         "completed": sorted(str(item) for item in (_state.get("completed") or set())),
+        "completed_at": {
+            str(key): float(value)
+            for key, value in (_state.get("completed_at") or {}).items()
+            if isinstance(value, (int, float))
+        },
         "completed_identities": [
             [str(identity[0]), str(identity[1]), str(identity[2])]
             for identity in (_state.get("completed_identities") or set())
@@ -366,6 +376,12 @@ def _load_downloads_state_locked():
             duplicates = raw.get("duplicates") if isinstance(raw, dict) else []
             _state["pending"] = pending if isinstance(pending, dict) else {}
             _state["completed"] = set(completed or [])
+            completed_at = raw.get("completed_at") if isinstance(raw, dict) else {}
+            _state["completed_at"] = {
+                str(key): float(value)
+                for key, value in (completed_at or {}).items()
+                if isinstance(value, (int, float))
+            } if isinstance(completed_at, dict) else {}
             restored_identities = set()
             for identity in completed_identities or []:
                 if isinstance(identity, (tuple, list)) and len(identity) == 3:
@@ -383,6 +399,7 @@ def _load_downloads_state_locked():
         logger.warning("Failed to load downloads state: %s", exc)
         _state["pending"] = {}
         _state["completed"] = set()
+        _state["completed_at"] = {}
         _state["completed_identities"] = set()
         _state["duplicates"] = []
     _state_loaded = True
@@ -1254,21 +1271,56 @@ def _get_missing_updates():
         titles_lib.release_titledb()
 
 
+def _is_retryable_pending(info):
+    """Failed and cancelled jobs stay listed for the user but must not block a retry."""
+    return _normalize_terminal_queue_state(info) in ("failed", "cancelled")
+
+
+def _completed_key_blocks_search(key, update):
+    completed_at = (_state.get("completed_at") or {}).get(key)
+    if completed_at and time.time() - float(completed_at) < _COMPLETED_KEY_COOLDOWN_SECONDS:
+        return True
+    # After the cooldown, only block when the requested version actually arrived. An
+    # import can complete a key with a different or stale version, or a duplicate.
+    if not isinstance(update, dict):
+        return True
+    try:
+        version = int(update.get("version"))
+    except (TypeError, ValueError):
+        return True
+    return _get_known_update_version(update.get("title_id")) >= version
+
+
+def _release_label_names_update(label, title_name, version):
+    label_version = _extract_update_version_from_name(label)
+    if label_version is not None:
+        return label_version == version and re.search(rf"\b{re.escape(title_name)}\b", label) is not None
+    # Without a version, only an explicit "<title> update" release counts. A bare
+    # substring would let "Example Title Bundle" block every title named "Example".
+    return re.search(rf"\b{re.escape(title_name)} (update|upd)\b", label) is not None
+
+
 def _already_tracked(key, update=None):
     _ensure_downloads_state_loaded()
     with _state_lock:
-        if key in _state["pending"] or key in _state["completed"]:
+        pending_entry = _state["pending"].get(key)
+        if isinstance(pending_entry, dict) and not _is_retryable_pending(pending_entry):
             return True
-        if not isinstance(update, dict):
-            return False
-        title_id = str(update.get("title_id") or "").strip().upper()
-        try:
-            version = int(update.get("version"))
-        except (TypeError, ValueError):
-            return False
-        title_name = _normalize_match_text(update.get("title_name"))
-        for info in _state["pending"].values():
-            if not isinstance(info, dict):
+        completed = key in _state["completed"]
+    # Version lookups read the library database, so they run outside the state lock.
+    if completed and _completed_key_blocks_search(key, update):
+        return True
+    if not isinstance(update, dict):
+        return False
+    title_id = str(update.get("title_id") or "").strip().upper()
+    try:
+        version = int(update.get("version"))
+    except (TypeError, ValueError):
+        return False
+    title_name = _normalize_match_text(update.get("title_name"))
+    with _state_lock:
+        for pending_key, info in _state["pending"].items():
+            if not isinstance(info, dict) or pending_key == key or _is_retryable_pending(info):
                 continue
             if (
                 str(info.get("title_id") or "").strip().upper() == title_id
@@ -1278,10 +1330,9 @@ def _already_tracked(key, update=None):
             # Restored downloader items may not have a readable payload yet,
             # so use their release name as a conservative fallback.
             label = _normalize_match_text(info.get("expected_name") or info.get("title_name"))
-            label_version = _extract_update_version_from_name(label)
-            if title_name and title_name in label and (label_version is None or label_version == version):
+            if title_name and label and _release_label_names_update(label, title_name, version):
                 return True
-        return False
+    return False
 
 
 def _normalize_pending_item_id(item_id, protocol=None):
@@ -1838,6 +1889,7 @@ def _process_tracked_completed_item_locked(key, info, bucket):
             _track_duplicate_locked(info, match, move_reason, key=key)
             _state["pending"].pop(key, None)
             _state["completed"].add(key)
+            _state.setdefault("completed_at", {})[key] = time.time()
             identity = _get_pending_identity(match) or _get_pending_identity(info)
             if identity:
                 _get_completed_identities_locked().add(identity)
@@ -1860,6 +1912,7 @@ def _process_tracked_completed_item_locked(key, info, bucket):
 
     _state["pending"].pop(key, None)
     _state["completed"].add(key)
+    _state.setdefault("completed_at", {})[key] = time.time()
     identity = _get_pending_identity(match) or _get_pending_identity(info)
     if identity:
         _get_completed_identities_locked().add(identity)
