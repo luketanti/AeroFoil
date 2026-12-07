@@ -804,6 +804,46 @@
                 <div class="settings-panel activity-section aerofoil-card">
                     <div class="card-body">
                         <div class="settings-panel-header">
+                            <h5 class="card-title">Reverse Proxy</h5>
+                            <div class="text-muted small">Resolve the real client IP when AeroFoil runs behind a reverse proxy.</div>
+                        </div>
+                        <div class="form-check form-switch mb-1">
+                            <input type="checkbox" class="form-check-input" id="trustProxyHeadersCheck"
+                                aria-describedby="trustProxyHeadersHelp">
+                            <label class="form-check-label" for="trustProxyHeadersCheck">Trust forwarded client IP headers</label>
+                        </div>
+                        <div id="trustProxyHeadersHelp" class="form-text mb-1">
+                            Use <code>X-Forwarded-For</code>, <code>X-Real-IP</code>, and <code>CF-Connecting-IP</code>
+                            only when the request comes from a trusted proxy below. The resolved IP is used for activity,
+                            login lockout, IP blacklist, and country rules.
+                        </div>
+                        <div id="trustProxyHeadersEnvHint" class="form-text text-warning d-none mb-1">
+                            Set by the <code>AEROFOIL_TRUST_PROXY_HEADERS</code> environment variable. Remove it to edit here.
+                        </div>
+                        <div class="mt-3">
+                            <label for="trustedProxyEntryInput" class="form-label">Trusted proxies</label>
+                            <div class="input-group input-group-sm mb-2">
+                                <input type="text" class="form-control font-monospace" id="trustedProxyEntryInput"
+                                    placeholder="172.16.0.0/12" autocomplete="off">
+                                <button type="button" class="btn btn-outline-secondary" id="addTrustedProxyBtn">Add</button>
+                            </div>
+                            <div id="trustedProxiesError" class="form-text text-danger d-none"></div>
+                            <div id="trustedProxiesList" class="d-flex flex-wrap gap-2 mb-2"></div>
+                            <div class="form-text">
+                                IP addresses or CIDR ranges of your reverse proxy or Docker network. Only list proxies
+                                you control: any listed address can set the client IP AeroFoil sees.
+                            </div>
+                            <div id="trustedProxiesEnvHint" class="form-text text-warning d-none">
+                                Set by the <code>AEROFOIL_TRUSTED_PROXIES</code> environment variable. Remove it to edit here.
+                            </div>
+                            <div id="proxyRequestDiagnostics" class="form-text font-monospace d-none"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="settings-panel activity-section aerofoil-card">
+                    <div class="card-body">
+                        <div class="settings-panel-header">
                             <h5 class="card-title">Login Protection</h5>
                             <div class="text-muted small">Authentication controls for the web UI and remote shop access.</div>
                         </div>
@@ -1264,6 +1304,7 @@
     let settingsNoticeQueue = [];
     let activeSettingsNoticeKey = null;
     let permanentIpBlacklistState = [];
+    let trustedProxiesState = [];
     let blockedCountryCodesState = [];
     let allowedCountryCodesState = [];
     const SETTINGS_NOTICE_SUPPRESS_KEY = 'aerofoil.settings.notice.suppressed';
@@ -2009,6 +2050,8 @@
             auth_permanent_ip_blacklist: (permanentIpBlacklistState || []).slice(),
             auth_blocked_country_codes: (blockedCountryCodesState || []).slice(),
             auth_allowed_country_codes: (allowedCountryCodesState || []).slice(),
+            trust_proxy_headers: getCheckboxStatus("trustProxyHeadersCheck"),
+            trusted_proxies: (trustedProxiesState || []).slice(),
             public_key: getInputVal("shopPublicKeyInput"),
             motd_enabled: getCheckboxStatus("motdEnabledCheck"),
             motd: $('#motdTextArea').val(),
@@ -2023,6 +2066,7 @@
             success: function (result) {
                 if (!result['success']) {
                     renderSettingsErrors(result['errors']);
+                    renderTrustedProxiesServerError(result['errors']);
                 } else {
                     syncShopSecurityNotices({
                         host: data['host'],
@@ -2035,6 +2079,7 @@
             error: function (xhr) {
                 const result = xhr && xhr.responseJSON ? xhr.responseJSON : {};
                 renderSettingsErrors(result['errors']);
+                renderTrustedProxiesServerError(result['errors']);
                 $('#submitShopSettingsBtn').prop('disabled', false);
             }
         });
@@ -2274,6 +2319,130 @@
         } else if (firstError) {
             setPermanentIpBlacklistError(firstError);
         }
+    }
+
+    function setTrustedProxiesError(message) {
+        const el = $('#trustedProxiesError');
+        if (message) {
+            el.text(message).removeClass('d-none');
+        } else {
+            el.text('').addClass('d-none');
+        }
+    }
+
+    function renderTrustedProxiesServerError(errors) {
+        const match = (errors || []).find(error => error && error['path'] === 'security/trusted_proxies');
+        if (match) {
+            setTrustedProxiesError(match['error'] || 'Invalid trusted proxy list.');
+        }
+    }
+
+    function isTrustAllProxyToken(token) {
+        return /\/0$/.test(String(token || ''));
+    }
+
+    function renderTrustedProxies() {
+        const container = $('#trustedProxiesList');
+        const locked = !!$('#trustedProxyEntryInput').prop('disabled');
+        container.empty();
+        if (!Array.isArray(trustedProxiesState) || !trustedProxiesState.length) {
+            container.append('<span class="text-muted small">No trusted proxies configured.</span>');
+            return;
+        }
+        trustedProxiesState.forEach(token => {
+            const chip = $('<span class="badge text-bg-secondary d-inline-flex align-items-center gap-2"><span class="font-monospace"></span></span>');
+            chip.find('.font-monospace').text(token);
+            if (!locked) {
+                const removeBtn = $('<button type="button" class="btn-close btn-close-white btn-sm"></button>');
+                removeBtn.attr('aria-label', `Remove ${token}`);
+                removeBtn.on('click', function () {
+                    trustedProxiesState = trustedProxiesState.filter(item => item !== token);
+                    renderTrustedProxies();
+                });
+                chip.append(removeBtn);
+            }
+            container.append(chip);
+        });
+    }
+
+    function setTrustedProxies(entries) {
+        const seen = new Set();
+        const out = [];
+        (Array.isArray(entries) ? entries : []).forEach(raw => {
+            const normalized = normalizeIpEntryToken(raw);
+            // Keep unparsable values visible so saving does not silently drop them.
+            const token = normalized.ok ? normalized.token : String(raw || '').trim();
+            const key = token.toLowerCase();
+            if (!token || seen.has(key)) {
+                return;
+            }
+            seen.add(key);
+            out.push(token);
+        });
+        trustedProxiesState = out;
+        setTrustedProxiesError('');
+        renderTrustedProxies();
+    }
+
+    function addTrustedProxyFromInput() {
+        const input = $('#trustedProxyEntryInput');
+        const rawValue = String(input.val() || '');
+        const parts = rawValue.replaceAll('\r', '\n').replaceAll(',', '\n').split('\n');
+        let added = 0;
+        for (const raw of parts) {
+            if (!String(raw || '').trim()) {
+                continue;
+            }
+            const normalized = normalizeIpEntryToken(raw);
+            if (!normalized.ok) {
+                setTrustedProxiesError(normalized.error);
+                return;
+            }
+            if (isTrustAllProxyToken(normalized.token)) {
+                setTrustedProxiesError(`Trusting "${normalized.token}" would let any client spoof its IP address.`);
+                return;
+            }
+            const key = normalized.token.toLowerCase();
+            if (trustedProxiesState.some(item => item.toLowerCase() === key)) {
+                continue;
+            }
+            trustedProxiesState.push(normalized.token);
+            added += 1;
+        }
+        if (!rawValue.trim()) {
+            setTrustedProxiesError('Enter an IP or CIDR value.');
+            return;
+        }
+        setTrustedProxiesError(added ? '' : 'Entry already exists.');
+        input.val('');
+        renderTrustedProxies();
+    }
+
+    function applyProxySettingsUi(security) {
+        const envOverrides = (security && security['env_overrides']) || {};
+        const headersLocked = !!envOverrides['trust_proxy_headers'];
+        const proxiesLocked = !!envOverrides['trusted_proxies'];
+        $('#trustProxyHeadersCheck')
+            .prop('checked', !!(security && security['trust_proxy_headers']))
+            .prop('disabled', headersLocked);
+        $('#trustProxyHeadersEnvHint').toggleClass('d-none', !headersLocked);
+        $('#trustedProxyEntryInput').prop('disabled', proxiesLocked);
+        $('#addTrustedProxyBtn').prop('disabled', proxiesLocked);
+        $('#trustedProxiesEnvHint').toggleClass('d-none', !proxiesLocked);
+        setTrustedProxies((security && security['trusted_proxies']) || []);
+
+        const diagnostics = (security && security['request_diagnostics']) || {};
+        const diagnosticsEl = $('#proxyRequestDiagnostics');
+        const peer = String(diagnostics['peer_addr'] || '').trim();
+        if (!peer) {
+            diagnosticsEl.addClass('d-none').text('');
+            return;
+        }
+        const xff = String(diagnostics['x_forwarded_for'] || '').trim();
+        const effective = String(diagnostics['effective_client_ip'] || '').trim();
+        diagnosticsEl
+            .text(`This request: peer=${peer}, X-Forwarded-For=${xff || 'none'}, resolved client=${effective || peer}`)
+            .removeClass('d-none');
     }
 
     function parseCountryCodeList(value) {
@@ -3053,6 +3222,15 @@
             const btn = $(this).closest('.mb-3').find('[data-bs-toggle="collapse"]');
             btn.html('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em;"><path fill-rule="evenodd" d="M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z"/></svg> Show');
         });
+        $('#addTrustedProxyBtn').on('click', function () {
+            addTrustedProxyFromInput();
+        });
+        $('#trustedProxyEntryInput').on('keydown', function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                addTrustedProxyFromInput();
+            }
+        });
         $('#addPermanentIpBlacklistEntryBtn').on('click', function () {
             addPermanentIpBlacklistEntryFromInput();
         });
@@ -3165,6 +3343,7 @@
             setPermanentIpBlacklistEntries(securitySettings['auth_permanent_ip_blacklist'] || []);
             setBlockedCountryCodes(securitySettings['auth_blocked_country_codes'] || []);
             setAllowedCountryCodes(securitySettings['auth_allowed_country_codes'] || []);
+            applyProxySettingsUi(securitySettings);
             syncShopSecurityNotices(shopSettings);
             // Downloads settings
             downloadsSettings = result['downloads'] || {};

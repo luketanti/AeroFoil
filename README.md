@@ -467,7 +467,9 @@ The Shop settings also include login protection controls: temporary IP lockout a
 
 If you run AeroFoil behind a reverse proxy (e.g. Nginx Proxy Manager), AeroFoil will only trust `X-Forwarded-For` when explicitly configured.
 
-You can set this via `settings.yaml` or with environment variables (`AEROFOIL_TRUST_PROXY_HEADERS` and `AEROFOIL_TRUSTED_PROXIES`).
+You can set this from **Settings → Shop → Reverse Proxy**, via `settings.yaml`, or with environment variables (`AEROFOIL_TRUST_PROXY_HEADERS` and `AEROFOIL_TRUSTED_PROXIES`).
+
+The Reverse Proxy panel shows the peer address and `X-Forwarded-For` value of your current request, so you can see which address your proxy connects from. Environment variables take precedence: when one is set, the matching field is read-only in the UI. Catch-all ranges such as `0.0.0.0/0` or `::/0` are rejected because they would let any client spoof its IP address.
 
 In `config/settings.yaml`:
 
