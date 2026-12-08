@@ -39,7 +39,7 @@ from app.library import _get_nsz_runner, _ensure_unique_path
 from app import titledb
 from app import metadata_sources
 from app import cheats
-from app.title_requests import create_title_request, list_requests
+from app.title_requests import create_title_request, is_request_approved, list_requests
 import requests
 import re
 import unicodedata
@@ -4229,7 +4229,6 @@ def list_requests_api():
 
     items = list_requests(user_id=current_user.id, include_all=include_all, limit=500)
 
-    # Auto-close open requests whose titles are now in the library.
     # This keeps the requests list actionable without requiring manual admin cleanup.
     try:
         open_requests = [
@@ -4249,6 +4248,7 @@ def list_requests_api():
                     for row in (
                         db.session.query(Titles.title_id)
                         .filter(Titles.title_id.in_(open_title_ids))
+                        .filter(Titles.have_base.is_(True))
                         .all()
                     )
                     if row.title_id
@@ -4294,6 +4294,7 @@ def list_requests_api():
             'user_status': r.status,
             'title_id': r.title_id,
             'title_name': r.title_name,
+            'approved': is_request_approved(r) if include_all else None,
             'user': {
                 'id': primary_user.id if primary_user else None,
                 'user': primary_user.user if primary_user else None,

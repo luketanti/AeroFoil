@@ -182,6 +182,7 @@ def _queue_sabnzbd(client_type, client_cfg, download_url, timeout_seconds=15, **
         download_url=download_url,
         category=common_kwargs["category"],
         timeout_seconds=timeout_seconds,
+        accept_obfuscated=bool(kwargs.get("accept_obfuscated")),
         **queue_options,
     )
 

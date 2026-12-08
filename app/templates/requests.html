@@ -342,9 +342,15 @@
           <div class="text-muted small">${escapeHtml(r.title_id || '')}</div>
         </td>
         <td>${escapeHtml(userLabel)}</td>
-        <td><span class="badge text-bg-secondary">${escapeHtml(r.status || 'open')}</span></td>
+        <td>
+          <span class="badge text-bg-secondary">${escapeHtml(r.status || 'open')}</span>
+          ${r.approved && (r.status || 'open') === 'open' ? '<span class="badge text-bg-success ms-1" title="Approved: base game is downloaded automatically when request downloads are enabled">approved</span>' : ''}
+        </td>
         <td class="text-end">
           <div class="btn-group btn-group-sm" role="group">
+            ${!r.approved && (r.status || 'open') === 'open' ? `<button class="btn btn-outline-success approve-request-btn" data-title-id="${escapeHtml(r.title_id || '')}" data-title-name="${escapeHtml(r.title_name || '')}" title="Approve for automatic download">
+              <i class="bi bi-check2-circle"></i> Approve
+            </button>` : ''}
             <button class="btn btn-warning search-request-btn" data-title-id="${escapeHtml(r.title_id || '')}" data-title-name="${escapeHtml(r.title_name || '')}">
               <i class="bi bi-search"></i> Search downloads
             </button>
@@ -449,6 +455,26 @@
     const titleName = btn.getAttribute('data-title-name');
     if (!titleId) return;
     await searchDownloadsForRequest(titleId, titleName);
+  });
+
+  document.addEventListener('click', async (e) => {
+    if (!isAdmin) return;
+    const btn = e.target.closest('.approve-request-btn');
+    if (!btn) return;
+    const titleId = btn.getAttribute('data-title-id');
+    if (!titleId) return;
+    btn.setAttribute('disabled', 'true');
+    try {
+      // Approving = the admin joins the request as a requester.
+      const data = await apiPost('/api/requests', { title_id: titleId, title_name: btn.getAttribute('data-title-name') || '' });
+      if (!data || data.success !== true) {
+        alert((data && data.message) ? data.message : 'Approve failed.');
+        return;
+      }
+      await refreshAdminRequests();
+    } finally {
+      btn.removeAttribute('disabled');
+    }
   });
 
   document.addEventListener('click', async (e) => {

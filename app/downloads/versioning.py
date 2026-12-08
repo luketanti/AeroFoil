@@ -83,8 +83,7 @@ def _collect_update_file_versions(file_entries, exclude_russian=False):
         lowered = name.lower()
         if exclude_russian and ("russian" in lowered or "rus" in lowered):
             continue
-        # Base-release filenames can include version-like tokens, but they are not updates.
-        if _is_base_app_id_name(name):
+        if _is_base_app_id_name(name) or _looks_like_dlc_file(name):
             continue
         internal_version = extract_internal_update_version(name)
         if internal_version is not None and internal_version > 0:
@@ -133,6 +132,22 @@ def select_update_entry_ids(file_entries, expected_update_number=None, expected_
         highest_semantic = max(version for version, _entry_id in semantic_versions)
         return [entry_id for version, entry_id in semantic_versions if version == highest_semantic]
     return []
+
+
+def extract_app_id_from_name(name):
+    return _extract_app_id_from_name(name)
+
+
+def file_names_identify_content(file_names):
+    for raw_name in file_names or []:
+        name = _normalize_leaf_name(raw_name)
+        if not name:
+            continue
+        if _extract_app_id_from_name(name) or extract_internal_update_version(name) is not None:
+            return True
+        if any(version != (0, 0, 0) for version in _extract_semantic_versions(name)):
+            return True
+    return False
 
 
 def select_update_file_indices(file_names, expected_update_number=None, expected_version=None, exclude_russian=False):

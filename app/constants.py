@@ -117,6 +117,11 @@ DEFAULT_SETTINGS = {
         "blacklist_terms": [],
         "search_prefix": "",
         "search_suffix": "",
+        "request_downloads": {
+            "enabled": False,
+            "per_run": 5,
+            "max_size_gb": 0,
+        },
         "search_char_replacements": [
             {"from": "™", "to": ""},
             {"from": "®", "to": ""},

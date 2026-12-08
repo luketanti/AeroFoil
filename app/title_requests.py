@@ -47,7 +47,7 @@ def create_title_request(user_id, title_id, title_name=None):
     if not title_id:
         return False, 'Missing title_id.', None
 
-    if Titles.query.filter_by(title_id=title_id).first() is not None:
+    if Titles.query.filter_by(title_id=title_id, have_base=True).first() is not None:
         return False, 'Title is already in the library.', None
 
     if not _has_title_request_users_table():
@@ -72,6 +72,25 @@ def create_title_request(user_id, title_id, title_name=None):
     db.session.add(TitleRequestUsers(user_id=user_id, request_id=req.id))
     db.session.commit()
     return True, 'Request created.', req
+
+
+def is_request_approved(req):
+    users = [getattr(link, 'user', None) for link in (getattr(req, 'request_users', None) or [])]
+    users.append(getattr(req, 'user', None))
+    return any(bool(getattr(user, 'admin_access', False)) for user in users if user is not None)
+
+
+def get_approved_base_requests():
+    owned = {row.title_id for row in db.session.query(Titles.title_id).filter(Titles.have_base.is_(True)).all()}
+    query = TitleRequests.query.filter(TitleRequests.status == 'open').options(joinedload(TitleRequests.user))
+    if _has_title_request_users_table():
+        query = query.options(joinedload(TitleRequests.request_users).joinedload(TitleRequestUsers.user))
+    out = []
+    for req in query.order_by(TitleRequests.created_at.asc()).all():
+        title_id = str(req.title_id or '').strip().upper()
+        if title_id and title_id not in owned and is_request_approved(req):
+            out.append((title_id, req.title_name))
+    return out
 
 
 def list_requests(user_id=None, include_all=False, limit=500):
