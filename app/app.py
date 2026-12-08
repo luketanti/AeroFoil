@@ -9,7 +9,6 @@ if PROJECT_DIR not in sys.path:
 from flask import Flask, abort, render_template, request, redirect, url_for, jsonify, send_from_directory, Response, has_app_context, has_request_context, g
 from flask_login import LoginManager, current_user
 from werkzeug.utils import secure_filename
-from werkzeug.security import check_password_hash
 from werkzeug.exceptions import RequestEntityTooLarge
 from sqlalchemy import func, and_, or_, case, literal
 from sqlalchemy import inspect
@@ -1911,9 +1910,10 @@ def _resolve_save_sync_user():
         if not auth or not auth.username or not auth.password:
             return None, 'Save sync requires username/password authentication.', 401
 
-        user = User.query.filter_by(user=auth.username).first()
-        if user is None or not check_password_hash(user.password, auth.password):
-            return None, 'Invalid save sync credentials.', 401
+        _, error, _ = basic_auth(request)
+        user = g.basic_auth_user
+        if user is None:
+            return None, error, 401
 
     if bool(getattr(user, 'frozen', False)):
         message = (getattr(user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
@@ -2766,6 +2766,20 @@ def _get_request_user():
     if auth and auth.username:
         return auth.username
     return None
+
+
+def _get_frozen_request_user():
+    """Frozen account making this request. A basic-auth username only counts once its password verifies."""
+    if current_user.is_authenticated:
+        return current_user if current_user.frozen else None
+    username = _get_request_user()
+    user = User.query.filter_by(user=username).first() if username else None
+    if user is None or not user.frozen:
+        return None
+    # Public shops do not check credentials beforehand.
+    if 'basic_auth_user' not in g:
+        basic_auth(request)
+    return g.basic_auth_user
 
 
 # --- ESRB / age content filter ---------------------------------------------
@@ -3981,9 +3995,8 @@ def tinfoil_access(f):
                 # If the account is frozen, return safe empty responses so clients can display the MOTD.
                 try:
                     if is_shop_client and request.path in ('/', '/api/shop/sections', '/api/frozen/notice'):
-                        username = _get_request_user()
-                        frozen_user = User.query.filter_by(user=username).first() if username else None
-                        if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
+                        frozen_user = _get_frozen_request_user()
+                        if frozen_user is not None:
                             message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
                             if request.path == '/api/shop/sections':
                                 placeholder_item = {
@@ -4034,13 +4047,8 @@ def tinfoil_access(f):
 
         # Auth success: block frozen accounts from accessing the library.
         try:
-            frozen_user = None
-            if current_user.is_authenticated:
-                frozen_user = current_user
-            else:
-                username = _get_request_user()
-                frozen_user = User.query.filter_by(user=username).first() if username else None
-            if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
+            frozen_user = _get_frozen_request_user()
+            if frozen_user is not None:
                 message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
 
                 # Allow safe empty responses for the shop root + sections.
@@ -4296,15 +4304,8 @@ def index():
 
     # Frozen accounts: web UI should only show the MOTD message.
     try:
-        frozen_user = None
-        if current_user.is_authenticated:
-            frozen_user = current_user
-        else:
-            auth = request.authorization
-            username = auth.username if auth and auth.username else None
-            frozen_user = User.query.filter_by(user=username).first() if username else None
-
-        if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
+        frozen_user = _get_frozen_request_user()
+        if frozen_user is not None:
             message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
             return render_template('frozen.html', title='Library', message=message)
     except Exception:

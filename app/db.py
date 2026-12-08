@@ -201,19 +201,19 @@ class User(UserMixin, db.Model):
 
     @property
     def is_admin(self):
-        return self.admin_access
+        return self.has_admin_access()
 
     def has_shop_access(self):
         return bool(self.shop_access) and not bool(self.frozen)
 
     def has_backup_access(self):
-        return self.backup_access
+        return bool(self.backup_access) and not bool(self.frozen)
 
     def has_cheat_access(self):
         return bool(self.cheat_access) and self.has_shop_access()
     
     def has_admin_access(self):
-        return self.admin_access
+        return bool(self.admin_access) and not bool(self.frozen)
 
     def has_access(self, access):
         if access == 'admin':
