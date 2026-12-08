@@ -183,3 +183,30 @@ class RequestAdminActionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CreateTitleRequestBaseCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if _IMPORT_ERROR is not None:
+            raise unittest.SkipTest(f"Missing dependency for request tests: {_IMPORT_ERROR}")
+
+    def test_title_known_only_from_an_update_can_be_requested(self):
+        from unittest.mock import MagicMock
+        from app import title_requests
+
+        titles_model = MagicMock()
+        titles_model.query.filter_by.return_value.first.return_value = None
+        requests_model = MagicMock()
+        requests_model.query.filter_by.return_value.first.return_value = None
+        with (
+            patch.object(title_requests, "Titles", titles_model),
+            patch.object(title_requests, "TitleRequests", requests_model),
+            patch.object(title_requests, "_has_title_request_users_table", return_value=False),
+            patch.object(title_requests, "db"),
+        ):
+            ok, message, _req = title_requests.create_title_request(1, "0100B6E012EBE000", "Example Title")
+
+        self.assertTrue(ok)
+        self.assertEqual(message, "Request created.")
+        titles_model.query.filter_by.assert_called_once_with(title_id="0100B6E012EBE000", have_base=True)

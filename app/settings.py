@@ -315,6 +315,17 @@ def _normalize_download_settings(downloads):
     merged['search_char_replacements'] = _normalize_download_search_char_replacements(
         merged.get('search_char_replacements')
     )
+    request_downloads = dict(defaults.get('request_downloads') or {})
+    request_downloads.update(raw_downloads.get('request_downloads') or {})
+    try:
+        max_size_gb = max(float(request_downloads.get('max_size_gb') or 0), 0.0)
+    except (TypeError, ValueError):
+        max_size_gb = 0.0
+    merged['request_downloads'] = {
+        'enabled': bool(request_downloads.get('enabled')),
+        'per_run': max(0, min(_coerce_int(request_downloads.get('per_run'), 5), 50)),
+        'max_size_gb': max_size_gb,
+    }
     raw_torrent_client = dict(raw_downloads.get('torrent_client') or {})
     if 'min_seeders' not in raw_torrent_client and legacy_min_seeders is not None:
         raw_torrent_client['min_seeders'] = legacy_min_seeders

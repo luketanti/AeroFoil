@@ -27,8 +27,10 @@ from app.downloads.client import (
 from app.downloads.prowlarr import (
     ProwlarrClient,
     filter_results,
+    is_regional_release,
     pick_best_result,
     release_title_contains_name,
+    release_title_names_base,
     release_title_names_update,
     title_tokens,
 )
@@ -1096,7 +1098,8 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
     _clear_failed_pending_downloads(downloads, snapshot)
 
     missing_updates = _get_missing_updates()
-    if not missing_updates:
+    requested_bases = _get_requested_bases(downloads)
+    if not missing_updates and not requested_bases:
         _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
         return
 
@@ -1135,7 +1138,133 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
                 message,
             )
 
+    if requested_bases:
+        _queue_requested_bases(
+            client,
+            requested_bases,
+            downloads,
+            dict(
+                indexer_ids=indexer_ids,
+                categories=categories,
+                search_limit=search_limit,
+                filter_kwargs=dict(
+                    min_seeders=min_seeders,
+                    min_age_minutes=min_age_minutes,
+                    required_terms=required_terms,
+                    required_terms_match=required_terms_match,
+                    blacklist_terms=blacklist_terms,
+                    allowed_protocols=allowed_protocols,
+                ),
+            ),
+        )
+
     _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
+
+
+def _get_requested_bases(downloads):
+    cfg = (downloads or {}).get("request_downloads") or {}
+    if not cfg.get("enabled") or int(cfg.get("per_run") or 0) <= 0:
+        return []
+    try:
+        from app.title_requests import get_approved_base_requests
+        requests = get_approved_base_requests()
+    except Exception as exc:
+        logger.warning("Failed to load approved base-game requests: %s", exc)
+        return []
+    return [
+        (title_id, title_name) for title_id, title_name in requests
+        if not _already_tracked(f"BASE:{title_id}")
+    ]
+
+
+def _queue_requested_bases(client, requested_bases, downloads, search):
+    cfg = downloads.get("request_downloads") or {}
+    per_run = int(cfg.get("per_run") or 0)
+    max_size = float(cfg.get("max_size_gb") or 0) * 1e9
+    library_titles = _get_library_title_tokens()
+    queued = 0
+    for title_id, request_name in requested_bases:
+        if queued >= per_run:
+            break
+        titles_lib.load_titledb()
+        try:
+            title_name = (titles_lib.get_game_info(title_id) or {}).get("name") or request_name or title_id
+        finally:
+            titles_lib.release_titledb()
+        base = {"title_id": title_id, "title_name": title_name, "version": 0, "app_type": APP_TYPE_BASE,
+                "library_titles": library_titles}
+        ok, message = _search_and_queue_base(client, base, downloads, search, max_size)
+        if ok:
+            queued += 1
+        else:
+            logger.info("No base game queued for request %s (%s): %s", title_id, title_name, message)
+
+
+def _get_library_title_tokens():
+    titles_lib.load_titledb()
+    try:
+        return [
+            (title.title_id, title_tokens((titles_lib.get_game_info(title.title_id) or {}).get("name") or title.title_id))
+            for title in get_all_titles() if title.have_base
+        ]
+    finally:
+        titles_lib.release_titledb()
+
+
+def _search_and_queue_base(client, base, downloads, search, max_size=0):
+    query_candidates = _build_queries(base)
+    if not base.get("search_terms"):
+        return False, "Title name has no searchable characters."
+    query = query_candidates[0]
+    logger.info('Prowlarr search (base request): "%s" (title %s)', query, base["title_id"])
+    results = client.search(query, indexer_ids=search["indexer_ids"], categories=search["categories"], limit=search["search_limit"])
+    results = list(results or [])
+    preferred, regional = [], []
+    skipped = {"not this base game": 0, "over size limit": 0, "another library title": 0, "previously rejected": 0}
+    for item in results:
+        if not release_title_names_base(item.get("title"), base["title_name"]):
+            skipped["not this base game"] += 1
+        elif max_size and int(item.get("size") or 0) > max_size:
+            skipped["over size limit"] += 1
+        elif _release_names_other_library_title(item, base):
+            skipped["another library title"] += 1
+        elif _find_rejected_release(base, _release_fingerprint(item)):
+            skipped["previously rejected"] += 1
+        else:
+            (regional if is_regional_release(item.get("title")) else preferred).append(item)
+    result = (
+        pick_best_result(preferred, **search["filter_kwargs"])
+        or pick_best_result(regional, **search["filter_kwargs"])
+    )
+    if not result:
+        filtered = len(preferred) + len(regional)
+        reasons = [f"{count} {reason}" for reason, count in skipped.items() if count]
+        if filtered:
+            reasons.append(f"{filtered} excluded by search filters")
+        return False, f"No matching base release found ({len(results)} result(s){': ' + ', '.join(reasons) if reasons else ''})."
+    protocol = _infer_protocol(download_url=result.get("download_url"), explicit_protocol=result.get("protocol"))
+    if protocol not in (search["filter_kwargs"].get("allowed_protocols") or []) or not result.get("download_url"):
+        return False, "No usable download for the selected release."
+    release = _release_fingerprint(result)
+    release["protocol"] = protocol
+    client_cfg = _get_protocol_client_cfg(downloads, protocol)
+    ok, message, item_id = queue_download(
+        protocol, client_cfg, result["download_url"], expected_name=result.get("title"), exclude_russian=True,
+    )
+    if not ok:
+        return False, message
+    _track_pending(
+        f"BASE:{base['title_id']}",
+        base,
+        item_id,
+        expected_name=result.get("title"),
+        protocol=protocol,
+        client_type=client_cfg.get("type"),
+        release=release,
+        extra={"request_base": True},
+    )
+    logger.info("Queued %s base game %s for request: %s", protocol, base["title_id"], result.get("title"))
+    return True, "Queued download."
 
 
 def manual_search_update(title_id, version):
@@ -1938,7 +2067,7 @@ def _match_completed_item(info, completed_items):
 
 
 def _resolve_completed_update_info(info, completed_item):
-    if not isinstance(info, dict):
+    if not isinstance(info, dict) or info.get("request_base"):
         return info
     title_id = str(info.get("title_id") or "").strip()
     version = info.get("version")
@@ -2604,6 +2733,22 @@ def _identify_update_candidate_mismatch(update_path, title_id):
     return f"contains {app_id}, not an update of {requested}", (f"{app_id[:-3]}000" if app_id.endswith("800") else None)
 
 
+def _identify_base_mismatch(src_path, title_id):
+    requested = str(title_id or "").strip().upper()
+    found = []
+    for path in _iter_importable_download_files(src_path):
+        for content in _identify_contents(path):
+            content_type = str(content.get("type") or "").strip().upper()
+            content_title_id = str(content.get("title_id") or "").strip().upper()
+            if content_type == APP_TYPE_BASE and content_title_id == requested:
+                return None
+            if content_type and content_title_id:
+                found.append(f"{content_type} {content.get('app_id') or content_title_id}")
+    if found:
+        return f"contains {', '.join(sorted(set(found)))}, not the base game {requested}"
+    return None
+
+
 def _download_has_base(src_path, title_id):
     wanted = str(title_id or "").strip().upper()
     return any(
@@ -2658,6 +2803,13 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
                 return None, f"duplicate update: {mismatch} (base {other_title_id} not in library)"
             logger.warning("Completed download %s %s; importing it as generic content.", src_path, mismatch)
             import_as_update = False
+
+    if update_info and update_info.get("request_base"):
+        mismatch = _identify_base_mismatch(src_path, update_info.get("title_id"))
+        if mismatch:
+            _report_mismatch(mismatch)
+            logger.warning("Requested base download %s %s; not importing.", src_path, mismatch)
+            return None, f"duplicate basegame: {mismatch}"
 
     if import_as_update:
         title_id = update_info.get("title_id")
