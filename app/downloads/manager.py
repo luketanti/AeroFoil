@@ -24,6 +24,7 @@ from app.downloads.client import (
     remove_completed_download,
 )
 from app.downloads.prowlarr import ProwlarrClient, filter_results, pick_best_result
+from app.downloads.update_selection import NZB_UPDATE_SELECTION_ERROR, TORRENT_UPDATE_SELECTION_ERROR
 from app.downloads.versioning import extract_internal_update_version
 from app.library import _ensure_unique_path, _sanitize_component, enqueue_cleanup_roots, enqueue_organize_paths
 from app.settings import load_settings
@@ -37,6 +38,7 @@ _state = {
     "pending": {},  # key -> info
     "completed": set(),
     "completed_at": {},  # key -> time the key was completed
+    "rejected_releases": {},  # key -> {release id -> time it was rejected or failed}
     "completed_identities": set(),
     "duplicates": [],
 }
@@ -45,6 +47,10 @@ _state_loaded = False
 # requested version is known to be present. Long enough to avoid re-downloading a
 # release that turned out not to contain it, short enough to retry another release.
 _COMPLETED_KEY_COOLDOWN_SECONDS = 24 * 60 * 60
+# A release that update selection rejected, or whose job failed, is skipped for
+# that update this long, so the same bad release is not grabbed on every run.
+_REJECTED_RELEASE_TTL_SECONDS = 30 * 24 * 60 * 60
+_UPDATE_SELECTION_ERRORS = frozenset({TORRENT_UPDATE_SELECTION_ERROR, NZB_UPDATE_SELECTION_ERROR})
 _DOWNLOADS_STATE_FILE = os.path.join(DATA_DIR, "downloads_state.json")
 _DOWNLOADS_CONTENT_INDEX_FILE = os.path.join(DATA_DIR, "downloads_content.index.sqlite3")
 _SNAKE_PASS_BASE_TITLE_ID = "0100B3A017864000"
@@ -342,6 +348,7 @@ def _serialize_downloads_state_locked():
             if isinstance(identity, (tuple, list)) and len(identity) == 3
         ],
         "duplicates": [dict(entry) for entry in duplicates if isinstance(entry, dict)],
+        "rejected_releases": _clean_rejected_releases(_state.get("rejected_releases")),
     }
 
 
@@ -382,6 +389,7 @@ def _load_downloads_state_locked():
                 for key, value in (completed_at or {}).items()
                 if isinstance(value, (int, float))
             } if isinstance(completed_at, dict) else {}
+            _state["rejected_releases"] = _clean_rejected_releases(raw.get("rejected_releases"))
             restored_identities = set()
             for identity in completed_identities or []:
                 if isinstance(identity, (tuple, list)) and len(identity) == 3:
@@ -400,6 +408,7 @@ def _load_downloads_state_locked():
         _state["pending"] = {}
         _state["completed"] = set()
         _state["completed_at"] = {}
+        _state["rejected_releases"] = {}
         _state["completed_identities"] = set()
         _state["duplicates"] = []
     _state_loaded = True
@@ -1094,6 +1103,70 @@ def queue_download_url(download_url, expected_name=None, update_only=False, dlc_
     return False, message
 
 
+def _clean_rejected_releases(raw):
+    cleaned = {}
+    if not isinstance(raw, dict):
+        return cleaned
+    for key, releases in raw.items():
+        if not isinstance(releases, dict):
+            continue
+        kept = {
+            str(release_id): float(rejected_at)
+            for release_id, rejected_at in releases.items()
+            if release_id and isinstance(rejected_at, (int, float))
+        }
+        if kept:
+            cleaned[str(key)] = kept
+    return cleaned
+
+
+def _release_identity(result):
+    """A stable identifier for an indexer release, or None if it has none."""
+    if not isinstance(result, dict):
+        return None
+    raw = result.get("raw") if isinstance(result.get("raw"), dict) else {}
+    for value in (raw.get("guid"), result.get("info_url"), result.get("download_url")):
+        text = str(value or "").strip()
+        if text:
+            return text
+    title = str(result.get("title") or "").strip()
+    return f"{result.get('indexer_id')}:{title}" if title else None
+
+
+def _remember_rejected_release_locked(key, release_id, now=None):
+    if not key or not release_id:
+        return
+    releases = _state.setdefault("rejected_releases", {}).setdefault(key, {})
+    releases[str(release_id)] = time.time() if now is None else now
+
+
+def _rejected_release_ids_locked(key, now=None):
+    now = time.time() if now is None else now
+    all_releases = _state.setdefault("rejected_releases", {})
+    releases = all_releases.get(key) or {}
+    live = {
+        release_id: rejected_at
+        for release_id, rejected_at in releases.items()
+        if now - float(rejected_at) < _REJECTED_RELEASE_TTL_SECONDS
+    }
+    if live:
+        all_releases[key] = live
+    else:
+        all_releases.pop(key, None)
+    return set(live)
+
+
+def _excluded_releases_for_search(key):
+    """Releases to skip for this update: ones already rejected, plus the release
+    of a previous job for it that failed or was cancelled."""
+    with _state_lock:
+        previous = _state["pending"].get(key)
+        if isinstance(previous, dict) and _is_retryable_pending(previous) and previous.get("release_id"):
+            _remember_rejected_release_locked(key, previous.get("release_id"))
+            _persist_downloads_state_locked()
+        return _rejected_release_ids_locked(key)
+
+
 def _search_and_queue(
     client,
     update,
@@ -1122,6 +1195,7 @@ def _search_and_queue(
         if known_highest >= requested_version:
             return False, f"duplicate update: {update['title_id']} v{requested_version} already known (latest v{known_highest})"
 
+    excluded_releases = _excluded_releases_for_search(key)
     query_candidates = _build_queries(update)
     result = None
     for query in query_candidates:
@@ -1132,6 +1206,17 @@ def _search_and_queue(
             update.get("version"),
         )
         results = client.search(query, indexer_ids=indexer_ids, categories=categories, limit=search_limit)
+        if excluded_releases:
+            skipped = [item for item in results or [] if _release_identity(item) in excluded_releases]
+            if skipped:
+                logger.info(
+                    "Skipping %s release(s) previously rejected for %s v%s: %s",
+                    len(skipped),
+                    update.get("title_id"),
+                    update.get("version"),
+                    ", ".join(str(item.get("title") or "") for item in skipped),
+                )
+                results = [item for item in results if item not in skipped]
         result = pick_best_result(
             results,
             title_id=update["title_id"],
@@ -1178,6 +1263,7 @@ def _search_and_queue(
             expected_name=result.get("title"),
             protocol=protocol,
             client_type=client_cfg.get("type"),
+            release_id=_release_identity(result),
         )
         logger.info(
             "Queued %s update %s v%s: %s",
@@ -1187,6 +1273,18 @@ def _search_and_queue(
             result.get("title"),
         )
         return True, "Queued download."
+    if message in _UPDATE_SELECTION_ERRORS:
+        # The release does not contain the requested update. Remember it, or the
+        # next run picks the same release and is rejected again (#196).
+        with _state_lock:
+            _remember_rejected_release_locked(key, _release_identity(result))
+            _persist_downloads_state_locked()
+        logger.info(
+            "Release rejected for %s v%s and will be skipped: %s",
+            update.get("title_id"),
+            update.get("version"),
+            result.get("title"),
+        )
     return False, message
 
 
@@ -1601,7 +1699,7 @@ def _reconcile_missing_pending_downloads(downloads, snapshot):
     return removed
 
 
-def _track_pending(key, update, item_id, expected_name=None, protocol=None, client_type=None):
+def _track_pending(key, update, item_id, expected_name=None, protocol=None, client_type=None, release_id=None):
     _ensure_downloads_state_loaded()
     normalized_id = _normalize_pending_item_id(item_id, protocol=protocol)
     with _state_lock:
@@ -1621,6 +1719,7 @@ def _track_pending(key, update, item_id, expected_name=None, protocol=None, clie
             "last_seen_status": None,
             "last_seen_path": None,
             "missing_since": None,
+            "release_id": release_id,
         }
         _persist_downloads_state_locked()
 
@@ -1890,6 +1989,9 @@ def _process_tracked_completed_item_locked(key, info, bucket):
             _state["pending"].pop(key, None)
             _state["completed"].add(key)
             _state.setdefault("completed_at", {})[key] = time.time()
+            # If this release did not deliver the requested version, a later retry
+            # must not pick it again; if it did, the update is never searched again.
+            _remember_rejected_release_locked(key, info.get("release_id"))
             identity = _get_pending_identity(match) or _get_pending_identity(info)
             if identity:
                 _get_completed_identities_locked().add(identity)
@@ -1913,6 +2015,9 @@ def _process_tracked_completed_item_locked(key, info, bucket):
     _state["pending"].pop(key, None)
     _state["completed"].add(key)
     _state.setdefault("completed_at", {})[key] = time.time()
+    # If this release did not deliver the requested version, a later retry
+    # must not pick it again; if it did, the update is never searched again.
+    _remember_rejected_release_locked(key, info.get("release_id"))
     identity = _get_pending_identity(match) or _get_pending_identity(info)
     if identity:
         _get_completed_identities_locked().add(identity)
