@@ -414,7 +414,7 @@ class QueueRoutingTests(unittest.TestCase):
         self.assertIsNone(item_id)
         restrict_mock.assert_called_once()
         resume_mock.assert_called_once()
-        delete_job_mock.assert_called_once_with("http://sab.local", "secret", "nzo123", timeout_seconds=15)
+        delete_job_mock.assert_called_once_with("http://sab.local", "secret", "nzo123", timeout_seconds=15, delete_files=True)
 
     @patch("app.downloads.manager.queue_download")
     @patch("app.downloads.manager.load_settings")
@@ -1340,7 +1340,7 @@ class SabSelectionTests(unittest.TestCase):
         self.assertIsNone(item_id)
         restrict_mock.assert_called_once()
         resume_mock.assert_called_once()
-        delete_job_mock.assert_called_once_with("http://sab.local", "secret", "nzo123", timeout_seconds=15)
+        delete_job_mock.assert_called_once_with("http://sab.local", "secret", "nzo123", timeout_seconds=15, delete_files=True)
 
     @patch("app.downloads.usenet_client._sab_request")
     def test_list_active_exposes_queue_speed_only_in_summary_metadata(self, sab_request_mock):

@@ -1,5 +1,6 @@
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urljoin
 
@@ -84,6 +85,7 @@ def _normalize_result(item):
         "leechers": int(item.get("leechers") or 0),
         "download_url": item.get("downloadUrl") or "",
         "info_url": item.get("infoUrl") or "",
+        "guid": str(item.get("guid") or ""),
         "indexer_id": item.get("indexerId"),
         "indexer": item.get("indexer") or item.get("indexerName") or "",
         "protocol": protocol,
@@ -195,6 +197,55 @@ def _has_version(text, version):
 
 def _extract_internal_version_token(text):
     return extract_internal_update_version(text)
+
+
+_UPDATE_MARKER_TOKENS = ("update", "upd")
+_VERSION_PART_TOKEN_RE = re.compile(r"^v?\d+[a-z]?$")
+_TITLE_ID_TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _release_title_tokens(text):
+    text = re.sub("[™®©]", "", str(text or "")).replace("&", " and ")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    return _normalize_text(text).split()
+
+
+def title_tokens(text):
+    return _release_title_tokens(text)
+
+
+def release_title_contains_name(release_title, title_name):
+    name_tokens = _release_title_tokens(title_name)
+    release_tokens = _release_title_tokens(release_title)
+    size = len(name_tokens)
+    return bool(name_tokens) and any(
+        release_tokens[index:index + size] == name_tokens for index in range(len(release_tokens) - size + 1)
+    )
+
+
+def release_title_names_update(release_title, title_name, version=None):
+    expected_version = None
+    if version is not None:
+        try:
+            expected_version = int(version)
+        except (TypeError, ValueError):
+            expected_version = None
+    advertised_version = _extract_internal_version_token(release_title)
+    if expected_version is not None and advertised_version not in (None, expected_version):
+        return False
+    name_tokens = _release_title_tokens(title_name)
+    release_tokens = _release_title_tokens(release_title)
+    if not name_tokens or release_tokens[:len(name_tokens)] != name_tokens:
+        return False
+    if expected_version is not None and advertised_version == expected_version:
+        return True
+    for token in release_tokens[len(name_tokens):]:
+        if token in _UPDATE_MARKER_TOKENS:
+            return True
+        if _VERSION_PART_TOKEN_RE.match(token) or _TITLE_ID_TOKEN_RE.match(token):
+            continue
+        return False
+    return False
 
 
 def filter_results(results, min_seeders=0, min_age_minutes=0, required_terms=None, required_terms_match="all", blacklist_terms=None):

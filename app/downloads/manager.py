@@ -1,3 +1,4 @@
+import datetime
 import logging
 import os
 import re
@@ -23,8 +24,16 @@ from app.downloads.client import (
     remove_active_download,
     remove_completed_download,
 )
-from app.downloads.prowlarr import ProwlarrClient, filter_results, pick_best_result
-from app.downloads.versioning import extract_internal_update_version
+from app.downloads.prowlarr import (
+    ProwlarrClient,
+    filter_results,
+    pick_best_result,
+    release_title_contains_name,
+    release_title_names_update,
+    title_tokens,
+)
+from app.downloads.update_selection import NZB_UPDATE_SELECTION_ERROR, TORRENT_UPDATE_SELECTION_ERROR
+from app.downloads.versioning import extract_app_id_from_name, extract_internal_update_version
 from app.library import _ensure_unique_path, _sanitize_component, enqueue_cleanup_roots, enqueue_organize_paths
 from app.settings import load_settings
 from app.utils import get_supported_content_extension, is_supported_content_path, is_wrapped_content_path
@@ -38,6 +47,7 @@ _state = {
     "completed": set(),
     "completed_identities": set(),
     "duplicates": [],
+    "rejected_releases": [],
 }
 _state_loaded = False
 _DOWNLOADS_STATE_FILE = os.path.join(DATA_DIR, "downloads_state.json")
@@ -45,6 +55,14 @@ _DOWNLOADS_CONTENT_INDEX_FILE = os.path.join(DATA_DIR, "downloads_content.index.
 _SNAKE_PASS_BASE_TITLE_ID = "0100B3A017864000"
 _SNAKE_PASS_BASE_MIN_VERSION = 1
 _PENDING_MISSING_GRACE_SECONDS = 30
+_REJECTED_RELEASE_TTL_SECONDS = 30 * 24 * 3600
+_FAILED_RELEASE_TTL_SECONDS = 7 * 24 * 3600
+_REJECTED_RELEASES_MAX = 500
+_MAX_RELEASE_ATTEMPTS_PER_SEARCH = 3
+_RELEASE_DATE_SLACK_DAYS = 2
+_SAME_POST_SIZE_TOLERANCE = 0.01
+_SAME_POST_MAX_HOURS_APART = 24
+_RELEASE_SELECTION_ERRORS = (NZB_UPDATE_SELECTION_ERROR, TORRENT_UPDATE_SELECTION_ERROR)
 
 
 def _get_prowlarr_timeout_seconds(prowlarr_cfg):
@@ -332,6 +350,7 @@ def _serialize_downloads_state_locked():
             if isinstance(identity, (tuple, list)) and len(identity) == 3
         ],
         "duplicates": [dict(entry) for entry in duplicates if isinstance(entry, dict)],
+        "rejected_releases": [dict(entry) for entry in _get_rejected_releases_locked()],
     }
 
 
@@ -375,6 +394,12 @@ def _load_downloads_state_locked():
                 _state["duplicates"] = [dict(entry) for entry in duplicates if isinstance(entry, dict)][-200:]
             else:
                 _state["duplicates"] = []
+            rejected_releases = raw.get("rejected_releases") if isinstance(raw, dict) else []
+            _state["rejected_releases"] = [
+                dict(entry) for entry in (rejected_releases if isinstance(rejected_releases, list) else [])
+                if isinstance(entry, dict)
+            ]
+            _prune_rejected_releases_locked()
             try:
                 _state["last_run"] = float(raw.get("last_run") or 0.0)
             except Exception:
@@ -385,6 +410,7 @@ def _load_downloads_state_locked():
         _state["completed"] = set()
         _state["completed_identities"] = set()
         _state["duplicates"] = []
+        _state["rejected_releases"] = []
     _state_loaded = True
     return
 
@@ -392,6 +418,214 @@ def _load_downloads_state_locked():
 def _ensure_downloads_state_loaded():
     with _state_lock:
         _load_downloads_state_locked()
+
+
+def _release_fingerprint(result):
+    result = result or {}
+    try:
+        size = max(int(result.get("size") or 0), 0)
+    except (TypeError, ValueError):
+        size = 0
+    return {
+        "guid": str(result.get("guid") or result.get("info_url") or "").strip(),
+        "title": str(result.get("title") or "").strip(),
+        "indexer": str(result.get("indexer") or "").strip(),
+        "size": size,
+        "protocol": str(result.get("protocol") or "").strip().lower(),
+        "published_at": str(result.get("published_at") or "").strip(),
+    }
+
+
+def _get_rejected_releases_locked():
+    entries = _state.get("rejected_releases")
+    if not isinstance(entries, list):
+        entries = []
+        _state["rejected_releases"] = entries
+    return entries
+
+
+def _is_rejected_release_expired(entry, now):
+    ttl = _FAILED_RELEASE_TTL_SECONDS if entry.get("kind") == "failed" else _REJECTED_RELEASE_TTL_SECONDS
+    try:
+        timestamp = float(entry.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        timestamp = 0.0
+    return (now - timestamp) >= ttl
+
+
+def _prune_rejected_releases_locked(now=None):
+    now = time.time() if now is None else now
+    entries = _get_rejected_releases_locked()
+    kept = [entry for entry in entries if isinstance(entry, dict) and not _is_rejected_release_expired(entry, now)]
+    kept = kept[-_REJECTED_RELEASES_MAX:]
+    if len(kept) == len(entries):
+        return False
+    entries[:] = kept
+    return True
+
+
+def _rejected_release_matches(entry, title_id, version, release):
+    if str(entry.get("title_id") or "").strip().upper() != title_id:
+        return False
+    entry_version = entry.get("version")
+    if entry_version is not None and str(entry_version) != str(version):
+        return False
+    entry_guid = str(entry.get("guid") or "")
+    release_guid = str(release.get("guid") or "")
+    if entry_guid and entry_guid == release_guid:
+        return True
+    entry_title = _normalize_match_text(entry.get("title"))
+    if not entry_title or entry_title != _normalize_match_text(release.get("title")):
+        return False
+    if entry.get("kind") == "failed" and entry_guid:
+        return _is_same_post(entry, release)
+    return True
+
+
+def _posted_at(value):
+    try:
+        posted = datetime.datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return posted if posted.tzinfo else posted.replace(tzinfo=datetime.timezone.utc)
+
+
+def _is_same_post(entry, release):
+    try:
+        entry_size, release_size = int(entry.get("size") or 0), int(release.get("size") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not entry_size or not release_size or abs(entry_size - release_size) > _SAME_POST_SIZE_TOLERANCE * max(entry_size, release_size):
+        return False
+    entry_posted, release_posted = _posted_at(entry.get("published_at")), _posted_at(release.get("published_at"))
+    if entry_posted is None or release_posted is None:
+        return True
+    return abs((entry_posted - release_posted).total_seconds()) <= _SAME_POST_MAX_HOURS_APART * 3600
+
+
+def _find_rejected_release(update, release):
+    title_id = str((update or {}).get("title_id") or "").strip().upper()
+    if not title_id:
+        return None
+    version = (update or {}).get("version")
+    _ensure_downloads_state_loaded()
+    with _state_lock:
+        _prune_rejected_releases_locked()
+        for entry in _get_rejected_releases_locked():
+            if _rejected_release_matches(entry, title_id, version, release):
+                return dict(entry)
+    return None
+
+
+def _record_rejected_release_locked(title_id, version, release, reason, kind="rejected"):
+    title_id = str(title_id or "").strip().upper()
+    release = dict(release or {})
+    if not title_id or not (release.get("guid") or release.get("title")):
+        return
+    try:
+        version = int(version) if version is not None else None
+    except (TypeError, ValueError):
+        version = None
+    entries = _get_rejected_releases_locked()
+    entries[:] = [
+        entry for entry in entries
+        if not (
+            isinstance(entry, dict)
+            and entry.get("kind", "rejected") == kind
+            and entry.get("version") == version
+            and _rejected_release_matches(entry, title_id, version, release)
+        )
+    ]
+    entries.append({
+        "title_id": title_id,
+        "version": version,
+        "kind": kind,
+        "guid": str(release.get("guid") or ""),
+        "title": str(release.get("title") or ""),
+        "indexer": str(release.get("indexer") or ""),
+        "size": release.get("size") or 0,
+        "protocol": str(release.get("protocol") or ""),
+        "published_at": str(release.get("published_at") or ""),
+        "reason": str(reason or kind),
+        "timestamp": int(time.time()),
+    })
+    _prune_rejected_releases_locked()
+    _persist_downloads_state_locked()
+    logger.info(
+        "Remembering %s release for %s%s, later searches will skip it: %s (%s)",
+        kind,
+        title_id,
+        f" v{version}" if version is not None else "",
+        release.get("title") or release.get("guid"),
+        reason,
+    )
+
+
+def _get_pending_release_locked(info, item=None):
+    release = dict((info or {}).get("release") or {})
+    if not release.get("title"):
+        release["title"] = str((info or {}).get("expected_name") or (item or {}).get("name") or "").strip()
+    if not release.get("protocol"):
+        release["protocol"] = str((info or {}).get("protocol") or "").strip().lower()
+    return release
+
+
+def _is_encrypted_paused_job(item):
+    status = str((item or {}).get("status") or "").strip().lower()
+    return status == "paused" and "ENCRYPTED" in ((item or {}).get("labels") or [])
+
+
+def _clear_failed_pending_downloads(downloads, snapshot=None):
+    with _state_lock:
+        tracked = {
+            key: dict(info) for key, info in (_state.get("pending") or {}).items()
+            if isinstance(info, dict) and info.get("title_id") and info.get("version") is not None
+        }
+    protocols = {str(info.get("protocol") or "").strip().lower() for info in tracked.values()}
+    cleared = 0
+    for protocol, client_cfg in _get_completed_poll_targets(downloads):
+        if protocol not in protocols:
+            continue
+        if isinstance(snapshot, dict):
+            history = _get_snapshot_protocol_bucket(snapshot, protocol, "completed_by_protocol").get("items") or []
+            active = _get_snapshot_protocol_bucket(snapshot, protocol, "active_by_protocol").get("items") or []
+        else:
+            try:
+                history = list_history_downloads(protocol, client_cfg)
+                active = list_active_downloads(protocol, client_cfg)
+            except Exception as exc:
+                logger.warning("Failed to load %s history for failed downloads: %s", protocol, exc)
+                continue
+        failed = [item for item in history if _normalize_terminal_queue_state(item) == "failed"]
+        encrypted = [item for item in active if _is_encrypted_paused_job(item)]
+        for key, info in tracked.items():
+            if str(info.get("protocol") or "").strip().lower() != protocol:
+                continue
+            match = _match_completed_item(info, failed)
+            if match:
+                reason = f"download failed: {str(match.get('state_reason') or '').strip() or 'unknown error'}"
+                version, kind, remove = None, "failed", remove_completed_download
+            else:
+                match = _match_completed_item(info, encrypted)
+                if not match:
+                    continue
+                reason = "encrypted RAR (password-protected)"
+                version, kind, remove = info["version"], "rejected", remove_active_download
+            with _state_lock:
+                if key not in _state["pending"]:
+                    continue
+                _state["pending"].pop(key, None)
+                _record_rejected_release_locked(
+                    info["title_id"], version, _get_pending_release_locked(info, match), reason, kind=kind,
+                )
+            item_id = match.get("id") or match.get("hash")
+            if item_id:
+                ok, message = remove(protocol, client_cfg, item_id, delete_files=True)
+                if not ok:
+                    logger.warning("Failed to remove %s %s item %s: %s", kind, protocol, item_id, message)
+            logger.info("Cleared %s download for %s v%s: %s (%s)", kind, info["title_id"], info["version"], match.get("name"), reason)
+            cleared += 1
+    return cleared
 
 
 def _get_snapshot_protocol_bucket(snapshot, protocol, bucket_name):
@@ -592,6 +826,7 @@ def get_downloads_state():
             "pending": pending_items,
             "completed": sorted(_state["completed"]),
             "duplicates": list(_state.get("duplicates") or []),
+            "rejected_releases": [dict(entry) for entry in reversed(_get_rejected_releases_locked())],
             "warnings": _get_download_capability_warnings(downloads),
         }
 
@@ -858,6 +1093,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
     snapshot = _get_download_activity_snapshot(downloads)
     _restore_pending_from_active(downloads, snapshot=snapshot)
     _reconcile_missing_pending_downloads(downloads, snapshot)
+    _clear_failed_pending_downloads(downloads, snapshot)
 
     missing_updates = _get_missing_updates()
     if not missing_updates:
@@ -876,7 +1112,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
     min_age_minutes = _get_usenet_min_age_minutes(downloads)
 
     for update in missing_updates:
-        _search_and_queue(
+        ok, message = _search_and_queue(
             client=client,
             update=update,
             downloads=downloads,
@@ -891,6 +1127,13 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
             allow_duplicates=False,
             allowed_protocols=allowed_protocols,
         )
+        if not ok:
+            logger.info(
+                "No update queued for %s v%s: %s",
+                update.get("title_id"),
+                update.get("version"),
+                message,
+            )
 
     _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
 
@@ -1106,8 +1349,16 @@ def _search_and_queue(
             return False, f"duplicate update: {update['title_id']} v{requested_version} already known (latest v{known_highest})"
 
     query_candidates = _build_queries(update)
-    result = None
+    if not update.get("search_terms"):
+        return False, "Title name has no searchable characters."
+    attempted = set()
+    skipped_rejected = set()
+    skipped_older = set()
+    skipped_other_title = set()
+    last_rejection = None
     for query in query_candidates:
+        if len(attempted) >= _MAX_RELEASE_ATTEMPTS_PER_SEARCH:
+            break
         logger.info(
             'Prowlarr search (queue): "%s" (title %s v%s)',
             query,
@@ -1115,34 +1366,94 @@ def _search_and_queue(
             update.get("version"),
         )
         results = client.search(query, indexer_ids=indexer_ids, categories=categories, limit=search_limit)
-        result = pick_best_result(
-            results,
-            title_id=update["title_id"],
-            version=update["version"],
-            min_seeders=min_seeders,
-            min_age_minutes=min_age_minutes,
-            required_terms=required_terms,
-            required_terms_match=required_terms_match,
-            blacklist_terms=blacklist_terms,
-            allowed_protocols=allowed_protocols,
-            require_exact_version=require_exact_version,
-        )
-        if result:
-            break
-    if not result:
-        return False, "No matching results found."
+        candidates = []
+        for item in results or []:
+            fingerprint = _release_fingerprint(item)
+            release_key = (fingerprint["guid"], fingerprint["title"])
+            if _find_rejected_release(update, fingerprint):
+                skipped_rejected.add(release_key)
+                continue
+            if _is_posted_before_update(item, update):
+                skipped_older.add(release_key)
+                continue
+            if _release_names_other_library_title(item, update):
+                skipped_other_title.add(release_key)
+                continue
+            candidates.append((release_key, item))
+        while len(attempted) < _MAX_RELEASE_ATTEMPTS_PER_SEARCH:
+            remaining = [item for release_key, item in candidates if release_key not in attempted]
+            if attempted:
+                title_name = update.get("title_name") or update["title_id"]
+                remaining = [item for item in remaining if release_title_contains_name(item.get("title"), title_name)]
+            result = pick_best_result(
+                remaining,
+                title_id=update["title_id"],
+                version=update["version"],
+                min_seeders=min_seeders,
+                min_age_minutes=min_age_minutes,
+                required_terms=required_terms,
+                required_terms_match=required_terms_match,
+                blacklist_terms=blacklist_terms,
+                allowed_protocols=allowed_protocols,
+                require_exact_version=require_exact_version,
+            )
+            if not result:
+                break
+            fingerprint = _release_fingerprint(result)
+            attempted.add((fingerprint["guid"], fingerprint["title"]))
+            ok, message, rejected = _queue_search_result(key, update, result, downloads, allowed_protocols)
+            if ok or not rejected:
+                return ok, message
+            last_rejection = message
+    if last_rejection:
+        return False, last_rejection
+    skipped = []
+    if skipped_rejected:
+        skipped.append(f"{len(skipped_rejected)} previously rejected")
+    if skipped_older:
+        skipped.append(f"{len(skipped_older)} posted before v{update.get('version')} ({update.get('release_date')})")
+    if skipped_other_title:
+        skipped.append(f"{len(skipped_other_title)} for another library title")
+    if skipped:
+        return False, f"No matching results found ({', '.join(skipped)} skipped)."
+    return False, "No matching results found."
 
+
+def _release_names_other_library_title(result, update):
+    library_titles = (update or {}).get("library_titles")
+    if not library_titles:
+        return None
+    release = title_tokens(result.get("title"))
+    own = title_tokens(update.get("title_name") or update.get("title_id"))
+    for other_title_id, other in library_titles:
+        if other_title_id != update.get("title_id") and len(other) > len(own) and release[:len(other)] == other:
+            return other_title_id
+    return None
+
+
+def _is_posted_before_update(result, update):
+    try:
+        update_date = datetime.date.fromisoformat(str((update or {}).get("release_date") or "")[:10])
+        posted_date = datetime.date.fromisoformat(str((result or {}).get("published_at") or "")[:10])
+    except ValueError:
+        return False
+    return posted_date < update_date - datetime.timedelta(days=_RELEASE_DATE_SLACK_DAYS)
+
+
+def _queue_search_result(key, update, result, downloads, allowed_protocols):
     protocol = _infer_protocol(
         download_url=result.get("download_url"),
         explicit_protocol=result.get("protocol"),
     )
     if protocol not in (allowed_protocols or []):
-        return False, f"No {protocol or 'matching'} client is configured."
+        return False, f"No {protocol or 'matching'} client is configured.", False
 
     download_url = result.get("download_url")
     if not download_url:
-        return False, "Missing download URL."
+        return False, "Missing download URL.", False
 
+    release = _release_fingerprint(result)
+    release["protocol"] = protocol
     client_cfg = _get_protocol_client_cfg(downloads, protocol)
     ok, message, item_id = queue_download(
         protocol,
@@ -1152,6 +1463,11 @@ def _search_and_queue(
         update_only=True,
         exclude_russian=True,
         expected_version=update.get("version"),
+        accept_obfuscated=release_title_names_update(
+            result.get("title"),
+            update.get("title_name") or update["title_id"],
+            update.get("version"),
+        ),
     )
     if ok:
         _track_pending(
@@ -1161,6 +1477,7 @@ def _search_and_queue(
             expected_name=result.get("title"),
             protocol=protocol,
             client_type=client_cfg.get("type"),
+            release=release,
         )
         logger.info(
             "Queued %s update %s v%s: %s",
@@ -1169,8 +1486,13 @@ def _search_and_queue(
             update["version"],
             result.get("title"),
         )
-        return True, "Queued download."
-    return False, message
+        return True, "Queued download.", False
+    if message in _RELEASE_SELECTION_ERRORS:
+        _ensure_downloads_state_loaded()
+        with _state_lock:
+            _record_rejected_release_locked(update["title_id"], update.get("version"), release, message)
+        return False, message, True
+    return False, message, False
 
 
 def _build_queries(update):
@@ -1218,12 +1540,14 @@ def _get_missing_updates():
     try:
         titles = get_all_titles()
         missing = []
+        library_titles = []
         for title in titles:
             if not title.have_base:
                 continue
             title_id = title.title_id
             title_info = titles_lib.get_game_info(title_id) or {}
             title_name = title_info.get("name") or title_id
+            library_titles.append((title_id, title_tokens(title_name)))
             versions = titles_lib.get_all_existing_versions(title_id) or []
             owned_updates = [
                 app for app in get_all_title_apps(title_id)
@@ -1248,6 +1572,12 @@ def _get_missing_updates():
                 "title_id": title_id,
                 "title_name": title_name,
                 "version": highest_available,
+                "release_date": next(
+                    (str(item.get("release_date") or "") for item in versions
+                     if int(item.get("version") or 0) == highest_available),
+                    "",
+                ),
+                "library_titles": library_titles,
             })
         return missing
     finally:
@@ -1331,7 +1661,7 @@ def _infer_content_info_from_completed_item(item):
     candidates = []
     for path in _iter_importable_download_files(src_path):
         try:
-            _, success, contents, _ = titles_lib.identify_file(path)
+            _, success, contents, _ = _identify_download_file(path)
         except Exception:
             success = False
             contents = []
@@ -1447,6 +1777,14 @@ def _infer_pending_info_from_queue_item(item):
     return info
 
 
+def _is_sab_job_being_queued(item):
+    if str((item or {}).get("client_type") or "").strip().lower() != "sabnzbd":
+        return False
+    name = str((item or {}).get("name") or "").strip().lower()
+    status = str((item or {}).get("status") or "").strip().lower()
+    return name.startswith("trying to fetch nzb") or status in ("grabbing", "fetching", "paused")
+
+
 def _restore_pending_from_active(downloads, snapshot=None):
     _ensure_downloads_state_loaded()
     poll_targets = _get_completed_poll_targets(downloads)
@@ -1487,6 +1825,8 @@ def _restore_pending_from_active(downloads, snapshot=None):
         }
         known_identities.update(completed_identities)
         for item in queued_items:
+            if _is_sab_job_being_queued(item):
+                continue
             identity = _get_pending_identity(item)
             if identity and identity in known_identities:
                 continue
@@ -1550,11 +1890,17 @@ def _reconcile_missing_pending_downloads(downloads, snapshot):
     return removed
 
 
-def _track_pending(key, update, item_id, expected_name=None, protocol=None, client_type=None):
+def _track_pending(key, update, item_id, expected_name=None, protocol=None, client_type=None, release=None, extra=None):
     _ensure_downloads_state_loaded()
     normalized_id = _normalize_pending_item_id(item_id, protocol=protocol)
     with _state_lock:
+        if normalized_id:
+            identity = (str(protocol or "").lower(), str(client_type or "").lower(), normalized_id)
+            for other_key, other in list(_state["pending"].items()):
+                if str(other_key).startswith("restored:") and _get_pending_identity(other) == identity:
+                    _state["pending"].pop(other_key, None)
         _state["pending"][key] = {
+            "release": dict(release) if release else None,
             "title_id": update["title_id"],
             "app_id": update.get("app_id"),
             "app_type": update.get("app_type"),
@@ -1571,6 +1917,7 @@ def _track_pending(key, update, item_id, expected_name=None, protocol=None, clie
             "last_seen_path": None,
             "missing_since": None,
         }
+        _state["pending"][key].update(extra or {})
         _persist_downloads_state_locked()
 
 
@@ -1823,29 +2170,54 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         str(info.get("protocol") or "").strip().lower() == "torrent"
         and not _should_remove_completed_torrent(bucket.get("client_cfg"))
     )
+    move_report = {}
     if retain_torrent:
         moved_result, move_reason = _move_completed_with_reason(
             match,
             move_info,
             copy_files=True,
             hardlink_files=_should_use_hardlinks_when_seeding(bucket.get("client_cfg")),
+            report=move_report,
         )
     else:
-        moved_result, move_reason = _move_completed_with_reason(match, move_info)
+        moved_result, move_reason = _move_completed_with_reason(match, move_info, report=move_report)
+    mismatch = move_report.get("mismatch")
+    if mismatch and not info.get("mismatch_remembered"):
+        info["mismatch_remembered"] = True
+        _record_rejected_release_locked(
+            move_info.get("title_id"),
+            move_info.get("version"),
+            _get_pending_release_locked(info, match),
+            mismatch,
+        )
     moved_match_paths = _coerce_moved_paths(moved_result)
     if not moved_match_paths:
         if _is_duplicate_reason(move_reason):
-            _track_duplicate_locked(info, match, move_reason, key=key)
             _state["pending"].pop(key, None)
-            _state["completed"].add(key)
+            if not mismatch:
+                _state["completed"].add(key)
             identity = _get_pending_identity(match) or _get_pending_identity(info)
             if identity:
                 _get_completed_identities_locked().add(identity)
+            delete_payload = bool(
+                info.get("title_id") and info.get("version") is not None
+                and not retain_torrent and _is_deletable_download_path(match.get("path"))
+            )
+            if delete_payload:
+                deleted, delete_error = _delete_download_payload(match.get("path"))
+                if deleted:
+                    logger.info("Deleted rejected download %s: %s", match.get("path"), move_reason)
+                else:
+                    logger.warning("Failed to delete rejected download %s: %s", match.get("path"), delete_error)
+                    _track_duplicate_locked(info, match, move_reason, key=key)
+            else:
+                _track_duplicate_locked(info, match, move_reason, key=key)
             if matched_id and not retain_torrent:
                 ok, message = remove_completed_download(
                     str(info.get("protocol") or "").strip().lower(),
                     bucket["client_cfg"],
                     matched_id,
+                    delete_files=delete_payload,
                 )
                 if not ok:
                     logger.warning("Failed to remove duplicate completed %s item %s: %s", info.get("protocol"), matched_id, message)
@@ -1859,7 +2231,8 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         return []
 
     _state["pending"].pop(key, None)
-    _state["completed"].add(key)
+    if not mismatch:
+        _state["completed"].add(key)
     identity = _get_pending_identity(match) or _get_pending_identity(info)
     if identity:
         _get_completed_identities_locked().add(identity)
@@ -1905,6 +2278,7 @@ def _check_completed(downloads, scan_cb=None, post_cb=None):
     poll_targets = _get_completed_poll_targets(downloads)
     if not poll_targets:
         return
+    _clear_failed_pending_downloads(downloads)
 
     completed_by_protocol = _load_completed_download_buckets(poll_targets)
     if not any(bucket["items"] for bucket in completed_by_protocol.values()):
@@ -2142,13 +2516,112 @@ def _normalize_imported_wrapped_files(dest_path):
     return renamed_single_path
 
 
-def _move_completed_with_reason(item, update_info=None, copy_files=False, hardlink_files=False):
+def _move_completed_with_reason(item, update_info=None, copy_files=False, hardlink_files=False, report=None):
     # Identifying DLC and update files needs TitleDB, which is unloaded while idle.
     with titles_lib.titledb_session():
-        return _move_completed_in_titledb_session(item, update_info, copy_files, hardlink_files)
+        return _move_completed_in_titledb_session(item, update_info, copy_files, hardlink_files, report)
 
 
-def _move_completed_in_titledb_session(item, update_info=None, copy_files=False, hardlink_files=False):
+def _identify_download_file(path):
+    target, alias = path, None
+    if _is_wrapped_import_path(path):
+        real_name = os.path.basename(path)[:-4]
+        extension = _get_import_extension(path)
+        if not real_name.lower().endswith(f".{extension}"):
+            real_name = f"{real_name}.{extension}"
+        alias = os.path.join(os.path.dirname(path), f".aerofoil-identify-{uuid.uuid4().hex}-{real_name}")
+        try:
+            os.link(path, alias)
+            target = alias
+        except OSError:
+            alias = None
+    try:
+        return titles_lib.identify_file(target)
+    finally:
+        if alias:
+            try:
+                os.remove(alias)
+            except OSError:
+                logger.warning("Failed to remove identification alias %s", alias)
+
+
+def _identify_contents(path):
+    try:
+        _, success, contents, _ = _identify_download_file(path)
+    except BaseException:
+        return []
+    return list(contents or []) if success else []
+
+
+def _is_update_of(content, title_id):
+    app_id = str(content.get("app_id") or "").strip().upper()
+    if app_id.endswith("800") and app_id[:-3] == title_id[:-3]:
+        return True
+    return (
+        str(content.get("type") or "").strip().upper() == APP_TYPE_UPD
+        and str(content.get("title_id") or "").strip().upper() == title_id
+    )
+
+
+def _identify_completed_update_candidate(src_path, title_id):
+    best = None
+    for path in _iter_importable_download_files(src_path):
+        for content in _identify_contents(path):
+            if str(content.get("type") or "").strip().upper() != APP_TYPE_UPD:
+                continue
+            try:
+                version = int(content.get("version") or 0)
+            except (TypeError, ValueError):
+                continue
+            rank = (_is_update_of(content, title_id), version)
+            if version > 0 and (best is None or rank > best[0]):
+                best = (rank, path, version)
+    return (best[1], best[2]) if best else (None, None)
+
+
+def _identify_update_candidate_mismatch(update_path, title_id):
+    requested = str(title_id or "").strip().upper()
+    if not update_path or not requested:
+        return None, None
+    found = []
+    other_title_id = None
+    for content in _identify_contents(update_path):
+        if _is_update_of(content, requested):
+            return None, None
+        content_type = str(content.get("type") or "").strip().upper()
+        content_title_id = str(content.get("title_id") or "").strip().upper()
+        content_app_id = str(content.get("app_id") or "").strip().upper()
+        if not content_type or not (content_title_id or content_app_id):
+            continue
+        if content_type == APP_TYPE_UPD:
+            other_title_id = content_title_id or f"{content_app_id[:-3]}000"
+        found.append(f"{content_type} {content_app_id or content_title_id}")
+    if found:
+        return f"contains {', '.join(found)}, not an update of {requested}", other_title_id
+    app_id = extract_app_id_from_name(update_path)
+    if not app_id or (app_id.endswith("800") and app_id[:-3] == requested[:-3]):
+        return None, None
+    return f"contains {app_id}, not an update of {requested}", (f"{app_id[:-3]}000" if app_id.endswith("800") else None)
+
+
+def _download_has_base(src_path, title_id):
+    wanted = str(title_id or "").strip().upper()
+    return any(
+        str(content.get("type") or "").strip().upper() == APP_TYPE_BASE
+        and str(content.get("title_id") or "").strip().upper() == wanted
+        for path in _iter_importable_download_files(src_path)
+        for content in _identify_contents(path)
+    )
+
+
+def _library_has_base(title_id):
+    return any(
+        str(app.get("app_type") or "").upper() == APP_TYPE_BASE and app.get("owned")
+        for app in (get_all_title_apps(title_id) or [])
+    )
+
+
+def _move_completed_in_titledb_session(item, update_info=None, copy_files=False, hardlink_files=False, report=None):
     library_paths = get_libraries_path()
     if not library_paths:
         logger.warning("No library paths configured; cannot move download.")
@@ -2159,18 +2632,39 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         logger.warning("Completed download path not found: %s", src_path)
         return None, "download path not found"
 
-    if (
+    def _report_mismatch(text):
+        if isinstance(report, dict):
+            report["mismatch"] = text
+
+    import_as_update = bool(
         update_info
         and update_info.get("app_type") != APP_TYPE_BASE
         and update_info.get("title_id")
         and update_info.get("version")
         and str(update_info.get("title_id")).strip().lower() != "manual"
-    ):
+    )
+    if import_as_update:
+        requested_title_id = str(update_info.get("title_id")).strip().upper()
+        update_path, actual_version = _select_completed_update_candidate(src_path)
+        if not actual_version:
+            identified_path, identified_version = _identify_completed_update_candidate(src_path, requested_title_id)
+            if identified_path:
+                update_path, actual_version = identified_path, identified_version
+        mismatch, other_title_id = _identify_update_candidate_mismatch(update_path, requested_title_id)
+        if mismatch:
+            _report_mismatch(mismatch)
+            if other_title_id and not _library_has_base(other_title_id) and not _download_has_base(src_path, other_title_id):
+                logger.warning("Completed download %s %s; base %s is not in the library, not importing.", src_path, mismatch, other_title_id)
+                return None, f"duplicate update: {mismatch} (base {other_title_id} not in library)"
+            logger.warning("Completed download %s %s; importing it as generic content.", src_path, mismatch)
+            import_as_update = False
+
+    if import_as_update:
         title_id = update_info.get("title_id")
         requested_version = update_info.get("version")
         title_name = update_info.get("title_name") or update_info.get("expected_name")
-        update_path, actual_version = _select_completed_update_candidate(src_path)
         if not update_path or not actual_version:
+            _report_mismatch(f"no update file for v{requested_version} found in the download")
             if copy_files:
                 moved_result, move_reason = _move_generic_importable_files(
                     src_path, dest_root, copy_files=True, hardlink_files=hardlink_files,
@@ -2186,6 +2680,8 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
                 return moved_result, None
             logger.warning("No update file found for %s v%s in %s", title_id, requested_version, src_path)
             return None, "no update file found"
+        if requested_version and int(actual_version) < int(requested_version):
+            _report_mismatch(f"contains v{actual_version}, not the requested v{requested_version}")
         highest_owned = _get_highest_owned_update_version(title_id)
         effective_highest_owned = max(highest_owned, _get_local_known_update_version(title_id))
         if actual_version <= effective_highest_owned:
@@ -2272,6 +2768,21 @@ def _move_completed(item, update_info=None, copy_files=False, hardlink_files=Fal
     else:
         moved_result, _ = _move_completed_with_reason(item, update_info=update_info)
     return moved_result
+
+
+def _is_deletable_download_path(path):
+    text = str(path or "").strip()
+    if not text or not os.path.exists(text):
+        return False
+    target = os.path.abspath(text)
+    for root in get_libraries_path() or []:
+        root_abs = os.path.abspath(root)
+        try:
+            if os.path.commonpath([target, root_abs]) == root_abs or os.path.commonpath([target, root_abs]) == target:
+                return False
+        except ValueError:
+            continue
+    return True
 
 
 def _is_duplicate_reason(reason):
@@ -2374,7 +2885,7 @@ def _derive_title_defaults_for_snake_pass(title_id, app_type, version):
 def _detect_duplicate_reason_for_path(src_path):
     for importable in _iter_importable_download_files(src_path):
         try:
-            _, success, contents, _ = titles_lib.identify_file(importable)
+            _, success, contents, _ = _identify_download_file(importable)
         except BaseException:
             success = False
             contents = []
