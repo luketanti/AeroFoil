@@ -2,6 +2,10 @@ import unittest
 from unittest.mock import patch
 
 from app.downloads import torrent_client
+try:  # keeps tests out of app/data; resolves under `discover -s tests` and dotted names
+    import download_state_isolation  # noqa: F401
+except ImportError:
+    from tests import download_state_isolation  # noqa: F401
 
 
 class RTorrentClientTests(unittest.TestCase):
