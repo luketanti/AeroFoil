@@ -42,6 +42,10 @@ from app.downloads.manager import (
 from app.downloads.prowlarr import _normalize_result
 from app.downloads.usenet_client import add_nzb, list_active, list_completed, list_history, remove_history, remove_queue_item
 from app.downloads.usenet_client import _restrict_job_to_matching_update_files
+try:  # keeps tests out of app/data; resolves under `discover -s tests` and dotted names
+    import download_state_isolation  # noqa: F401
+except ImportError:
+    from tests import download_state_isolation  # noqa: F401
 
 
 def _normalize_fixture_path(value):
@@ -2933,7 +2937,7 @@ class PendingQueueReconciliationTests(unittest.TestCase):
 
     @patch("app.downloads.manager._persist_downloads_state_locked")
     @patch("app.downloads.manager._is_protocol_client_configured", return_value=True)
-    @patch("app.downloads.manager.time.time", return_value=200.0)
+    @patch("app.downloads.manager.time.time", return_value=100.0 + downloads_manager._PENDING_MISSING_GRACE_SECONDS)
     def test_reconcile_removes_job_absent_from_sab_after_grace_period(
         self,
         time_mock,

@@ -5,6 +5,10 @@ from app.downloads.manager import _extract_update_version_from_name, _get_import
 from app.downloads.prowlarr import ProwlarrClient, _normalize_result, filter_results, pick_best_result
 from app.downloads.versioning import select_dlc_file_indices, select_update_file_indices
 from app.settings import _normalize_download_settings
+try:  # keeps tests out of app/data; resolves under `discover -s tests` and dotted names
+    import download_state_isolation  # noqa: F401
+except ImportError:
+    from tests import download_state_isolation  # noqa: F401
 
 
 class DownloadProtocolTests(unittest.TestCase):

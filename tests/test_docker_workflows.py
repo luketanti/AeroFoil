@@ -2,7 +2,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -24,8 +26,12 @@ def run_script(script, root, env):
         bash = str(candidate) if candidate.is_file() else bash
     if not bash:
         raise unittest.SkipTest('Bash is required for workflow shell checks')
-    # Stub external commands; execute the actual workflow shell script.
-    preamble = '''
+    # Stub external commands; execute the actual workflow shell script. CI runners
+    # provide `python`; locally it may only exist as python3, so use this interpreter.
+    preamble = f'''
+python() {{ {shlex.quote(sys.executable)} "$@"; }}
+'''
+    preamble += '''
 git() { printf 'v1.2.3-4-gabcdef0\\n'; }
 docker() {
   printf '%s\\n' "$*" >> "$TEST_DOCKER_LOG"
