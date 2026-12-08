@@ -5507,14 +5507,16 @@ def manage_delete_orphaned_addons():
 @app.post('/api/manage/check-downloads')
 @access_required('admin')
 def manage_check_downloads():
-    ok, message = check_completed_downloads(scan_cb=scan_library, post_cb=post_library_change)
+    # A manual check retries stuck imports immediately instead of waiting out the backoff.
+    ok, message = check_completed_downloads(scan_cb=scan_library, post_cb=post_library_change, force=True)
     return jsonify({'success': ok, 'message': message})
 
 
 @app.post('/api/downloads/check-completed')
 @access_required('admin')
 def downloads_check_completed():
-    ok, message = check_completed_downloads(scan_cb=scan_library, post_cb=post_library_change)
+    # A manual check retries stuck imports immediately instead of waiting out the backoff.
+    ok, message = check_completed_downloads(scan_cb=scan_library, post_cb=post_library_change, force=True)
     return jsonify({'success': ok, 'message': message})
 
 
