@@ -263,7 +263,8 @@ AeroFoil supports title request tracking across users:
 - A game request entry is shared by title, and multiple users can be linked to that request.
 - Users can view their own requests and current request state in the Web UI.
 - Admins can review all requests, run download search from request entries, deny requests, and delete requests.
-- Open requests are automatically closed when the title becomes available in the library.
+- Open requests are automatically closed when the title's base game is in the library.
+- Optional automatic base-game downloads (**Settings → Downloads → General**): each download run searches approved requests (created or approved by an admin; **Approve** button on the requests page) and queues up to *Base games per run* releases, preferring non-regional ones and verifying the title on import.
 
 </details>
 
@@ -390,6 +391,7 @@ AeroFoil can automatically search for missing updates using Prowlarr, route torr
   - `Delete file`: deletes the duplicate file from disk when a concrete local path is available.
   - `Remove`: dismisses the duplicate entry from the list without deleting files.
 - The downloads page shows both pending queue state and active client summaries, adjusting torrent-only columns when only usenet activity is present.
+- Releases that fail, are encrypted or deliver the wrong content are remembered and skipped by later searches; obfuscated NZBs are verified at import. See [docs/download-handling.md](docs/download-handling.md).
 - Successfully imported items are removed from the pending queue and no longer shown in Downloads (this page is for active/pending state, not historical completed items).
 
 ## Titles configuration
