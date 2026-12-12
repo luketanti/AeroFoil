@@ -1,10 +1,12 @@
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import app.downloads.manager as downloads_manager
 from app.constants import APP_TYPE_BASE, APP_TYPE_UPD
-from app.downloads.prowlarr import is_regional_release, release_title_names_base
+from app.downloads.prowlarr import is_regional_release, release_tags, release_title_names_base
 from app.settings import _normalize_download_settings
 from app.title_requests import is_request_approved
 
@@ -54,6 +56,13 @@ class BaseReleaseTitleTests(unittest.TestCase):
         self.assertTrue(is_regional_release("Example Title NSW-HR"))
         self.assertFalse(is_regional_release("Example Title NSW-GRP"))
 
+    def test_release_tags(self):
+        self.assertEqual(release_tags("Example Title JPN NSW-HR"), {"jpn", "hr"})
+        self.assertEqual(release_tags("Example.Title.CHT.NSW-GRP"), {"cht"})
+        self.assertEqual(release_tags("Example Title MULTI NSW-HR"), {"multi", "hr"})
+        self.assertEqual(release_tags("Example Title KR ASIA NSW-GRP"), {"kor", "asia"})
+        self.assertEqual(release_tags("Example Title NSW-GRP"), set())
+
 
 class RequestApprovalTests(unittest.TestCase):
     def test_request_is_approved_when_an_admin_is_a_requester(self):
@@ -66,9 +75,13 @@ class RequestApprovalTests(unittest.TestCase):
 
 class RequestDownloadSettingsTests(unittest.TestCase):
     def test_defaults_and_clamping(self):
-        self.assertEqual(_normalize_download_settings({})["request_downloads"], {"enabled": False, "per_run": 5, "max_size_gb": 0.0})
-        normalized = _normalize_download_settings({"request_downloads": {"enabled": True, "per_run": 999, "max_size_gb": "-3"}})
-        self.assertEqual(normalized["request_downloads"], {"enabled": True, "per_run": 50, "max_size_gb": 0.0})
+        self.assertEqual(_normalize_download_settings({})["request_downloads"],
+                         {"enabled": False, "per_run": 5, "max_size_gb": 0.0, "allowed_tags": ["multi", "hr"]})
+        normalized = _normalize_download_settings({"request_downloads": {"enabled": True, "per_run": 999, "max_size_gb": "-3",
+                                                                         "allowed_tags": ["KOR", "jpn", "bogus"]}})
+        self.assertEqual(normalized["request_downloads"],
+                         {"enabled": True, "per_run": 50, "max_size_gb": 0.0, "allowed_tags": ["jpn", "kor"]})
+        self.assertEqual(_normalize_download_settings({"request_downloads": {"allowed_tags": []}})["request_downloads"]["allowed_tags"], [])
 
     def test_disabled_setting_requests_nothing(self):
         self.assertEqual(downloads_manager._get_requested_bases({"request_downloads": {"enabled": False, "per_run": 5}}), [])
@@ -117,6 +130,28 @@ class SearchAndQueueBaseTests(unittest.TestCase):
         self.assertEqual(queue_download_mock.call_args.args[2], regional["download_url"])
 
     @patch("app.downloads.manager.queue_download")
+    def test_disallowed_release_tags_are_never_queued(self, queue_download_mock):
+        jpn = _result("Example Title JPN NSW-HR", "https://indexer.example/details/jpn")
+        multi = _result("Example Title MULTI NSW-GRP", "https://indexer.example/details/multi")
+        downloads = {"usenet_client": SAB_CLIENT_CFG, "request_downloads": {"allowed_tags": ["hr"]}}
+
+        ok, message = downloads_manager._search_and_queue_base(_Client([jpn, multi]), self.base, downloads, SEARCH)
+
+        self.assertFalse(ok)
+        self.assertIn("2 result(s): 2 disallowed release tag", message)
+        queue_download_mock.assert_not_called()
+
+    @patch("app.downloads.manager.queue_download", return_value=(True, "ok", "nzo1"))
+    def test_allowed_release_tag_is_used_as_fallback(self, queue_download_mock):
+        jpn = _result("Example Title JPN NSW-GRP", "https://indexer.example/details/jpn")
+        downloads = {"usenet_client": SAB_CLIENT_CFG, "request_downloads": {"allowed_tags": ["jpn"]}}
+
+        ok, _message = downloads_manager._search_and_queue_base(_Client([jpn]), self.base, downloads, SEARCH)
+
+        self.assertTrue(ok)
+        self.assertEqual(queue_download_mock.call_args.args[2], jpn["download_url"])
+
+    @patch("app.downloads.manager.queue_download")
     def test_size_limit_and_rejected_releases_are_skipped(self, queue_download_mock):
         big = _result("Example Title NSW-GRP", "https://indexer.example/details/big", size=20_000_000_000)
         rejected = _result("Example Title NSW-OTHER", "https://indexer.example/details/rej")
@@ -140,13 +175,31 @@ class SearchAndQueueBaseTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("1 result(s): 1 excluded by search filters", message)
         queue_download_mock.assert_not_called()
-        queue_download_mock.assert_not_called()
 
     def test_requested_base_info_is_not_reinterpreted_as_an_update(self):
         info = {"title_id": TITLE_ID, "version": 0, "app_type": APP_TYPE_BASE, "request_base": True}
         with patch("app.downloads.manager._infer_update_info_from_completed_item") as infer_mock:
             self.assertIs(downloads_manager._resolve_completed_update_info(info, {"path": "X:\\fixture-root\\c"}), info)
         infer_mock.assert_not_called()
+
+
+class DisguisedExtensionTests(unittest.TestCase):
+    def test_container_with_unknown_extension_is_importable(self):
+        with tempfile.TemporaryDirectory() as root:
+            xci = os.path.join(root, "e44566fbd2fb412f9121829ab0261d5b.xci.json")
+            with open(xci, "wb") as handle:
+                handle.write(b"\0" * 0x100 + b"HEAD" + b"\0" * 16)
+            nsp = os.path.join(root, "payload.bin")
+            with open(nsp, "wb") as handle:
+                handle.write(b"PFS0" + b"\0" * 0x200)
+            with open(os.path.join(root, "release.nfo"), "w", encoding="utf-8") as handle:
+                handle.write("notes")
+
+            self.assertEqual(sorted(downloads_manager._iter_importable_download_files(root)), sorted([xci, nsp]))
+            self.assertEqual(downloads_manager._unwrapped_content_name(xci), "e44566fbd2fb412f9121829ab0261d5b.xci")
+            self.assertEqual(downloads_manager._unwrapped_content_name(nsp), "payload.nsp")
+            self.assertEqual(os.path.basename(downloads_manager._build_generic_import_destination(root, xci)),
+                             "e44566fbd2fb412f9121829ab0261d5b.xci")
 
 
 class BaseImportIdentityTests(unittest.TestCase):

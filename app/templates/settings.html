@@ -996,6 +996,16 @@
                                 <label for="requestDownloadsMaxSizeInput" class="form-label">Max release size (GB, 0 = no limit)</label>
                                 <input type="number" min="0" step="0.5" class="form-control" id="requestDownloadsMaxSizeInput">
                             </div>
+                            <div class="col-12">
+                                <label class="form-label d-block">Allowed base game release tags</label>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagMulti" value="multi"><label class="form-check-label" for="requestReleaseTagMulti">MULTI</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagHr" value="hr"><label class="form-check-label" for="requestReleaseTagHr">HR group</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagJpn" value="jpn"><label class="form-check-label" for="requestReleaseTagJpn">JPN / JP</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagCht" value="cht"><label class="form-check-label" for="requestReleaseTagCht">CHT / CHS / CHN</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagKor" value="kor"><label class="form-check-label" for="requestReleaseTagKor">KOR / KR</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagAsia" value="asia"><label class="form-check-label" for="requestReleaseTagAsia">ASIA</label></div>
+                                <div class="form-text">Ticked tags are used only when no untagged release matches. Releases with an unticked tag are never downloaded.</div>
+                            </div>
                         </div>
                         <div class="row g-3 mb-3">
                             <div class="col-md-4">
@@ -2744,7 +2754,8 @@
             request_downloads: {
                 enabled: getCheckboxStatus("requestDownloadsEnabledCheck"),
                 per_run: parseInt(getInputVal("requestDownloadsPerRunInput"), 10) || 0,
-                max_size_gb: parseFloat(getInputVal("requestDownloadsMaxSizeInput")) || 0
+                max_size_gb: parseFloat(getInputVal("requestDownloadsMaxSizeInput")) || 0,
+                allowed_tags: $(".request-release-tag:checked").map((_, el) => el.value).get()
             },
             prowlarr: {
                 url: getInputVal("prowlarrUrlInput"),
@@ -3206,6 +3217,8 @@
             $("#requestDownloadsEnabledCheck").prop("checked", !!requestDownloads['enabled']);
             setInputVal("requestDownloadsPerRunInput", requestDownloads['per_run'] ?? 5);
             setInputVal("requestDownloadsMaxSizeInput", requestDownloads['max_size_gb'] ?? 0);
+            const allowedReleaseTags = requestDownloads['allowed_tags'] || ['multi', 'hr'];
+            $(".request-release-tag").each((_, el) => $(el).prop("checked", allowedReleaseTags.includes(el.value)));
             setInputVal("downloadsCategoryInput", downloadsSettings['category'] || downloadsSettings['torrent_client']?.['category'] || downloadsSettings['usenet_client']?.['category'] || 'aerofoil');
 
             prowlarrSettings = downloadsSettings['prowlarr'] || {};

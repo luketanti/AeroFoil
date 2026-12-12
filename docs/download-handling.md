@@ -6,7 +6,7 @@ Automatic update downloads and requested base games. Fixes #196 (rejected releas
 
 | Stage | Rule | Code |
 |---|---|---|
-| Search | Skipped: titles with no ASCII name; remembered releases; releases posted >2 days before TitleDB's date for the version; releases starting with a longer library title's name. After a content rejection the next candidate is tried (max 3 per update per run); fallbacks must contain the game name as consecutive words. | `manager._search_and_queue` |
+| Search | Skipped: titles with no ASCII name; remembered releases; releases posted >2 days before TitleDB's date for the version; releases naming another library title (its name is longer, e.g. `Game: Sequel`, or the same length and not this game's, e.g. `Game 3` for `Game 2`). After a content rejection the next candidate is tried (max 3 per update per run); fallbacks must contain the game name as consecutive words. | `manager._search_and_queue` |
 | Queue (SABnzbd) | Readable names: exact version kept, `.par2` always kept, DLC-named files never update candidates. Obfuscated (no version or bracketed app ID in any name): whole job kept if the release title passes the gate, else rejected and deleted with files. | `usenet_client._restrict_job_to_matching_update_files`, `add_nzb` |
 | Title gate | `<game name> [version parts / title ID] Update…`, no other internal version token. | `prowlarr.release_title_names_update` |
 | Import | Version from file name, else metadata; identity from metadata, else bracketed app ID. Another title's update: imported under its own identity if that base is in the library or the download. Wrong title, older version or no update file: release rejected, update left missing. | `manager._move_completed_in_titledb_session` |
@@ -16,12 +16,22 @@ Automatic update downloads and requested base games. Fixes #196 (rejected releas
 
 ## Requested base games
 
-Setting `downloads.request_downloads`: `enabled` (default off), `per_run` (0–50, default 5), `max_size_gb` (0 = no cap). Settings → Downloads → General.
+Setting `downloads.request_downloads` (Settings → Downloads → General):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | off | Search approved requests each download run. |
+| `per_run` | 5 | Bases queued per run (0–50). Searches that find nothing do not count; every open request is searched each run until the cap is reached. |
+| `max_size_gb` | 0 | Size cap, 0 = none. |
+| `allowed_tags` | `multi`, `hr` | Tags a release may carry (`multi`, group `hr`, `jpn` = JPN/JP, `cht` = CHT/CHS/CHN, `kor` = KOR/KR, `asia`). Unticked: never used. Ticked: only when no untagged release matches. |
+
+Universal `required_terms` / `blacklist_terms` apply to base searches too.
 
 | Stage | Rule | Code |
 |---|---|---|
 | Source | Open requests with an admin requester (created or **Approve**d by an admin), base not owned, not already tracked. | `title_requests.get_approved_base_requests` |
-| Search | Release is the game name plus only tags (region, `PROPER`, `RF`, `<words> Edition`, `vX.Y`) before `NSW`: sequels, other platforms and add-ons (update/DLC/demo/unlocker) fail. Size cap; remembered and longer-library-title releases skipped. Regional (`MULTI`, `JPN`, …, or group `HR`) only when nothing else matches. No-match log counts each skip reason. | `prowlarr.release_title_names_base`, `manager._search_and_queue_base` |
+| Name | Game name plus only tags (region, `PROPER`, `RF`, `<words> Edition`, `vX.Y`) before the platform: sequels, other platforms and add-ons (update/DLC/demo/unlocker) fail. | `prowlarr.release_title_names_base` |
+| Skip | Disallowed tag, over size cap, another library title, remembered release. No-match log counts each reason. | `manager._search_and_queue_base`, `prowlarr.release_tags` |
 | Track | Key `BASE:<title_id>`, `request_base: true`, whole NZB queued. | `manager._track_pending` |
 | Import | Base must identify as the requested title ID, else download deleted and release remembered. Request closes once the base is owned (`Titles.have_base`). | `manager._identify_base_mismatch` |
 
@@ -30,8 +40,8 @@ Setting `downloads.request_downloads`: `enabled` (default off), `per_run` (0–5
 | Case | Handling |
 |---|---|
 | `….nsp.hdf` | Real extension before `.hdf`. |
-| `<Release>.hdf` | Type sniffed from the header: `PFS0` = NSP, `HEAD` at 0x100 = XCI (`utils.get_supported_content_extension`). |
-| Identification of either | Temporary hardlink with the real extension (`manager._identify_download_file`); the identifier picks its parser by extension. Import renames the file. |
+| `<Release>.hdf`, `<hash>.xci.json`, any other extension | Type from header: `PFS0` = NSP, `HEAD` at 0x100 = XCI. Downloads only; library scans still need a supported extension or `.hdf`. |
+| Identification | Temporary hardlink with the real extension (the identifier picks its parser by extension); import renames the file, dropping the fake suffix. `manager._download_content_extension`, `_identify_download_file`. |
 
 ## `rejected_releases` (downloads_state.json)
 

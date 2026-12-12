@@ -264,7 +264,7 @@ AeroFoil supports title request tracking across users:
 - Users can view their own requests and current request state in the Web UI.
 - Admins can review all requests, run download search from request entries, deny requests, and delete requests.
 - Open requests are automatically closed when the title's base game is in the library.
-- Optional automatic base-game downloads (**Settings → Downloads → General**): each download run searches approved requests (created or approved by an admin; **Approve** button on the requests page) and queues up to *Base games per run* releases, preferring non-regional ones and verifying the title on import.
+- Optional automatic base-game downloads (**Settings → Downloads → General**): each download run searches approved requests (created or approved by an admin; **Approve** button on the requests page) and queues up to *Base games per run* releases, using tagged releases (MULTI, HR, JPN, …) only when ticked under *Allowed base game release tags* and nothing untagged matches, and verifying the title on import.
 
 </details>
 

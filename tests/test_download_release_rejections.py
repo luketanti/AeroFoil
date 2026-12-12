@@ -327,6 +327,17 @@ class SearchAndQueueRejectionTests(ManagerStateTestCase):
         self.assertEqual(queue_download_mock.call_args.args[2], own["download_url"])
 
     @patch("app.downloads.manager.queue_download")
+    def test_release_of_a_sibling_library_title_is_skipped(self, queue_download_mock, *_mocks):
+        from app.downloads.prowlarr import title_tokens
+        sibling = _result("Example Title 3 Update v1.2.0 NSW-GRP", "https://indexer.example/details/sibling", size=50)
+        library = [(TITLE_ID, title_tokens("Example Title 2")), (OTHER_TITLE_ID, title_tokens("Example Title 3"))]
+
+        ok, _message = self._search(_Client([sibling]), title_name="Example Title 2", library_titles=library)
+
+        self.assertFalse(ok)
+        queue_download_mock.assert_not_called()
+
+    @patch("app.downloads.manager.queue_download")
     def test_only_older_releases_reports_skips_without_grabbing(self, queue_download_mock, *_mocks):
         old = _result("Example Title Update v1.2.0 NSW-GRP", "https://indexer.example/details/old", published_at="2026-01-23T00:00:00Z")
 

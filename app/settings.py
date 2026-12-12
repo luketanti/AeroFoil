@@ -291,6 +291,13 @@ def _normalize_download_client_config(raw_client, defaults, allow_credentials=Tr
     return normalized
 
 
+def _normalize_request_release_tags(value):
+    if not isinstance(value, (list, tuple)):
+        return ['multi', 'hr']
+    selected = {str(tag).strip().lower() for tag in value}
+    return [tag for tag in REQUEST_RELEASE_TAGS if tag in selected]
+
+
 def _normalize_download_settings(downloads):
     defaults = DEFAULT_SETTINGS.get('downloads', {}) or {}
     raw_downloads = downloads if isinstance(downloads, dict) else {}
@@ -325,6 +332,7 @@ def _normalize_download_settings(downloads):
         'enabled': bool(request_downloads.get('enabled')),
         'per_run': max(0, min(_coerce_int(request_downloads.get('per_run'), 5), 50)),
         'max_size_gb': max_size_gb,
+        'allowed_tags': _normalize_request_release_tags(request_downloads.get('allowed_tags')),
     }
     raw_torrent_client = dict(raw_downloads.get('torrent_client') or {})
     if 'min_seeders' not in raw_torrent_client and legacy_min_seeders is not None:

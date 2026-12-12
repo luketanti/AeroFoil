@@ -121,6 +121,7 @@ DEFAULT_SETTINGS = {
             "enabled": False,
             "per_run": 5,
             "max_size_gb": 0,
+            "allowed_tags": ["multi", "hr"],
         },
         "search_char_replacements": [
             {"from": "™", "to": ""},
@@ -257,6 +258,8 @@ ALLOWED_EXTENSIONS = [
     'xci',
     'xcz',
 ]
+
+REQUEST_RELEASE_TAGS = ('multi', 'hr', 'jpn', 'cht', 'kor', 'asia')
 
 APP_TYPE_BASE = 'BASE'
 APP_TYPE_UPD = 'UPDATE'

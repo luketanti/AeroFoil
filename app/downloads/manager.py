@@ -32,13 +32,14 @@ from app.downloads.prowlarr import (
     release_title_contains_name,
     release_title_names_base,
     release_title_names_update,
+    release_tags,
     title_tokens,
 )
 from app.downloads.update_selection import NZB_UPDATE_SELECTION_ERROR, TORRENT_UPDATE_SELECTION_ERROR
 from app.downloads.versioning import extract_app_id_from_name, extract_internal_update_version
 from app.library import _ensure_unique_path, _sanitize_component, enqueue_cleanup_roots, enqueue_organize_paths
 from app.settings import load_settings
-from app.utils import get_supported_content_extension, is_supported_content_path, is_wrapped_content_path
+from app.utils import _sniff_container_extension, get_supported_content_extension
 logger = logging.getLogger("downloads.manager")
 
 _state_lock = threading.Lock()
@@ -1220,10 +1221,15 @@ def _search_and_queue_base(client, base, downloads, search, max_size=0):
     results = client.search(query, indexer_ids=search["indexer_ids"], categories=search["categories"], limit=search["search_limit"])
     results = list(results or [])
     preferred, regional = [], []
-    skipped = {"not this base game": 0, "over size limit": 0, "another library title": 0, "previously rejected": 0}
+    allowed_tags = set(((downloads or {}).get("request_downloads") or {}).get("allowed_tags", ["multi", "hr"]))
+    skipped = {"not this base game": 0, "disallowed release tag": 0, "over size limit": 0, "another library title": 0,
+               "previously rejected": 0}
     for item in results:
+        tags = release_tags(item.get("title"))
         if not release_title_names_base(item.get("title"), base["title_name"]):
             skipped["not this base game"] += 1
+        elif tags - allowed_tags:
+            skipped["disallowed release tag"] += 1
         elif max_size and int(item.get("size") or 0) > max_size:
             skipped["over size limit"] += 1
         elif _release_names_other_library_title(item, base):
@@ -1231,7 +1237,7 @@ def _search_and_queue_base(client, base, downloads, search, max_size=0):
         elif _find_rejected_release(base, _release_fingerprint(item)):
             skipped["previously rejected"] += 1
         else:
-            (regional if is_regional_release(item.get("title")) else preferred).append(item)
+            (regional if tags else preferred).append(item)
     result = (
         pick_best_result(preferred, **search["filter_kwargs"])
         or pick_best_result(regional, **search["filter_kwargs"])
@@ -1555,7 +1561,9 @@ def _release_names_other_library_title(result, update):
     release = title_tokens(result.get("title"))
     own = title_tokens(update.get("title_name") or update.get("title_id"))
     for other_title_id, other in library_titles:
-        if other_title_id != update.get("title_id") and len(other) > len(own) and release[:len(other)] == other:
+        if other_title_id == update.get("title_id") or release[:len(other)] != other:
+            continue
+        if len(other) > len(own) or (len(other) == len(own) and release[:len(own)] != own):
             return other_title_id
     return None
 
@@ -1795,10 +1803,7 @@ def _infer_content_info_from_completed_item(item):
             success = False
             contents = []
         if not success or not contents:
-            normalized_name = os.path.basename(path)
-            normalized_extension = _get_import_extension(path)
-            if normalized_extension and normalized_name.lower().endswith(f".{normalized_extension}.hdf"):
-                normalized_name = normalized_name[:-4]
+            normalized_name = _unwrapped_content_name(path)
             app_id, title_id, app_type, version, error = titles_lib.identify_file_from_filename(normalized_name)
             if not error and title_id and app_type:
                 contents = [{
@@ -2110,7 +2115,7 @@ def _collect_completed_update_candidates(src_path):
         # Switch payload. Never let an archive become the update candidate:
         # it may be unpacked by a post-processing tool after the torrent has
         # completed, and only supported Switch media formats are safe to import.
-        if version is None or not is_supported_content_path(path):
+        if version is None or not _download_content_extension(path):
             continue
         try:
             size = os.path.getsize(path)
@@ -2496,8 +2501,21 @@ def _build_update_destination(dest_root, title_id, app_id, title_name, version, 
     return folder, filename
 
 
+def _download_content_extension(path):
+    return get_supported_content_extension(path) or (os.path.isfile(path) and _sniff_container_extension(path)) or None
+
+
+def _unwrapped_content_name(path):
+    name = os.path.basename(str(path or ""))
+    extension = _download_content_extension(path)
+    if not extension or name.lower().endswith(f".{extension}"):
+        return name
+    stem = os.path.splitext(name)[0]
+    return stem if stem.lower().endswith(f".{extension}") else f"{stem}.{extension}"
+
+
 def _get_import_extension(src_path):
-    extension = get_supported_content_extension(src_path)
+    extension = _download_content_extension(src_path)
     if extension:
         return extension
     return os.path.splitext(os.path.basename(str(src_path or "")))[1].lstrip(".")
@@ -2529,13 +2547,14 @@ def _cleanup_download_path(src_path, dest_root):
 
 
 def _is_wrapped_import_path(path):
-    return is_wrapped_content_path(path)
+    extension = _download_content_extension(path)
+    return bool(extension) and not str(path or "").lower().endswith(f".{extension}")
 
 
 def _is_importable_download_file(path):
     if not path or not os.path.isfile(path):
         return False
-    return is_supported_content_path(path)
+    return not os.path.basename(path).startswith(".") and _download_content_extension(path) is not None
 
 
 def _iter_importable_download_files(src_path):
@@ -2555,12 +2574,7 @@ def _iter_importable_download_files(src_path):
 
 
 def _build_generic_import_destination(dest_root, src_path):
-    normalized_extension = _get_import_extension(src_path)
-    basename = os.path.basename(src_path)
-    lowered = basename.lower()
-    if normalized_extension and lowered.endswith(f".{normalized_extension}.hdf"):
-        basename = basename[:-4]
-    return _ensure_unique_path(os.path.join(dest_root, basename))
+    return _ensure_unique_path(os.path.join(dest_root, _unwrapped_content_name(src_path)))
 
 def _hardlink_or_copy_file(source_path, dest_path):
     try:
@@ -2629,12 +2643,7 @@ def _normalize_imported_wrapped_files(dest_path):
         current_extension = os.path.splitext(path)[1].lstrip(".").lower()
         if not normalized_extension or normalized_extension == current_extension:
             continue
-        lowered = path.lower()
-        if lowered.endswith(f".{normalized_extension}.hdf"):
-            normalized_path = path[:-4]
-        else:
-            normalized_path = f"{os.path.splitext(path)[0]}.{normalized_extension}"
-        normalized_path = _ensure_unique_path(normalized_path)
+        normalized_path = _ensure_unique_path(os.path.join(os.path.dirname(path), _unwrapped_content_name(path)))
         try:
             shutil.move(path, normalized_path)
             logger.info("Normalized wrapped import path: %s -> %s", path, normalized_path)
@@ -2654,10 +2663,7 @@ def _move_completed_with_reason(item, update_info=None, copy_files=False, hardli
 def _identify_download_file(path):
     target, alias = path, None
     if _is_wrapped_import_path(path):
-        real_name = os.path.basename(path)[:-4]
-        extension = _get_import_extension(path)
-        if not real_name.lower().endswith(f".{extension}"):
-            real_name = f"{real_name}.{extension}"
+        real_name = _unwrapped_content_name(path)
         alias = os.path.join(os.path.dirname(path), f".aerofoil-identify-{uuid.uuid4().hex}-{real_name}")
         try:
             os.link(path, alias)

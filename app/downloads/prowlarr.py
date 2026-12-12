@@ -224,7 +224,14 @@ def release_title_contains_name(release_title, title_name):
 
 
 _NOT_BASE_TOKENS = {"update", "upd", "dlc", "unlocker", "demo", "trainer", "cheat", "cheats", "ost", "soundtrack", "artbook"}
-_REGIONAL_TOKENS = {"multi", "jpn", "jap", "jp", "kor", "kr", "chn", "cht", "chs", "asia", "asian"}
+RELEASE_TAG_TOKENS = {
+    "multi": {"multi"},
+    "jpn": {"jpn", "jap", "jp"},
+    "cht": {"cht", "chs", "chn"},
+    "kor": {"kor", "kr"},
+    "asia": {"asia", "asian"},
+}
+_REGIONAL_TOKENS = set().union(*RELEASE_TAG_TOKENS.values())
 _REGIONAL_GROUPS = {"hr"}
 _PLATFORM_TOKENS = {"nsw", "switch", "nsp", "xci", "nsz", "xcz"}
 _BASE_TAG_TOKENS = _REGIONAL_TOKENS | {
@@ -282,8 +289,17 @@ def release_group(release_title):
     return match.group(1).lower() if match else ""
 
 
+def release_tags(release_title):
+    tokens = set(_release_title_tokens(release_title))
+    tags = {tag for tag, words in RELEASE_TAG_TOKENS.items() if tokens & words}
+    group = release_group(release_title)
+    if group in _REGIONAL_GROUPS:
+        tags.add(group)
+    return tags
+
+
 def is_regional_release(release_title):
-    return bool(set(_release_title_tokens(release_title)) & _REGIONAL_TOKENS) or release_group(release_title) in _REGIONAL_GROUPS
+    return bool(release_tags(release_title))
 
 
 def release_title_names_update(release_title, title_name, version=None):
