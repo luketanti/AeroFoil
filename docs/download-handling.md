@@ -24,6 +24,7 @@ Setting `downloads.request_downloads` (Settings → Downloads → General):
 | `per_run` | 5 | Bases queued per run (0–50). Searches that find nothing do not count; every open request is searched each run until the cap is reached. |
 | `max_size_gb` | 0 | Size cap, 0 = none. |
 | `allowed_tags` | `multi`, `hr` | Tags a release may carry (`multi`, group `hr`, `jpn` = JPN/JP, `cht` = CHT/CHS/CHN, `kor` = KOR/KR, `asia`). Unticked: never used. Ticked: only when no untagged release matches. |
+| `decline_live_service` | on | Open requests for online-only games (`constants.LIVE_SERVICE_TITLES`, curated title IDs; TitleDB has no online-only flag) are denied each run instead of searched. |
 
 Universal `required_terms` / `blacklist_terms` apply to base searches too.
 

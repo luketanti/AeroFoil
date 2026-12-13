@@ -333,6 +333,7 @@ def _normalize_download_settings(downloads):
         'per_run': max(0, min(_coerce_int(request_downloads.get('per_run'), 5), 50)),
         'max_size_gb': max_size_gb,
         'allowed_tags': _normalize_request_release_tags(request_downloads.get('allowed_tags')),
+        'decline_live_service': bool(request_downloads.get('decline_live_service', True)),
     }
     raw_torrent_client = dict(raw_downloads.get('torrent_client') or {})
     if 'min_seeders' not in raw_torrent_client and legacy_min_seeders is not None:

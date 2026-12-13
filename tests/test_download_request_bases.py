@@ -76,12 +76,29 @@ class RequestApprovalTests(unittest.TestCase):
 class RequestDownloadSettingsTests(unittest.TestCase):
     def test_defaults_and_clamping(self):
         self.assertEqual(_normalize_download_settings({})["request_downloads"],
-                         {"enabled": False, "per_run": 5, "max_size_gb": 0.0, "allowed_tags": ["multi", "hr"]})
+                         {"enabled": False, "per_run": 5, "max_size_gb": 0.0, "allowed_tags": ["multi", "hr"],
+                          "decline_live_service": True})
         normalized = _normalize_download_settings({"request_downloads": {"enabled": True, "per_run": 999, "max_size_gb": "-3",
                                                                          "allowed_tags": ["KOR", "jpn", "bogus"]}})
         self.assertEqual(normalized["request_downloads"],
-                         {"enabled": True, "per_run": 50, "max_size_gb": 0.0, "allowed_tags": ["jpn", "kor"]})
+                         {"enabled": True, "per_run": 50, "max_size_gb": 0.0, "allowed_tags": ["jpn", "kor"],
+                          "decline_live_service": True})
         self.assertEqual(_normalize_download_settings({"request_downloads": {"allowed_tags": []}})["request_downloads"]["allowed_tags"], [])
+
+    def test_live_service_requests_are_declined(self):
+        live = next(iter(downloads_manager.LIVE_SERVICE_TITLES))
+        requests = [(live, "Live"), (TITLE_ID, "Example Title")]
+        cfg = {"request_downloads": {"enabled": True, "per_run": 5}}
+        with (
+            patch("app.title_requests.decline_open_requests", return_value=[live]) as decline_mock,
+            patch("app.title_requests.get_approved_base_requests", return_value=requests),
+            patch("app.downloads.manager._already_tracked", return_value=False),
+        ):
+            self.assertEqual(downloads_manager._get_requested_bases(cfg), [(TITLE_ID, "Example Title")])
+            self.assertIn(live, decline_mock.call_args.args[0])
+            cfg["request_downloads"]["decline_live_service"] = False
+            self.assertEqual(downloads_manager._get_requested_bases(cfg), requests)
+            self.assertEqual(decline_mock.call_args.args[0], set())
 
     def test_disabled_setting_requests_nothing(self):
         self.assertEqual(downloads_manager._get_requested_bases({"request_downloads": {"enabled": False, "per_run": 5}}), [])

@@ -11,7 +11,7 @@ import unicodedata
 import json
 
 from app import titles as titles_lib
-from app.constants import ALLOWED_EXTENSIONS, APP_TYPE_BASE, APP_TYPE_DLC, APP_TYPE_UPD
+from app.constants import ALLOWED_EXTENSIONS, APP_TYPE_BASE, APP_TYPE_DLC, APP_TYPE_UPD, LIVE_SERVICE_TITLES
 from app.constants import DATA_DIR
 from app.db import get_all_title_apps, get_all_titles, get_libraries_path
 from app.downloads.client import (
@@ -1166,15 +1166,18 @@ def _get_requested_bases(downloads):
     cfg = (downloads or {}).get("request_downloads") or {}
     if not cfg.get("enabled") or int(cfg.get("per_run") or 0) <= 0:
         return []
+    declined = set(LIVE_SERVICE_TITLES) if cfg.get("decline_live_service", True) else set()
     try:
-        from app.title_requests import get_approved_base_requests
+        from app.title_requests import decline_open_requests, get_approved_base_requests
+        for title_id in decline_open_requests(declined):
+            logger.info("Declined request %s (%s): live-service game.", title_id, LIVE_SERVICE_TITLES[title_id])
         requests = get_approved_base_requests()
     except Exception as exc:
         logger.warning("Failed to load approved base-game requests: %s", exc)
         return []
     return [
         (title_id, title_name) for title_id, title_name in requests
-        if not _already_tracked(f"BASE:{title_id}")
+        if title_id not in declined and not _already_tracked(f"BASE:{title_id}")
     ]
 
 

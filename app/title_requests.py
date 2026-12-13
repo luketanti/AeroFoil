@@ -93,6 +93,18 @@ def get_approved_base_requests():
     return out
 
 
+def decline_open_requests(title_ids):
+    title_ids = {str(title_id).strip().upper() for title_id in title_ids or []}
+    if not title_ids:
+        return []
+    declined = TitleRequests.query.filter(TitleRequests.status == 'open', TitleRequests.title_id.in_(title_ids)).all()
+    for req in declined:
+        req.status = 'denied'
+    if declined:
+        db.session.commit()
+    return [req.title_id for req in declined]
+
+
 def list_requests(user_id=None, include_all=False, limit=500):
     q = TitleRequests.query
     has_relation_table = _has_title_request_users_table()

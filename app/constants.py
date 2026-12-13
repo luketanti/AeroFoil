@@ -122,6 +122,7 @@ DEFAULT_SETTINGS = {
             "per_run": 5,
             "max_size_gb": 0,
             "allowed_tags": ["multi", "hr"],
+            "decline_live_service": True,
         },
         "search_char_replacements": [
             {"from": "™", "to": ""},
@@ -260,6 +261,41 @@ ALLOWED_EXTENSIONS = [
 ]
 
 REQUEST_RELEASE_TAGS = ('multi', 'hr', 'jpn', 'cht', 'kor', 'asia')
+
+LIVE_SERVICE_TITLES = {
+    '010025400AECE000': 'Fortnite',
+    '0100D9500FC66000': 'Apex Legends',
+    '0100FEE00A64E000': 'Warframe',
+    '0100939011ED4000': 'Pokemon UNITE',
+    '0100C3C015738000': 'Fall Guys',
+    '010023900AEE0000': 'Paladins',
+    '01005A600C318000': 'SMITE',
+    '0100CC400DDE8000': 'Realm Royale Reforged',
+    '0100B9500D1B0000': 'Dauntless',
+    '01005B000D786000': 'DC Universe Online',
+    '0100D1E00E972000': 'Warface: Clutch',
+    '0100DA501160C000': 'World of Tanks Blitz',
+    '0100CCD0073EA000': 'Ninjala',
+    '010040600C5CE000': 'Tetris 99',
+    '0100277011F1A000': 'Super Mario Bros. 35',
+    '0100AD9012510000': 'PAC-MAN 99',
+    '0100CCF019C8C000': 'F-Zero 99',
+    '01003D700DD8A000': 'The Elder Scrolls: Blades',
+    '01009EF00DDB4000': 'Knockout City',
+    '010076C01015C000': 'Spellbreak',
+    '01004420124CC000': 'Roller Champions',
+    '010072400E04A000': 'Pokemon Cafe ReMix',
+    '0100F0401435E000': 'Disney Speedstorm',
+    '0100DB3011E8C000': 'Super Animal Royale',
+    '0100A9E01AE9A000': 'Stumble Guys',
+    '01007D8018FE2000': 'Palia',
+    '0100D0200E97A000': 'Rogue Company',
+    '0100E8200DAF4000': 'Vigor',
+    '010071D012FCE000': 'STAR WARS: Hunters',
+    '01007380121FE000': 'SUPER BOMBERMAN R ONLINE',
+    '01004C400CF96000': 'Dead by Daylight',
+    '0100C52011460000': 'Sky: Children of the Light',
+}
 
 APP_TYPE_BASE = 'BASE'
 APP_TYPE_UPD = 'UPDATE'

@@ -986,6 +986,10 @@
                                     <input class="form-check-input" type="checkbox" id="requestDownloadsEnabledCheck">
                                     <label class="form-check-label" for="requestDownloadsEnabledCheck">Download base games for approved requests</label>
                                 </div>
+                                <div class="form-check form-switch">
+                                    <input class="form-check-input" type="checkbox" id="requestDownloadsDeclineLiveServiceCheck">
+                                    <label class="form-check-label" for="requestDownloadsDeclineLiveServiceCheck">Decline live-service (online-only) games</label>
+                                </div>
                                 <div class="form-text">A request is approved when an admin created or approved it.</div>
                             </div>
                             <div class="col-md-4">
@@ -2755,7 +2759,8 @@
                 enabled: getCheckboxStatus("requestDownloadsEnabledCheck"),
                 per_run: parseInt(getInputVal("requestDownloadsPerRunInput"), 10) || 0,
                 max_size_gb: parseFloat(getInputVal("requestDownloadsMaxSizeInput")) || 0,
-                allowed_tags: $(".request-release-tag:checked").map((_, el) => el.value).get()
+                allowed_tags: $(".request-release-tag:checked").map((_, el) => el.value).get(),
+                decline_live_service: getCheckboxStatus("requestDownloadsDeclineLiveServiceCheck")
             },
             prowlarr: {
                 url: getInputVal("prowlarrUrlInput"),
@@ -3215,6 +3220,7 @@
             $("#downloadsEnabledCheck").prop("checked", !!downloadsSettings['enabled']);
             const requestDownloads = downloadsSettings['request_downloads'] || {};
             $("#requestDownloadsEnabledCheck").prop("checked", !!requestDownloads['enabled']);
+            $("#requestDownloadsDeclineLiveServiceCheck").prop("checked", requestDownloads['decline_live_service'] !== false);
             setInputVal("requestDownloadsPerRunInput", requestDownloads['per_run'] ?? 5);
             setInputVal("requestDownloadsMaxSizeInput", requestDownloads['max_size_gb'] ?? 0);
             const allowedReleaseTags = requestDownloads['allowed_tags'] || ['multi', 'hr'];
