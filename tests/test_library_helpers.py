@@ -44,6 +44,7 @@ try:
         enqueue_cleanup_roots,
         enqueue_organize_paths,
         generate_library,
+        organize_pending_downloads,
     )
     from app.titles import getDirsAndFiles
 except ModuleNotFoundError as exc:
@@ -360,6 +361,22 @@ class LibraryHelperTests(unittest.TestCase):
                 "X:\\fixture-root\\Example Release NSW-GRP\\readme.nfo",
                 "X:\\fixture-root\\Example Release NSW-GRP\\subdir\\dlc.nsp",
             })
+        finally:
+            _pending_organize_paths.clear()
+
+    @patch("app.library.organize_files", return_value={"success": True})
+    @patch("app.library.os.path.isfile", return_value=True)
+    @patch("app.library.Files")
+    def test_unidentified_pending_paths_stay_queued(self, files_mock, isfile_mock, organize_mock):
+        ready = "X:\\fixture-root\\library\\ready.nsp"
+        waiting = "X:\\fixture-root\\library\\just-imported.nsp"
+        files_mock.query.filter.return_value.all.return_value = [type("File", (), {"filepath": ready})()]
+        _pending_organize_paths.clear()
+        _pending_organize_paths.update({ready, waiting})
+        try:
+            organize_pending_downloads()
+            organize_mock.assert_called_once_with([ready], dry_run=False, verbose=False)
+            self.assertEqual(_pending_organize_paths, {waiting})
         finally:
             _pending_organize_paths.clear()
 

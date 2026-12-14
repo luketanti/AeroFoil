@@ -2081,6 +2081,17 @@ def organize_pending_downloads():
         cleanup_roots = list(_pending_cleanup_roots)
         _pending_cleanup_roots.clear()
     if pending:
+        identified = {
+            file.filepath for file in
+            Files.query.filter(Files.filepath.in_(pending), Files.identified.is_(True)).all()
+        }
+        # Files imported during this rebuild are identified by the next one.
+        waiting = [path for path in pending if path not in identified and os.path.isfile(path)]
+        if waiting:
+            with _organize_lock:
+                _pending_organize_paths.update(waiting)
+        pending = [path for path in pending if path in identified]
+    if pending:
         results = organize_files(pending, dry_run=False, verbose=False)
         if not results.get('success'):
             logger.warning("Failed to auto-organize completed downloads: %s", results.get('errors'))
