@@ -2790,6 +2790,13 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         if isinstance(report, dict):
             report["mismatch"] = text
 
+    other_files = list(_iter_completed_files(src_path))
+    if other_files and not _iter_importable_download_files(src_path):
+        names = ", ".join(sorted(os.path.basename(path) for path in other_files)[:3])
+        _report_mismatch(f"contains no Switch content ({names})")
+        logger.warning("Completed download %s contains no Switch content (%s); not importing.", src_path, names)
+        return None, f"duplicate download: contains no Switch content ({names})"
+
     import_as_update = bool(
         update_info
         and update_info.get("app_type") != APP_TYPE_BASE

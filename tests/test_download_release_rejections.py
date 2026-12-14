@@ -783,6 +783,25 @@ class ImportMismatchTests(ManagerStateTestCase):
         self.assertEqual(rejected[0]["version"], EXPECTED_VERSION)
 
 
+class NonSwitchDownloadTests(unittest.TestCase):
+    def test_download_without_switch_content_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = os.path.join(root, "Example Title NSW-GRP")
+            os.makedirs(src)
+            with open(os.path.join(src, "Example_Title_NSW-GRP.exe"), "wb") as handle:
+                handle.write(b"MZ" + b"\0" * 0x200)
+            report = {}
+            with patch("app.downloads.manager.titles_lib.titledb_session", return_value=contextlib.nullcontext(True)), \
+                    patch("app.downloads.manager.get_libraries_path", return_value=[os.path.join(root, "library")]):
+                moved, reason = _move_completed_with_reason(
+                    {"path": src}, {"title_id": TITLE_ID, "version": 0, "app_type": APP_TYPE_BASE, "request_base": True}, report=report,
+                )
+
+        self.assertIsNone(moved)
+        self.assertTrue(reason.startswith("duplicate download: contains no Switch content"))
+        self.assertIn("Example_Title_NSW-GRP.exe", report["mismatch"])
+
+
 class UpdateCandidateIdentityTests(unittest.TestCase):
     @patch("app.downloads.manager.titles_lib.identify_file", return_value=("cnmt", True, [{
         "title_id": None, "app_id": "0100000000010800", "type": None, "version": EXPECTED_VERSION,

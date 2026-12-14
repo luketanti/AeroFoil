@@ -42,6 +42,7 @@ Universal `required_terms` / `blacklist_terms` apply to base searches too.
 |---|---|
 | `….nsp.hdf` | Real extension before `.hdf`. |
 | `<Release>.hdf`, `<hash>.xci.json`, any other extension | Type from header: `PFS0` = NSP, `HEAD` at 0x100 = XCI. Downloads only; library scans still need a supported extension or `.hdf`. |
+| No Switch content (e.g. only an `.exe`) | Release remembered as `rejected`, download deleted with its client item. `manager._move_completed_in_titledb_session`. |
 | Identification | Temporary hardlink with the real extension (the identifier picks its parser by extension); import renames the file, dropping the fake suffix. `manager._download_content_extension`, `_identify_download_file`. |
 
 ## `rejected_releases` (downloads_state.json)
