@@ -10,7 +10,7 @@ flask_app = None
 reset_user_password = None
 try:
     from app.app import app as flask_app
-    from app.auth import reset_user_password
+    from app.auth import login_manager, reset_user_password
 except ModuleNotFoundError as exc:
     _IMPORT_ERROR = exc
 
@@ -37,6 +37,13 @@ class AuthPasswordChangeTests(unittest.TestCase):
     def setUpClass(cls):
         if _IMPORT_ERROR is not None:
             raise unittest.SkipTest(f"Missing dependency for auth password tests: {_IMPORT_ERROR}")
+
+    def test_unauthorized_request_does_not_grow_the_session(self):
+        from flask import session
+
+        with flask_app.test_request_context('/api/settings'):
+            login_manager.unauthorized()
+            self.assertNotIn('_flashes', session)
 
     def test_standard_user_can_change_own_password_with_current_password(self):
         handler = reset_user_password.__wrapped__
