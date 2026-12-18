@@ -18,6 +18,10 @@
         overflow: hidden;
     }
 
+    .activity-sidebar-backdrop {
+        display: none;
+    }
+
     .activity-shell-row {
         height: 100%;
         min-height: 0;
@@ -402,8 +406,9 @@
             left: 0;
         }
 
-        body.activity-sidebar-open::before {
-            content: "";
+        /* Keep the backdrop in the sidebar's stacking context, below its links. */
+        #activitySidebar.show + .activity-sidebar-backdrop {
+            display: block;
             position: fixed;
             top: var(--activity-nav-h);
             left: 0;
@@ -521,6 +526,8 @@
             </nav>
         </div>
 
+        <div class="activity-sidebar-backdrop" aria-hidden="true"></div>
+
         <div class="col-md-9 col-xl-10 activity-main-col">
             <div class="container-fluid activity-main-inner">
                 <div class="activity-header">
@@ -539,6 +546,8 @@
                                 class="btn btn-outline-secondary btn-sm d-md-none"
                                 type="button"
                                 id="activitySidebarToggleMobile"
+                                aria-controls="activitySidebar"
+                                aria-expanded="false"
                                 aria-label="Toggle activity sidebar"
                             >
                                 <i class="bi bi-list"></i> Sections
@@ -1427,18 +1436,12 @@
             loadAuthLockouts();
         }
 
-        if ($(window).width() < 768) {
-            $("#activitySidebar").removeClass("show");
-            $("body").removeClass("activity-sidebar-open");
-        }
+        setActivitySidebarOpen(false);
     }
 
-    function toggleActivitySidebar() {
-        $("#activitySidebar").toggleClass("show");
-        $("body").toggleClass(
-            "activity-sidebar-open",
-            $("#activitySidebar").hasClass("show"),
-        );
+    function setActivitySidebarOpen(open) {
+        $("#activitySidebar").toggleClass("show", open);
+        $("#activitySidebarToggleMobile").attr("aria-expanded", String(open));
     }
 
     function renderLiveTransfers(items) {
@@ -2156,31 +2159,12 @@
             blockIpFromClientHistory(ip);
         });
 
-        $("#activitySidebarToggle, #activitySidebarToggleMobile").on(
-            "click",
-            function (e) {
-                e.preventDefault();
-                e.stopPropagation();
-                toggleActivitySidebar();
-            },
-        );
+        $("#activitySidebarToggleMobile").on("click", function () {
+            setActivitySidebarOpen(true);
+        });
 
-        $(document).on("click", function (e) {
-            if (
-                $(window).width() >= 768 ||
-                !$("#activitySidebar").hasClass("show")
-            ) {
-                return;
-            }
-            if (
-                !$(e.target).closest("#activitySidebar").length &&
-                !$(e.target).is("#activitySidebarToggle") &&
-                !$(e.target).is("#activitySidebarToggleMobile") &&
-                !$(e.target).closest("#activitySidebarToggleMobile").length
-            ) {
-                $("#activitySidebar").removeClass("show");
-                $("body").removeClass("activity-sidebar-open");
-            }
+        $("#activitySidebarToggle, .activity-sidebar-backdrop").on("click", function () {
+            setActivitySidebarOpen(false);
         });
 
         $(window).on("hashchange", function () {

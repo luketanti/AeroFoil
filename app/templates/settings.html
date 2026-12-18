@@ -25,6 +25,10 @@
         min-height: 0;
     }
 
+    .settings-sidebar-backdrop {
+        display: none;
+    }
+
     .settings-main-col {
         height: 100%;
         overflow: hidden;
@@ -242,8 +246,9 @@
             left: 0;
         }
 
-        body.sidebar-open::before {
-            content: "";
+        /* Keep the backdrop in the sidebar's stacking context, below its links. */
+        #settingsSidebar.show + .settings-sidebar-backdrop {
+            display: block;
             position: fixed;
             top: var(--settings-nav-h);
             left: 0;
@@ -361,6 +366,8 @@
             </nav>
         </div>
         
+        <div class="settings-sidebar-backdrop" aria-hidden="true"></div>
+
         <!-- Main Content Area -->
         <div class="col-md-9 col-xl-10 settings-main-col">
             <div class="settings-main-inner">
@@ -371,7 +378,7 @@
                             <div class="settings-page-subtitle">Configure AeroFoil library behavior, shop access, and download automation from a single workspace.</div>
                         </div>
                         <div class="settings-page-meta">
-                            <button class="btn btn-outline-secondary d-md-none" type="button" id="sidebarToggleMobile" aria-label="Toggle sidebar">
+                            <button class="btn btn-outline-secondary d-md-none" type="button" id="sidebarToggleMobile" aria-controls="settingsSidebar" aria-expanded="false" aria-label="Toggle sidebar">
                                 <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em; margin-right: 0.4rem;">
                                     <path fill-rule="evenodd" d="M2.5 12a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5zm0-4a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5zm0-4a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5z"/>
                                 </svg>
@@ -3432,10 +3439,7 @@
         window.location.hash = sectionName;
         
         // Close sidebar on mobile after selection
-        if (window.innerWidth < 768) {
-            $('#settingsSidebar').removeClass('show');
-            $('body').removeClass('sidebar-open');
-        }
+        setSettingsSidebarOpen(false);
     }
     
     // Handle navigation clicks
@@ -3445,26 +3449,19 @@
         showSettingsSection(section);
     });
     
-    // Handle sidebar toggle on mobile
-    $('#sidebarToggle, #sidebarToggleMobile').on('click', function(e) {
-        e.stopPropagation();
-        $('#settingsSidebar').toggleClass('show');
-        $('body').toggleClass('sidebar-open');
+    function setSettingsSidebarOpen(open) {
+        $('#settingsSidebar').toggleClass('show', open);
+        $('#sidebarToggleMobile').attr('aria-expanded', String(open));
+    }
+
+    $('#sidebarToggleMobile').on('click', function () {
+        setSettingsSidebarOpen(true);
     });
 
-    // Close sidebar when clicking outside on mobile
-    $(document).on('click', function(e) {
-        if ($(window).width() < 768 && $('#settingsSidebar').hasClass('show')) {
-            if (!$(e.target).closest('#settingsSidebar').length && 
-                !$(e.target).is('#sidebarToggle') && 
-                !$(e.target).is('#sidebarToggleMobile') &&
-                !$(e.target).closest('#sidebarToggleMobile').length) {
-                $('#settingsSidebar').removeClass('show');
-                $('body').removeClass('sidebar-open');
-            }
-        }
+    $('#sidebarToggle, .settings-sidebar-backdrop').on('click', function () {
+        setSettingsSidebarOpen(false);
     });
-    
+
     // Handle URL hash for direct navigation
     function handleHashNavigation() {
         const hash = window.location.hash.substring(1);
