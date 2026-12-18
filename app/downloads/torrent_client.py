@@ -10,7 +10,7 @@ from urllib.parse import urlencode, urlparse
 
 import requests
 
-from app.downloads.constants import DOWNLOADS_USER_AGENT, UNSUPPORTED_CLIENT_TYPE_MESSAGE
+from app.downloads.constants import DOWNLOADS_USER_AGENT, UNSUPPORTED_CLIENT_TYPE_MESSAGE, DownloadClientError
 from app.downloads.update_selection import (
     TORRENT_DLC_SELECTION_ERROR,
     TORRENT_UPDATE_SELECTION_ERROR,
@@ -59,7 +59,7 @@ def _has_managed_transmission_labels(labels):
     return any(_is_managed_label_value(label) for label in _normalize_labels(labels))
 
 
-def _fetch_qbittorrent_managed_items(session, base, timeout_seconds, extra_params=None):
+def _fetch_qbittorrent_managed_items(session, base, timeout_seconds, extra_params=None, strict=False):
     params_base = dict(extra_params or {})
     items = []
     seen_hashes = set()
@@ -68,6 +68,8 @@ def _fetch_qbittorrent_managed_items(session, base, timeout_seconds, extra_param
         params["tag"] = managed_tag
         resp = session.get(f"{base}/api/v2/torrents/info", params=params, timeout=timeout_seconds)
         if resp.status_code != 200:
+            if strict:
+                raise DownloadClientError(f"qBittorrent returned {resp.status_code} listing torrents.")
             continue
         for item in (resp.json() or []):
             torrent_hash = str(item.get("hash") or "").strip().lower()
@@ -558,12 +560,10 @@ def _list_utorrent_with_state(url, username, password, category, download_path, 
     gui_base = _utorrent_gui_base(url)
     session, token, error = _utorrent_authenticated_session(url, username, password, timeout_seconds)
     if error:
-        logger.warning("Failed to load uTorrent downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load uTorrent downloads: {error}")
     ok, error, rows = _utorrent_list_raw(session, gui_base, token, timeout_seconds)
     if not ok:
-        logger.warning("Failed to load uTorrent downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load uTorrent downloads: {error}")
     expected_label = _build_rtorrent_managed_label(category) if category else None
     out = []
     for raw in rows:
@@ -886,8 +886,7 @@ def _list_rqbit(url, username, password, download_path, timeout_seconds, include
         timeout_seconds=timeout_seconds,
     )
     if not ok:
-        logger.warning("Failed to load RQBit downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load RQBit downloads: {error}")
     out = []
     for raw in (payload or {}).get("torrents") or []:
         item = _parse_rqbit_item(raw)
@@ -1042,12 +1041,10 @@ def _list_flood(url, username, password, category, download_path, timeout_second
     session = requests.Session()
     ok, error = _flood_auth(session, api_base, username, password, timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Flood downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Flood downloads: {error}")
     ok, error, payload = _flood_request(session, api_base, "GET", "/torrents", timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Flood downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Flood downloads: {error}")
     torrents = (payload or {}).get("torrents") or {}
     expected_tag = _build_rtorrent_managed_label(category) if category else None
     out = []
@@ -1189,8 +1186,7 @@ def _parse_hadouken_item(raw, download_path=None):
 def _list_hadouken(url, username, password, category, download_path, timeout_seconds, include_completed):
     ok, error, payload = _hadouken_jsonrpc(url, username, password, "webui.list", timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Hadouken downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Hadouken downloads: {error}")
     rows = (payload or {}).get("torrents") if isinstance(payload, dict) else payload
     rows = rows or []
     out = []
@@ -1312,8 +1308,7 @@ def _parse_tribler_item(raw, download_path=None):
 def _list_tribler(url, api_key, _category, download_path, timeout_seconds, include_completed):
     ok, error, payload = _tribler_request(url, api_key, "GET", "/api/downloads", timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Tribler downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Tribler downloads: {error}")
     out = []
     for raw in (payload or {}).get("downloads") or []:
         item = _parse_tribler_item(raw, download_path=download_path)
@@ -1409,12 +1404,10 @@ def _list_downloadstation_torrent(url, username, password, category, download_pa
     _ = category
     ok, error, sid = _downloadstation_auth(url, username, password, timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Download Station torrents: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Download Station downloads: {error}")
     ok, error, data = _downloadstation_task(url, sid, "list", timeout_seconds=timeout_seconds, extra={"additional": "detail,transfer"})
     if not ok:
-        logger.warning("Failed to load Download Station torrents: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Download Station downloads: {error}")
     out = []
     for item in (data.get("tasks") or []):
         if str(item.get("type") or "").lower() != "bt":
@@ -1544,12 +1537,10 @@ def _list_freebox(url, app_id, app_token, category, download_path, timeout_secon
     _ = category
     ok, error, token = _freebox_session(url, app_id, app_token, timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Freebox downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Freebox downloads: {error}")
     ok, error, tasks = _freebox_request(url, app_id, app_token, "/downloads/", timeout_seconds=timeout_seconds, session_token=token)
     if not ok:
-        logger.warning("Failed to load Freebox downloads: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Freebox downloads: {error}")
     out = []
     for item in tasks or []:
         if str(item.get("type") or "").lower() != "bt":
@@ -2151,13 +2142,14 @@ def _list_active_qbittorrent(url, username, password, category, download_path, t
     base = url.rstrip("/")
     session = _new_client_session()
     if not _login_qbittorrent(session, base, username, password, timeout_seconds):
-        return []
+        raise DownloadClientError("qBittorrent login failed.")
 
     items = _fetch_qbittorrent_managed_items(
         session,
         base,
         timeout_seconds,
         extra_params={"sort": "dlspeed", "reverse": "true"},
+        strict=True,
     )
     if not items:
         return []
@@ -2221,7 +2213,7 @@ def _list_active_transmission(url, username, password, category, download_path, 
     }
     resp = _transmission_request(session, base, payload, timeout_seconds)
     if resp.status_code != 200:
-        return []
+        raise DownloadClientError(f"Transmission returned {resp.status_code} listing torrents.")
     torrents = resp.json().get("arguments", {}).get("torrents", []) or []
     active = []
     for torrent in torrents:
@@ -2259,7 +2251,7 @@ def _list_active_transmission(url, username, password, category, download_path, 
 def _list_active_deluge(url, password, category, download_path, timeout_seconds):
     ok, logged_in = _deluge_login(url, password, timeout_seconds=timeout_seconds)
     if not ok or not logged_in:
-        return []
+        raise DownloadClientError("Deluge login failed.")
 
     fields = [
         "hash", "name", "save_path", "download_location", "state", "label", "progress",
@@ -2274,7 +2266,7 @@ def _list_active_deluge(url, password, category, download_path, timeout_seconds)
         timeout_seconds=timeout_seconds
     )
     if not ok or not isinstance(result, dict):
-        return []
+        raise DownloadClientError("Deluge did not return its torrent list.")
     active = []
     for torrent_hash, data in result.items():
         if not isinstance(data, dict):
@@ -2322,7 +2314,7 @@ def _list_rtorrent_with_state(url, username, password, category, download_path, 
         session=session,
     )
     if not ok or not isinstance(hashes, list):
-        return []
+        raise DownloadClientError("rTorrent did not return its torrent list.")
 
     expected_label = _build_rtorrent_managed_label(category) if category else None
     filtered = []
@@ -2479,14 +2471,14 @@ def _list_completed_qbittorrent(url, username, password, category, download_path
     base = url.rstrip("/")
     session = _new_client_session()
     if not _login_qbittorrent(session, base, username, password, timeout_seconds):
-        return []
+        raise DownloadClientError("qBittorrent login failed.")
 
     def fetch_with_params(extra_params=None):
         params = extra_params or {}
         params["status"] = "completed"
         resp = session.get(f"{base}/api/v2/torrents/info", params=params, timeout=timeout_seconds)
         if resp.status_code != 200:
-            return []
+            raise DownloadClientError(f"qBittorrent returned {resp.status_code} listing completed torrents.")
         return resp.json() or []
 
     items = []
@@ -2537,7 +2529,7 @@ def _list_completed_transmission(url, username, password, category, download_pat
     }
     resp = _transmission_request(session, base, payload, timeout_seconds)
     if resp.status_code != 200:
-        return []
+        raise DownloadClientError(f"Transmission returned {resp.status_code} listing torrents.")
     torrents = resp.json().get("arguments", {}).get("torrents", []) or []
     completed = []
     for torrent in torrents:
@@ -2568,7 +2560,7 @@ def _list_completed_transmission(url, username, password, category, download_pat
 def _list_completed_deluge(url, password, category, download_path, timeout_seconds):
     ok, logged_in = _deluge_login(url, password, timeout_seconds=timeout_seconds)
     if not ok or not logged_in:
-        return []
+        raise DownloadClientError("Deluge login failed.")
 
     state_filter = {"state": "Seeding"}
     fields = ["hash", "name", "save_path", "download_location", "state", "label"]
@@ -2580,7 +2572,7 @@ def _list_completed_deluge(url, password, category, download_path, timeout_secon
         timeout_seconds=timeout_seconds
     )
     if not ok or not isinstance(result, dict):
-        return []
+        raise DownloadClientError("Deluge did not return its torrent list.")
     completed = []
     for torrent_hash, data in result.items():
         if not isinstance(data, dict):

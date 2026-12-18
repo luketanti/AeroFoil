@@ -44,7 +44,9 @@ _DOWNLOADS_STATE_FILE = os.path.join(DATA_DIR, "downloads_state.json")
 _DOWNLOADS_CONTENT_INDEX_FILE = os.path.join(DATA_DIR, "downloads_content.index.sqlite3")
 _SNAKE_PASS_BASE_TITLE_ID = "0100B3A017864000"
 _SNAKE_PASS_BASE_MIN_VERSION = 1
-_PENDING_MISSING_GRACE_SECONDS = 30
+# Long enough to ride out a client restart or a briefly failing poll that a client
+# adapter reports as an empty list instead of an error.
+_PENDING_MISSING_GRACE_SECONDS = 10 * 60
 
 
 def _get_prowlarr_timeout_seconds(prowlarr_cfg):
@@ -1801,9 +1803,15 @@ def _looks_like_update_download(item):
 def _load_completed_download_buckets(poll_targets):
     completed_by_protocol = {}
     for protocol, client_cfg in poll_targets:
+        try:
+            items = list_completed_downloads(protocol, client_cfg)
+        except Exception as exc:
+            # Skip the protocol entirely: an unreachable client says nothing about its items.
+            logger.warning("Failed to load completed %s downloads: %s", protocol, exc)
+            continue
         completed_by_protocol[protocol] = {
             "client_cfg": client_cfg,
-            "items": list_completed_downloads(protocol, client_cfg),
+            "items": items,
             "matched_ids": set(),
         }
     return completed_by_protocol
@@ -1901,7 +1909,11 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
 
 def _check_completed(downloads, scan_cb=None, post_cb=None):
     _ensure_downloads_state_loaded()
-    _restore_pending_from_active(downloads)
+    # Reconcile here too, not only when the queue page polls: otherwise entries for
+    # downloads that vanished from the client linger until someone opens the page.
+    snapshot = _get_download_activity_snapshot(downloads)
+    _restore_pending_from_active(downloads, snapshot=snapshot)
+    _reconcile_missing_pending_downloads(downloads, snapshot)
     poll_targets = _get_completed_poll_targets(downloads)
     if not poll_targets:
         return
