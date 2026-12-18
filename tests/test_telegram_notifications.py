@@ -646,6 +646,19 @@ class TelegramApiTests(unittest.TestCase):
         self.assertEqual(telegram['bot_token'], '')
         self.assertTrue(telegram['bot_token_set'])
         self.assertNotIn(BOT_TOKEN, response.get_data(as_text=True))
+        groups = telegram['template_variables_by_group']
+        self.assertEqual(groups['downloads'], telegram['template_variables'])
+        self.assertIn('filename', groups['downloads'])
+        for group in ('library', 'availability'):
+            self.assertCountEqual(groups[group], ['items', 'count', 'date', 'time', 'datetime'])
+
+    def test_telegram_flags_preserve_explicit_booleans_and_omissions(self):
+        for value in (True, False):
+            payload = {'enabled': value, 'clear_bot_token': value}
+            updates, errors = self.module._parse_telegram_settings_payload(payload)
+            self.assertEqual(errors, [])
+            self.assertEqual(updates, payload)
+        self.assertEqual(self.module._parse_telegram_settings_payload({}), ({}, []))
 
     def test_save_validates_payload_without_saving(self):
         module = self.module
@@ -659,6 +672,12 @@ class TelegramApiTests(unittest.TestCase):
             {'availability_types': 'update'},
             {'library_types': ['dlc_update']},
             {'library_types': 'base'},
+            {'enabled': 'false'},
+            {'enabled': 0},
+            {'enabled': None},
+            {'clear_bot_token': 'false'},
+            {'clear_bot_token': 1},
+            {'clear_bot_token': None},
             {'downloads_enabled': 'false'},
             {'library_enabled': 'true'},
             {'availability_enabled': 1},

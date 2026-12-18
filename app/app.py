@@ -4999,7 +4999,13 @@ def get_settings_api():
     telegram_settings = (settings.setdefault('notifications', {})).setdefault('telegram', {})
     telegram_settings['bot_token_set'] = bool(telegram_settings.get('bot_token'))
     telegram_settings['bot_token'] = ''
+    # Keep the original download-only list for existing API clients.
     telegram_settings['template_variables'] = list(notifications.TEMPLATE_VARIABLES)
+    telegram_settings['template_variables_by_group'] = {
+        'downloads': list(notifications.TEMPLATE_VARIABLES),
+        'library': list(notifications.SUMMARY_TEMPLATE_VARIABLES),
+        'availability': list(notifications.SUMMARY_TEMPLATE_VARIABLES),
+    }
     return jsonify(settings)
 
 
@@ -5007,9 +5013,7 @@ def _parse_telegram_settings_payload(data):
     """Validate a Telegram settings payload. Returns ``(updates, errors)``."""
     updates = {}
     errors = []
-    if 'enabled' in data:
-        updates['enabled'] = bool(data.get('enabled'))
-    for key in ('downloads_enabled', 'library_enabled', 'availability_enabled'):
+    for key in ('enabled', 'clear_bot_token', 'downloads_enabled', 'library_enabled', 'availability_enabled'):
         if key not in data:
             continue
         if isinstance(data[key], bool):
@@ -5022,8 +5026,6 @@ def _parse_telegram_settings_payload(data):
             errors.append({'path': 'notifications/telegram/bot_token',
                            'error': 'Bot token format looks invalid (expected <id>:<secret>).'})
         updates['bot_token'] = token
-    if 'clear_bot_token' in data:
-        updates['clear_bot_token'] = bool(data.get('clear_bot_token'))
     if 'chat_id' in data:
         chat_id = str(data.get('chat_id') or '').strip()
         if chat_id and not re.fullmatch(r'-?\d+|@[A-Za-z0-9_]{5,}', chat_id):

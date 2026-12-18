@@ -32,11 +32,13 @@ CONTENT_TYPE_LABELS = {
     'dlc': 'DLC',
 }
 
+_TIME_VARIABLES = ('date', 'time', 'datetime')
 TEMPLATE_VARIABLES = (
     'username', 'title_name', 'title_id', 'app_id', 'dlc_name', 'content_type',
     'version', 'filename', 'size', 'remote_addr', 'user_agent',
-    'date', 'time', 'datetime',
+    *_TIME_VARIABLES,
 )
+SUMMARY_TEMPLATE_VARIABLES = ('items', 'count', *_TIME_VARIABLES)
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 
@@ -273,7 +275,7 @@ def render_library_summary(config, group, lines):
     key = group + '_message_template'
     template = config.get(key) or DEFAULT_SETTINGS['notifications']['telegram'][key]
     values = build_template_values({})
-    values = {key: values[key] for key in ('date', 'time', 'datetime')}
+    values = {name: values[name] for name in _TIME_VARIABLES}
     values.update(count=len(lines), items='')
     # Reserve room for the admin's header and footer, even on large scans.
     available = TELEGRAM_MAX_MESSAGE_LENGTH - len(render_template(template, values))
@@ -346,6 +348,7 @@ def dispatch_download_notification(config, event_builder):
 __all__ = [
     'NOTIFICATION_CONTENT_TYPES',
     'TEMPLATE_VARIABLES',
+    'SUMMARY_TEMPLATE_VARIABLES',
     'build_template_values',
     'content_type_from_app_type',
     'dispatch_library_summary',
