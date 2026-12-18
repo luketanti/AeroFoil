@@ -1,4 +1,4 @@
-"""Download notifications (Telegram)."""
+"""Shop and library notifications (Telegram)."""
 import logging
 import os
 import re
@@ -7,7 +7,7 @@ import time
 
 import requests
 
-from app.constants import APP_TYPE_BASE, APP_TYPE_UPD, APP_TYPE_DLC, NOTIFICATION_CONTENT_TYPES
+from app.constants import APP_TYPE_BASE, APP_TYPE_UPD, APP_TYPE_DLC, DEFAULT_SETTINGS, NOTIFICATION_CONTENT_TYPES
 
 logger = logging.getLogger('main')
 
@@ -88,9 +88,13 @@ def select_primary_app(apps, wanted_types=None):
     return sorted(candidates, key=lambda a: priority[content_type_from_app_type(a.get('app_type'))])[0]
 
 
+def download_notifications_enabled(config):
+    return is_telegram_configured(config) and config.get('downloads_enabled', True)
+
+
 def should_notify(config, apps):
     """Return True when at least one of the file's content types is selected."""
-    if not is_telegram_configured(config):
+    if not download_notifications_enabled(config):
         return False
     wanted = set(config.get('content_types') or [])
     for app in apps or []:
@@ -265,6 +269,46 @@ def send_telegram_notification(bot_token, chat_id, text, image=None):
     return send_telegram_message(bot_token, chat_id, text)
 
 
+def render_library_summary(config, group, lines):
+    key = group + '_message_template'
+    template = config.get(key) or DEFAULT_SETTINGS['notifications']['telegram'][key]
+    values = build_template_values({})
+    values = {key: values[key] for key in ('date', 'time', 'datetime')}
+    values.update(count=len(lines), items='')
+    # Reserve room for the admin's header and footer, even on large scans.
+    available = TELEGRAM_MAX_MESSAGE_LENGTH - len(render_template(template, values))
+    budget = available // max(1, template.count('{items}'))
+    items = []
+    for index, line in enumerate(lines):
+        remaining = f'... and {len(lines) - index} more'
+        cost = len(line) + bool(items)
+        if cost + (len(remaining) + 1 if index + 1 < len(lines) else 0) > budget:
+            items.append(remaining)
+            break
+        items.append(line)
+        budget -= cost
+    values['items'] = '\n'.join(items)
+    return render_template(template, values)
+
+
+def dispatch_library_summary(config, group, lines, image_url=None):
+    def _run():
+        try:
+            text = render_library_summary(config, group, lines)
+            image = None
+            if image_url and len(text) <= TELEGRAM_MAX_CAPTION_LENGTH:
+                image = load_image(url=image_url)
+            ok, error = send_telegram_notification(config['bot_token'], config['chat_id'], text, image=image)
+            if not ok:
+                logger.warning('Telegram library summary failed: %s', error)
+        except Exception as exc:
+            logger.warning('Telegram library summary failed: %s', _redact(str(exc), config['bot_token']))
+
+    thread = threading.Thread(target=_run, name='telegram-library', daemon=True)
+    thread.start()
+    return thread
+
+
 def dispatch_download_notification(config, event_builder):
     """Send a download notification in a background thread.
 
@@ -304,11 +348,14 @@ __all__ = [
     'TEMPLATE_VARIABLES',
     'build_template_values',
     'content_type_from_app_type',
+    'dispatch_library_summary',
     'dispatch_download_notification',
+    'download_notifications_enabled',
     'format_size',
     'get_telegram_config',
     'is_telegram_configured',
     'load_image',
+    'render_library_summary',
     'render_template',
     'select_primary_app',
     'send_telegram_message',

@@ -628,28 +628,31 @@ def _normalize_notifications_settings(raw_notifications):
     merged.update(raw_telegram)
 
     merged['enabled'] = _coerce_bool(merged.get('enabled'), default=defaults.get('enabled', False))
+    for key in ('downloads_enabled', 'library_enabled', 'availability_enabled'):
+        merged[key] = _coerce_bool(merged.get(key), default=True)
     merged['bot_token'] = str(merged.get('bot_token') or '').strip()
     merged['chat_id'] = str(merged.get('chat_id') or '').strip()
-    template = merged.get('message_template')
-    if not isinstance(template, str) or not template.strip():
-        template = defaults.get('message_template', '')
-    merged['message_template'] = template
+    for prefix in ('', 'library_', 'availability_'):
+        template_key = prefix + 'message_template'
+        template = merged.get(template_key)
+        if not isinstance(template, str) or not template.strip():
+            merged[template_key] = defaults[template_key]
+        image_key = prefix + 'image'
+        image = str(merged.get(image_key) or '').strip().lower()
+        merged[image_key] = image if image in NOTIFICATION_IMAGE_TYPES else 'none'
 
-    raw_types = merged.get('content_types')
-    if isinstance(raw_types, str):
-        raw_types = [part for part in raw_types.split(',')]
-    if not isinstance(raw_types, (list, tuple)):
-        raw_types = list(defaults.get('content_types') or [])
-    content_types = []
-    for item in raw_types:
-        value = str(item or '').strip().lower()
-        if value in NOTIFICATION_CONTENT_TYPES and value not in content_types:
-            content_types.append(value)
-    merged['content_types'] = content_types
-    image = str(merged.get('image') or '').strip().lower()
-    if image not in NOTIFICATION_IMAGE_TYPES:
-        image = defaults.get('image', 'none')
-    merged['image'] = image
+    for key, allowed in (
+        ('content_types', NOTIFICATION_CONTENT_TYPES),
+        ('availability_types', NOTIFICATION_AVAILABILITY_TYPES),
+        ('library_types', NOTIFICATION_CONTENT_TYPES),
+    ):
+        raw_types = merged.get(key)
+        if isinstance(raw_types, str):
+            raw_types = raw_types.split(',')
+        if not isinstance(raw_types, (list, tuple)):
+            raw_types = defaults.get(key) or []
+        values = [str(item or '').strip().lower() for item in raw_types]
+        merged[key] = list(dict.fromkeys(value for value in values if value in allowed))
     return {'telegram': merged}
 
 

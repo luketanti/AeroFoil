@@ -21,10 +21,175 @@ CONFIGURED = {
 }
 
 
+class TelegramSettingsTemplateTests(unittest.TestCase):
+    def test_group_test_buttons_and_status_are_outside_details(self):
+        import re
+        from pathlib import Path
+        from jinja2 import Template
+
+        source = (Path(__file__).resolve().parents[1] / 'app/templates/settings.html').read_text(encoding='utf-8')
+        section = source.split('<!-- Notifications Section -->', 1)[1].split('id="telegramStatus"', 1)[0]
+        html = Template(section).render()
+        visible = re.sub(r'<details\b.*?</details>', '', html, flags=re.DOTALL)
+        for group in ('library', 'availability', 'downloads'):
+            self.assertEqual(visible.count(f"testTelegramNotification('{group}')"), 1)
+            self.assertIn(f'id="telegram-{group}-status"', visible)
+            self.assertNotIn(f'id="telegram-{group}-template"', visible)
+
+
+class TelegramLibraryAdditionTests(unittest.TestCase):
+    def test_independent_selections_and_duplicate_files(self):
+        from flask import Flask
+        from app import library
+        from app.db import Apps, Files, Libraries, Titles, db
+
+        title_id = '0100000000001000'
+        update_id = '0100000000001800'
+        dlc_id = '0100000000002001'
+        contents = [
+            dict(title_id=title_id, app_id=title_id, type='BASE', version=0),
+            dict(title_id=title_id, app_id=update_id, type='UPDATE', version=10),
+            dict(title_id=title_id, app_id=dlc_id, type='DLC', version=0),
+        ]
+        for enabled, selected, expected in [
+            (True, ['base'], ['Game: Example Title']),
+            (True, ['update'], ['Update: Example Title v10']),
+            (True, ['dlc'], ['DLC: Example Title - Example DLC v0']),
+            (True, [], []),
+            (False, ['base', 'update', 'dlc'], []),
+        ]:
+            app = Flask(__name__)
+            app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite://'
+            db.init_app(app)
+            config = dict(CONFIGURED, downloads_enabled=False, availability_enabled=False,
+                          library_enabled=enabled, library_types=selected)
+            with (
+                self.subTest(selected=selected),
+                app.app_context(),
+                patch.object(library, 'load_settings', return_value={'notifications': {'telegram': config}}),
+                patch.object(library.titles_lib, 'keys_loaded', return_value=False),
+                patch.object(library.titles_lib, 'identify_file', return_value=('cnmt', True, contents, None)),
+                patch.object(library.titles_lib, 'get_game_info', side_effect=lambda key: {
+                    'name': 'Example DLC' if key == dlc_id else 'Example Title',
+                }),
+                patch.object(library.os.path, 'exists', return_value=True),
+                patch.object(notifications, 'dispatch_library_summary') as dispatch,
+            ):
+                db.create_all()
+                lib = Libraries(path='fixture-root')
+                title = Titles(title_id=title_id)
+                db.session.add_all([lib, title, Apps(
+                    title=title, app_id=update_id, app_version='10', app_type='UPDATE', owned=False,
+                )])
+                db.session.flush()
+                for filename in ['Example.nsp', 'Copy.nsp']:
+                    db.session.add(Files(library_id=lib.id, filepath=filename, filename=filename))
+                db.session.commit()
+                library.identify_library_files(lib.id)
+                self.assertEqual(Apps.query.filter_by(owned=True).count(), 3)
+                if expected:
+                    dispatch.assert_called_once_with(config, 'library', expected, image_url=None)
+                else:
+                    dispatch.assert_not_called()
+
+
+class TelegramAvailabilityTests(unittest.TestCase):
+    def test_scan_groups_new_versions_and_skips_repeats(self):
+        from flask import Flask
+        from app import library
+
+        app = Flask(__name__)
+        app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite://'
+        db = library.db
+        db.init_app(app)
+        title_id = '0100000000001000'
+        update_id = '0100000000001800'
+        dlc_id = '0100000000002001'
+        config = dict(CONFIGURED, downloads_enabled=False, library_enabled=False,
+                      availability_types=['update', 'dlc', 'dlc_update'])
+        with (
+            app.app_context(),
+            patch.object(library, 'load_settings', return_value={'notifications': {'telegram': config}}),
+            patch.object(library.titles_lib, 'get_game_info', return_value={'name': 'Example Title'}),
+            patch.object(library.titles_lib, 'get_all_existing_versions', return_value=[
+                {'version': 2}, {'version': 10}, {'version': 9},
+            ]),
+            patch.object(library.titles_lib, 'get_all_existing_dlc', return_value=[dlc_id]),
+            patch.object(library.titles_lib, 'get_all_app_existing_versions', return_value=[0, 1]) as versions,
+            patch.object(notifications, 'dispatch_library_summary') as dispatch,
+        ):
+            db.create_all()
+            title = library.Titles(title_id=title_id)
+            db.session.add_all([
+                library.Apps(title=title, app_id=title_id, app_version='0', app_type=library.APP_TYPE_BASE, owned=True),
+                library.Apps(title=title, app_id=update_id, app_version='5', app_type=library.APP_TYPE_UPD, owned=True),
+            ])
+            db.session.commit()
+            library.add_missing_apps_to_db()
+            library.add_missing_apps_to_db()
+            dispatch.assert_called_once_with(config, 'availability', [
+                'Game update: Example Title v10',
+                'New DLC: Example Title - Example Title v1',
+            ], image_url=None)
+            dispatch.reset_mock()
+            versions.return_value = [0, 1, 2]
+            library.add_missing_apps_to_db()
+            dispatch.assert_called_once_with(config, 'availability', ['DLC update: Example Title - Example Title v2'], image_url=None)
+            dispatch.reset_mock()
+            config['availability_types'] = ['dlc']
+            versions.return_value = [3]
+            library.add_missing_apps_to_db()
+            dispatch.assert_not_called()
+            config.update(availability_enabled=False, availability_types=['dlc_update'])
+            versions.return_value = [4]
+            library.add_missing_apps_to_db()
+            dispatch.assert_not_called()
+
+    def test_group_templates_and_artwork(self):
+        from app import library
+
+        config = dict(CONFIGURED, library_image='icon', availability_image='banner',
+                      library_message_template='Added {count}\n{items}',
+                      availability_message_template='Available {count}\n{items}')
+        info = {'iconUrl': 'https://example.com/icon.png', 'bannerUrl': 'https://example.com/banner.png'}
+        for group, image, heading in [('library', 'icon', 'Added'), ('availability', 'banner', 'Available')]:
+            with (
+                self.subTest(group=group),
+                patch.object(library.titles_lib, 'get_game_info', return_value=info),
+                patch.object(notifications, 'load_image', return_value=(b'photo', 'art.png')) as load,
+                patch.object(notifications, 'send_telegram_photo', return_value=(True, None)) as photo,
+                patch.object(notifications.threading.Thread, 'start', autospec=True, side_effect=lambda thread: thread.run()),
+            ):
+                library._send_library_summary(config, group, ['Example Title', 'Example DLC'], '0100000000010000')
+                load.assert_called_once_with(url=info[image + 'Url'])
+                self.assertEqual(photo.call_args.kwargs['caption'], heading + ' 2\nExample Title\nExample DLC')
+
+    def test_summary_without_usable_artwork_sends_text(self):
+        with patch.object(notifications, 'load_image', return_value=None) as load, \
+                patch.object(notifications, 'send_telegram_message', return_value=(True, None)) as send:
+            for title in ['Example Title', 'x' * 1100]:
+                notifications.dispatch_library_summary(
+                    CONFIGURED, 'library', [title], image_url='https://example.com/icon.png'
+                ).join()
+                self.assertEqual(send.call_args.args[2], 'Added to the library\n' + title)
+            load.assert_called_once()
+
+    def test_summary_is_bounded(self):
+        with patch.object(notifications, 'send_telegram_message', return_value=(True, None)) as send:
+            notifications.dispatch_library_summary(CONFIGURED, 'availability', ['Example Title'] * 500).join()
+        send.assert_called_once()
+        text = send.call_args.args[2]
+        self.assertLessEqual(len(text), notifications.TELEGRAM_MAX_MESSAGE_LENGTH)
+        self.assertTrue(text.endswith('more'))
+
+
 class TelegramSettingsNormalizationTests(unittest.TestCase):
     def test_defaults_when_missing(self):
         telegram = settings._normalize_notifications_settings(None)['telegram']
         self.assertFalse(telegram['enabled'])
+        self.assertTrue(telegram['downloads_enabled'])
+        self.assertEqual(telegram['availability_types'], [])
+        self.assertEqual(telegram['library_types'], [])
         self.assertEqual(telegram['bot_token'], '')
         self.assertEqual(telegram['chat_id'], '')
         self.assertEqual(telegram['content_types'], ['base', 'update', 'dlc'])
@@ -34,6 +199,7 @@ class TelegramSettingsNormalizationTests(unittest.TestCase):
         telegram = settings._normalize_notifications_settings({'telegram': {
             'enabled': 'true',
             'bot_token': '  ' + BOT_TOKEN + ' ',
+            'downloads_enabled': 'false',
             'chat_id': 42,
             'message_template': '   ',
             'content_types': ['DLC', 'other', 'dlc', 'update'],
@@ -41,6 +207,7 @@ class TelegramSettingsNormalizationTests(unittest.TestCase):
         self.assertTrue(telegram['enabled'])
         self.assertEqual(telegram['bot_token'], BOT_TOKEN)
         self.assertEqual(telegram['chat_id'], '42')
+        self.assertFalse(telegram['downloads_enabled'])
         self.assertEqual(telegram['content_types'], ['dlc', 'update'])
         # Blank templates fall back to the default.
         self.assertIn('{filename}', telegram['message_template'])
@@ -77,6 +244,43 @@ class TelegramSettingsPersistenceTests(unittest.TestCase):
 
     def _telegram(self):
         return settings.load_settings(force_reload=True)['notifications']['telegram']
+
+    def test_group_formats_survive_partial_saves(self):
+        with self._config():
+            settings.set_telegram_notification_settings({'image': 'banner', 'message_template': 'Download {filename}'})
+            settings.set_telegram_notification_settings({
+                'library_image': 'icon', 'library_message_template': 'Added {items}',
+                'availability_image': 'none', 'availability_message_template': 'Found {count}',
+            })
+            saved = self._telegram()
+            self.assertEqual(saved['image'], 'banner')
+            self.assertEqual(saved['message_template'], 'Download {filename}')
+            self.assertEqual(saved['library_image'], 'icon')
+            self.assertEqual(saved['library_message_template'], 'Added {items}')
+            self.assertEqual(saved['availability_image'], 'none')
+            self.assertEqual(saved['availability_message_template'], 'Found {count}')
+
+    def test_group_switches_preserve_choices_across_reload(self):
+        with self._config():
+            choices = {
+                'library_types': ['base', 'dlc'],
+                'availability_types': ['dlc_update'],
+                'content_types': ['update'],
+            }
+            settings.set_telegram_notification_settings(choices)
+            switches = ['library_enabled', 'availability_enabled', 'downloads_enabled']
+            for key in switches:
+                with self.subTest(key=key):
+                    settings.set_telegram_notification_settings({key: False})
+                    saved = self._telegram()
+                    for switch in switches:
+                        self.assertEqual(saved[switch], switch != key)
+                    settings.set_telegram_notification_settings({key: True})
+                    restored = self._telegram()
+                    self.assertTrue(restored[key])
+                    for name, selected in choices.items():
+                        self.assertEqual(saved[name], selected)
+                        self.assertEqual(restored[name], selected)
 
     def test_blank_token_keeps_saved_token_and_clear_removes_it(self):
         with self._config():
@@ -409,6 +613,7 @@ class TelegramAppIntegrationTests(unittest.TestCase):
         base_rows = [SimpleNamespace(app_type='BASE', app_id='0100000000010000', app_version='0', size=1)]
         cases = [
             ('unselected type', CONFIGURED, update_rows, {}),
+            ('downloads paused', dict(CONFIGURED, downloads_enabled=False), base_rows, {}),
             ('disabled', dict(CONFIGURED, enabled=False), base_rows, {}),
             ('http error', CONFIGURED, base_rows, {'resp_status_code': 404}),
             ('unidentified', CONFIGURED, [SimpleNamespace(app_type=None, app_id=None, app_version=None, size=1)], {}),
@@ -450,6 +655,17 @@ class TelegramApiTests(unittest.TestCase):
             {'message_template': '   '},
             {'content_types': ['base', 'other']},
             {'content_types': 'base'},
+            {'availability_types': ['base']},
+            {'availability_types': 'update'},
+            {'library_types': ['dlc_update']},
+            {'library_types': 'base'},
+            {'downloads_enabled': 'false'},
+            {'library_enabled': 'true'},
+            {'availability_enabled': 1},
+            {'library_message_template': ' '},
+            {'availability_message_template': 'x' * 4097},
+            {'library_image': 'poster'},
+            {'availability_image': 'poster'},
             {'image': 'poster'},
         ]
         for payload in invalid_payloads:
@@ -469,6 +685,15 @@ class TelegramApiTests(unittest.TestCase):
             'chat_id': '-1001234567890',
             'message_template': '{username}',
             'content_types': ['dlc'],
+            'availability_types': ['update', 'dlc_update'],
+            'library_types': ['base', 'dlc'],
+            'library_message_template': 'Added {items}',
+            'availability_message_template': 'New {count}',
+            'library_image': 'banner',
+            'availability_image': 'none',
+            'downloads_enabled': False,
+            'library_enabled': True,
+            'availability_enabled': False,
             'image': 'icon',
         }
         with module.app.test_request_context('/api/settings/notifications/telegram', method='POST', json=payload), \
@@ -478,6 +703,23 @@ class TelegramApiTests(unittest.TestCase):
             response = module.set_telegram_notification_settings_api.__wrapped__()
         self.assertTrue(response.get_json()['success'])
         save.assert_called_once_with(payload)
+
+    def test_summary_preview_uses_selected_group(self):
+        module = self.module
+        saved = dict(CONFIGURED, image='icon', library_image='banner', library_message_template='Saved {items}')
+        for group, expected in [('library', 'Game: Example Title'), ('availability', 'Game update: Example Title v65536')]:
+            payload = {'group': group, group + '_message_template': 'Preview {count} {items}', group + '_image': 'none'}
+            with (
+                module.app.test_request_context('/api/settings/notifications/telegram/test', method='POST', json=payload),
+                patch.object(module, 'app_settings', {'notifications': {'telegram': saved}}),
+                patch.object(module, '_get_request_user', return_value='admin'),
+                patch.object(notifications, 'send_telegram_message', return_value=(True, None)) as send,
+                patch.object(notifications, 'load_image') as load,
+            ):
+                response = module.test_telegram_notification_api.__wrapped__()
+                self.assertTrue(response.get_json()['success'])
+                send.assert_called_once_with(BOT_TOKEN, CONFIGURED['chat_id'], 'Preview 1 ' + expected)
+                load.assert_not_called()
 
     def test_test_endpoint_uses_saved_token_when_blank(self):
         module = self.module

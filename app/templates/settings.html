@@ -696,10 +696,46 @@
                 </div>
 
                 <!-- Notifications Section -->
+                {% macro telegram_format(group, label) %}
+                            <details class="mb-2">
+                                <summary class="text-primary" aria-label="Customize {{ label }} message and image">Customize message and image</summary>
+                                <div class="mt-3">
+                                    <label for="telegram-{{ group }}-image" class="form-label">Image</label>
+                                    <select class="form-select" id="telegram-{{ group }}-image" style="max-width: 22rem;">
+                                        <option value="none">None (text only)</option>
+                                        <option value="icon">Icon (square)</option>
+                                        <option value="banner">Banner (wide)</option>
+                                    </select>
+                                    <div class="form-text">
+                                        {% if group == 'downloads' %}Use the downloaded title’s artwork, including DLC artwork when available.
+                                        {% else %}Use the first game’s artwork for the scan summary.{% endif %}
+                                        Telegram sends text only if artwork is missing or the caption exceeds 1024 characters. Test messages use the AeroFoil banner for either image choice.
+                                    </div>
+                                    <label for="telegram-{{ group }}-template" class="form-label mt-3">Message template</label>
+                                    <textarea class="form-control font-monospace" id="telegram-{{ group }}-template" rows="3"
+                                        maxlength="4096" aria-describedby="telegram-{{ group }}-help"></textarea>
+                                    <div id="telegram-{{ group }}-help" class="form-text">
+                                        {% if group == 'downloads' %}
+                                        <code>{username}</code>, <code>{title_name}</code>, <code>{title_id}</code>, <code>{app_id}</code>,
+                                        <code>{dlc_name}</code>, <code>{content_type}</code>, <code>{version}</code>, <code>{filename}</code>,
+                                        <code>{size}</code>, <code>{remote_addr}</code>, <code>{user_agent}</code>,
+                                        {% else %}
+                                        <code>{items}</code> lists the selected content. <code>{count}</code> gives the total.
+                                        {% endif %}
+                                        <code>{date}</code>, <code>{time}</code>, <code>{datetime}</code>.
+                                    </div>
+                                </div>
+                            </details>
+                            <div class="d-flex flex-wrap align-items-center gap-2 mb-4">
+                                <button type="button" class="btn btn-outline-secondary btn-sm telegram-test"
+                                    onclick="testTelegramNotification('{{ group }}')">Test {{ label }} message</button>
+                                <span class="form-text mt-0" role="status" id="telegram-{{ group }}-status"></span>
+                            </div>
+                {% endmacro %}
                 <div class="settings-section d-none" id="section-notifications" data-section="notifications">
                     <div class="settings-section-header">
                         <h3 class="mb-1">Notifications</h3>
-                        <div class="settings-section-subtitle">Send a Telegram message when someone starts downloading a file from the shop.</div>
+                        <div class="settings-section-subtitle">Choose which library changes and shop downloads to send to Telegram.</div>
                     </div>
                     <div class="settings-panel activity-section aerofoil-card">
                         <div class="card-body">
@@ -710,7 +746,8 @@
 
                             <div class="form-check form-switch mb-3">
                                 <input type="checkbox" class="form-check-input" id="telegramEnabledCheck">
-                                <label class="form-check-label" for="telegramEnabledCheck">Enable Telegram download notifications</label>
+                                <label class="form-check-label" for="telegramEnabledCheck">Enable Telegram notifications</label>
+                                <div class="form-text">Choose individual alerts below. Turn this off to pause all alerts without changing your selections.</div>
                             </div>
 
                             <div class="row g-3 mb-3">
@@ -732,7 +769,48 @@
                             </div>
 
                             <div class="mb-3">
-                                <div class="form-label mb-1">Notify for</div>
+                                <div class="form-check form-switch mb-2">
+                                    <input type="checkbox" class="form-check-input" id="telegramLibraryEnabledCheck" aria-controls="telegramLibraryTypes" aria-describedby="telegramLibraryHelp">
+                                    <label class="form-check-label" for="telegramLibraryEnabledCheck">Added to the library</label>
+                                </div>
+                                <fieldset id="telegramLibraryTypes" aria-label="Added to the library">
+                                    <div class="d-flex flex-wrap gap-3">
+                                        {% for value, label in [('base', 'Games'), ('update', 'Updates'), ('dlc', 'DLC')] %}
+                                        <div class="form-check">
+                                            <input type="checkbox" class="form-check-input telegram-library-type" id="telegramAdded-{{ value }}" value="{{ value }}">
+                                            <label class="form-check-label" for="telegramAdded-{{ value }}">{{ label }}</label>
+                                        </div>
+                                        {% endfor %}
+                                    </div>
+                                </fieldset>
+                                <div id="telegramLibraryHelp" class="form-text">Send a text summary when files are identified in your library. Duplicate copies are skipped.</div>
+                            </div>
+                            {{ telegram_format('library', 'library addition') }}
+
+                            <div class="mb-3">
+                                <div class="form-check form-switch mb-2">
+                                    <input type="checkbox" class="form-check-input" id="telegramAvailabilityEnabledCheck" aria-controls="telegramAvailabilityTypes" aria-describedby="telegramAvailabilityHelp">
+                                    <label class="form-check-label" for="telegramAvailabilityEnabledCheck">New content available</label>
+                                </div>
+                                <fieldset id="telegramAvailabilityTypes" aria-label="New content available">
+                                    <div class="d-flex flex-wrap gap-3">
+                                        {% for value, label in [('update', 'Game updates'), ('dlc', 'New DLC'), ('dlc_update', 'DLC updates')] %}
+                                        <div class="form-check">
+                                            <input type="checkbox" class="form-check-input telegram-availability-type" id="telegramAvailable-{{ value }}" value="{{ value }}">
+                                            <label class="form-check-label" for="telegramAvailable-{{ value }}">{{ label }}</label>
+                                        </div>
+                                        {% endfor %}
+                                    </div>
+                                </fieldset>
+                                <div id="telegramAvailabilityHelp" class="form-text">Send a text summary when a library scan finds new content for games you own. Previously known versions are skipped.</div>
+                            </div>
+                            {{ telegram_format('availability', 'availability') }}
+
+                            <div class="mb-3">
+                                <div class="form-check form-switch mb-2">
+                                    <input type="checkbox" class="form-check-input" id="telegramDownloadsEnabledCheck" aria-controls="telegramContentTypes" aria-describedby="telegramContentTypesHelp">
+                                    <label class="form-check-label" for="telegramDownloadsEnabledCheck">Game download notifications</label>
+                                </div>
                                 <div class="d-flex flex-wrap gap-3" id="telegramContentTypes" aria-describedby="telegramContentTypesHelp">
                                     <div class="form-check">
                                         <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeBaseCheck" value="base">
@@ -747,35 +825,13 @@
                                         <label class="form-check-label" for="telegramTypeDlcCheck">DLC</label>
                                     </div>
                                 </div>
-                                <div id="telegramContentTypesHelp" class="form-text">Unidentified files never trigger a notification.</div>
+                                <div id="telegramContentTypesHelp" class="form-text">Notify when someone starts downloading a selected file type from the shop. Unidentified files are skipped.</div>
                             </div>
 
-                            <div class="mb-3">
-                                <label for="telegramImageSelect" class="form-label">Game image</label>
-                                <select class="form-select" id="telegramImageSelect" aria-describedby="telegramImageHelp" style="max-width: 22rem;">
-                                    <option value="none">None (text only)</option>
-                                    <option value="icon">Icon (square)</option>
-                                    <option value="banner">Banner (wide)</option>
-                                </select>
-                                <div id="telegramImageHelp" class="form-text">Sends the game picture with the message as its caption. DLC use their own icon when available. The text is sent alone if no picture is found or the message is longer than 1024 characters.</div>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="telegramTemplateInput" class="form-label">Message template</label>
-                                <textarea class="form-control font-monospace" id="telegramTemplateInput" rows="4"
-                                    aria-describedby="telegramTemplateHelp"></textarea>
-                                <div id="telegramTemplateHelp" class="form-text">
-                                    Sent as plain text. Supported variables:
-                                    <code>{username}</code>, <code>{title_name}</code>, <code>{title_id}</code>, <code>{app_id}</code>,
-                                    <code>{dlc_name}</code>, <code>{content_type}</code>, <code>{version}</code>, <code>{filename}</code>,
-                                    <code>{size}</code>, <code>{remote_addr}</code>, <code>{user_agent}</code>, <code>{date}</code>,
-                                    <code>{time}</code>, <code>{datetime}</code>.
-                                </div>
-                            </div>
+                            {{ telegram_format('downloads', 'download') }}
 
                             <div class="d-flex flex-wrap gap-2">
                                 <button type="button" id="submitTelegramSettingsBtn" class="btn btn-primary" onclick="submitTelegramSettings()">Save notification settings</button>
-                                <button type="button" id="testTelegramBtn" class="btn btn-outline-secondary" onclick="testTelegramNotification()">Send test message</button>
                             </div>
                             <div id="telegramStatus" class="form-text" role="status" aria-live="polite"></div>
                         </div>
@@ -1907,16 +1963,33 @@
     let telegramBotTokenSet = false;
     let telegramClearTokenRequested = false;
 
+    const telegramGroups = [
+        { name: 'library', toggle: '#telegramLibraryEnabledCheck', enabled: 'library_enabled', types: 'library_types', choices: '.telegram-library-type' },
+        { name: 'availability', toggle: '#telegramAvailabilityEnabledCheck', enabled: 'availability_enabled', types: 'availability_types', choices: '.telegram-availability-type' },
+        { name: 'downloads', toggle: '#telegramDownloadsEnabledCheck', enabled: 'downloads_enabled', types: 'content_types', choices: '.telegram-content-type' },
+    ];
+
+    telegramGroups.forEach(group => {
+        $(group.toggle).on('change', function () {
+            $(group.choices).prop('disabled', !this.checked);
+        });
+    });
+
     function fillTelegramSettings(notificationSettings) {
         const telegram = (notificationSettings || {}).telegram || {};
         $('#telegramEnabledCheck').prop('checked', !!telegram.enabled);
         setInputVal('telegramBotTokenInput', '');
         setInputVal('telegramChatIdInput', telegram.chat_id || '');
-        setInputVal('telegramTemplateInput', telegram.message_template || '');
-        setInputVal('telegramImageSelect', ['icon', 'banner'].includes(telegram.image) ? telegram.image : 'none');
-        const types = Array.isArray(telegram.content_types) ? telegram.content_types : [];
-        $('.telegram-content-type').each(function () {
-            $(this).prop('checked', types.includes($(this).val()));
+        telegramGroups.forEach(group => {
+            const prefix = group.name === 'downloads' ? '' : group.name + '_';
+            const image = telegram[prefix + 'image'];
+            setInputVal('telegram-' + group.name + '-template', telegram[prefix + 'message_template'] || '');
+            setInputVal('telegram-' + group.name + '-image', ['icon', 'banner'].includes(image) ? image : 'none');
+            const selected = Array.isArray(telegram[group.types]) ? telegram[group.types] : [];
+            $(group.choices).each(function () {
+                this.checked = selected.includes(this.value);
+            });
+            $(group.toggle).prop('checked', telegram[group.enabled] !== false).trigger('change');
         });
         telegramBotTokenSet = !!telegram.bot_token_set;
         telegramClearTokenRequested = false;
@@ -1929,20 +2002,29 @@
                 : (telegramBotTokenSet ? 'Saved token (hidden)' : '123456789:ABC...'));
     }
 
-    function collectTelegramSettings() {
-        const contentTypes = [];
-        $('.telegram-content-type:checked').each(function () {
-            contentTypes.push($(this).val());
-        });
-        return {
-            enabled: $('#telegramEnabledCheck').is(':checked'),
+    function collectTelegramSettings(testGroup = null) {
+        const payload = {
             bot_token: ($('#telegramBotTokenInput').val() || '').trim(),
-            clear_bot_token: telegramClearTokenRequested,
             chat_id: ($('#telegramChatIdInput').val() || '').trim(),
-            message_template: $('#telegramTemplateInput').val() || '',
-            content_types: contentTypes,
-            image: $('#telegramImageSelect').val() || 'none',
         };
+        if (testGroup) {
+            payload.group = testGroup;
+        } else {
+            payload.enabled = $('#telegramEnabledCheck').is(':checked');
+            payload.clear_bot_token = telegramClearTokenRequested;
+        }
+        telegramGroups.forEach(group => {
+            if (testGroup && group.name !== testGroup) return;
+            const prefix = group.name === 'downloads' ? '' : group.name + '_';
+            payload[prefix + 'message_template'] = $('#telegram-' + group.name + '-template').val() || '';
+            payload[prefix + 'image'] = $('#telegram-' + group.name + '-image').val() || 'none';
+            if (!testGroup) {
+                payload[group.enabled] = $(group.toggle).is(':checked');
+                // Keep checked choices even when their section is paused.
+                payload[group.types] = $(group.choices).filter(':checked').map(function () { return this.value; }).get();
+            }
+        });
+        return payload;
     }
 
     function telegramErrorText(xhr, fallback) {
@@ -1991,26 +2073,24 @@
         });
     }
 
-    function testTelegramNotification() {
-        const payload = collectTelegramSettings();
-        delete payload.enabled;
-        delete payload.clear_bot_token;
-        delete payload.content_types;
-        $('#testTelegramBtn').prop('disabled', true);
-        $('#telegramStatus').removeClass('text-danger').text('Sending test message...');
+    function testTelegramNotification(group) {
+        const payload = collectTelegramSettings(group);
+        const status = $('#telegram-' + group + '-status');
+        $('.telegram-test').prop('disabled', true);
+        status.removeClass('text-danger').text('Sending test message...');
         $.ajax({
             url: '/api/settings/notifications/telegram/test',
             type: 'POST',
             contentType: 'application/json',
             data: JSON.stringify(payload),
             success: function () {
-                $('#telegramStatus').text('Test message sent.');
+                status.text('Test message sent.');
             },
             error: function (xhr) {
-                $('#telegramStatus').addClass('text-danger').text(telegramErrorText(xhr, 'Could not send the test message.'));
+                status.addClass('text-danger').text(telegramErrorText(xhr, 'Could not send the test message.'));
             },
             complete: function () {
-                $('#testTelegramBtn').prop('disabled', false);
+                $('.telegram-test').prop('disabled', false);
             }
         });
     }

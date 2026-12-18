@@ -3362,7 +3362,7 @@ def _maybe_notify_download_started(user, remote_addr, user_agent, title_id, file
         if resp_status_code is not None and int(resp_status_code) >= 400:
             return
         config = notifications.get_telegram_config(app_settings)
-        if not notifications.is_telegram_configured(config):
+        if not notifications.download_notifications_enabled(config):
             return
         rows = (
             db.session.query(
@@ -5009,6 +5009,13 @@ def _parse_telegram_settings_payload(data):
     errors = []
     if 'enabled' in data:
         updates['enabled'] = bool(data.get('enabled'))
+    for key in ('downloads_enabled', 'library_enabled', 'availability_enabled'):
+        if key not in data:
+            continue
+        if isinstance(data[key], bool):
+            updates[key] = data[key]
+        else:
+            errors.append({'path': f'notifications/telegram/{key}', 'error': f'{key} must be a boolean.'})
     if 'bot_token' in data:
         token = str(data.get('bot_token') or '').strip()
         if token and not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token):
@@ -5023,35 +5030,42 @@ def _parse_telegram_settings_payload(data):
             errors.append({'path': 'notifications/telegram/chat_id',
                            'error': 'Chat ID must be a numeric ID or an @channel username.'})
         updates['chat_id'] = chat_id
-    if 'message_template' in data:
-        template = data.get('message_template')
-        if not isinstance(template, str) or not template.strip():
-            errors.append({'path': 'notifications/telegram/message_template',
-                           'error': 'Message template cannot be empty.'})
-        elif len(template) > notifications.TELEGRAM_MAX_MESSAGE_LENGTH:
-            errors.append({'path': 'notifications/telegram/message_template',
-                           'error': 'Message template is too long.'})
-        else:
-            updates['message_template'] = template
-    if 'content_types' in data:
-        raw_types = data.get('content_types')
-        if not isinstance(raw_types, list):
-            errors.append({'path': 'notifications/telegram/content_types',
-                           'error': 'content_types must be a list.'})
-        else:
-            invalid = [t for t in raw_types if str(t or '').strip().lower() not in NOTIFICATION_CONTENT_TYPES]
-            if invalid:
-                errors.append({'path': 'notifications/telegram/content_types',
-                               'error': 'Unknown content types: ' + ', '.join(str(t) for t in invalid)})
+    for prefix in ('', 'library_', 'availability_'):
+        key = prefix + 'message_template'
+        if key in data:
+            template = data[key]
+            if not isinstance(template, str) or not template.strip():
+                errors.append({'path': f'notifications/telegram/{key}', 'error': 'Message template cannot be empty.'})
+            elif len(template) > notifications.TELEGRAM_MAX_MESSAGE_LENGTH:
+                errors.append({'path': f'notifications/telegram/{key}', 'error': 'Message template is too long.'})
             else:
-                updates['content_types'] = [str(t).strip().lower() for t in raw_types]
-    if 'image' in data:
-        image = str(data.get('image') or '').strip().lower()
-        if image not in NOTIFICATION_IMAGE_TYPES:
-            errors.append({'path': 'notifications/telegram/image',
-                           'error': 'Image must be one of: ' + ', '.join(NOTIFICATION_IMAGE_TYPES) + '.'})
+                updates[key] = template
+        key = prefix + 'image'
+        if key in data:
+            image = str(data[key] or '').strip().lower()
+            if image not in NOTIFICATION_IMAGE_TYPES:
+                errors.append({'path': f'notifications/telegram/{key}',
+                               'error': 'Image must be one of: ' + ', '.join(NOTIFICATION_IMAGE_TYPES) + '.'})
+            else:
+                updates[key] = image
+    for key, allowed in (
+        ('content_types', NOTIFICATION_CONTENT_TYPES),
+        ('availability_types', NOTIFICATION_AVAILABILITY_TYPES),
+        ('library_types', NOTIFICATION_CONTENT_TYPES),
+    ):
+        if key not in data:
+            continue
+        raw_types = data[key]
+        path = f'notifications/telegram/{key}'
+        if not isinstance(raw_types, list):
+            errors.append({'path': path, 'error': f'{key} must be a list.'})
+            continue
+        values = [str(item or '').strip().lower() for item in raw_types]
+        invalid = [value for value in values if value not in allowed]
+        if invalid:
+            errors.append({'path': path, 'error': 'Unknown content types: ' + ', '.join(invalid)})
         else:
-            updates['image'] = image
+            updates[key] = values
     return updates, errors
 
 
@@ -5087,7 +5101,10 @@ def test_telegram_notification_api():
     saved = notifications.get_telegram_config(app_settings)
     bot_token = updates.get('bot_token') or saved.get('bot_token')
     chat_id = updates.get('chat_id') or saved.get('chat_id')
-    template = updates.get('message_template') or saved.get('message_template')
+    group = data.get('group', 'downloads')
+    if group not in ('downloads', 'library', 'availability'):
+        return jsonify({'success': False, 'error': 'Unknown notification group.'}), 400
+    config = {**saved, **updates}
     sample_event = {
         'username': _get_request_user() or 'admin',
         'title_name': 'Example Title',
@@ -5100,8 +5117,13 @@ def test_telegram_notification_api():
         'remote_addr': _effective_remote_addr(),
         'user_agent': request.headers.get('User-Agent') or '',
     }
-    text = notifications.render_template(template, notifications.build_template_values(sample_event))
-    image_choice = updates.get('image') or saved.get('image') or 'none'
+    if group == 'downloads':
+        text = notifications.render_template(config.get('message_template'), notifications.build_template_values(sample_event))
+        image_choice = config.get('image')
+    else:
+        sample = 'Game: Example Title' if group == 'library' else 'Game update: Example Title v65536'
+        text = notifications.render_library_summary(config, group, [sample])
+        image_choice = config.get(group + '_image')
     image = None
     if image_choice in ('icon', 'banner'):
         # No real title here: use the AeroFoil banner as the sample picture.

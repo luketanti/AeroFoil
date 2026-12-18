@@ -191,7 +191,16 @@ DEFAULT_SETTINGS = {
                 "File: {filename} ({size})"
             ),
             # Which content types trigger a notification: base, update, dlc.
+            "downloads_enabled": True,
             "content_types": ["base", "update", "dlc"],
+            "library_message_template": "Added to the library\n{items}",
+            "library_image": "none",
+            "availability_message_template": "New content available\n{items}",
+            "availability_image": "none",
+            "availability_enabled": True,
+            "availability_types": [],
+            "library_enabled": True,
+            "library_types": [],
             # Game image attached to the message: none, icon or banner.
             "image": "none",
         },
@@ -200,6 +209,7 @@ DEFAULT_SETTINGS = {
 
 # Content types that can trigger download notifications.
 NOTIFICATION_CONTENT_TYPES = ('base', 'update', 'dlc')
+NOTIFICATION_AVAILABILITY_TYPES = ('update', 'dlc', 'dlc_update')
 # Game image choices for download notifications.
 NOTIFICATION_IMAGE_TYPES = ('none', 'icon', 'banner')
 

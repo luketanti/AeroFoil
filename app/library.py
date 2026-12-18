@@ -14,7 +14,7 @@ from sqlalchemy.orm import aliased, joinedload
 from app.constants import *
 from app.db import *
 from app import titles as titles_lib
-from app import metadata_sources
+from app import metadata_sources, notifications
 from app.settings import load_settings
 import datetime
 from pathlib import Path
@@ -378,6 +378,13 @@ def identify_library_files(library):
         library_path,
         include_filename_retry
     )
+    config = notifications.get_telegram_config(load_settings())
+    selected = (
+        config.get('library_types', [])
+        if notifications.is_telegram_configured(config) and config.get('library_enabled', True)
+        else []
+    )
+    additions = []
     title_id_db_cache = {}
     last_id = 0
     processed = 0
@@ -403,6 +410,7 @@ def identify_library_files(library):
                 filename = file.filename or file.filepath or str(file.id)
                 filepath = file.filepath
                 file_deleted = False
+                file_additions = []
 
                 try:
                     if not filepath or not os.path.exists(filepath):
@@ -450,6 +458,11 @@ def identify_library_files(library):
                                 app_version=app_version
                             ).first()
 
+                            if selected and (existing_app is None or not existing_app.owned):
+                                kind = notifications.content_type_from_app_type(file_content.get('type'))
+                                if kind in selected:
+                                    file_additions.append((kind, file_content['title_id'], app_id, app_version))
+
                             if existing_app:
                                 if file not in existing_app.files:
                                     existing_app.files.append(file)
@@ -489,6 +502,8 @@ def identify_library_files(library):
 
                     # Commit per file: an open transaction holds SQLite's write
                     # lock while the next (slow) file is identified.
+                    if file_additions and file.identified:
+                        additions.extend(file_additions)
                     db.session.commit()
                     if processed % _IDENTIFY_COMMIT_INTERVAL == 0:
                         db.session.expunge_all()
@@ -502,6 +517,8 @@ def identify_library_files(library):
         _diag_sample_identity_map(phase)
         gc.collect()
         _diag_note_gc(phase)
+        if additions:
+            _notify_library_additions(config, additions)
     except Exception as e:
         _diag_phase_error(phase, e)
         raise
@@ -516,10 +533,73 @@ def identify_library_files(library):
             processed=processed
         )
 
+def _notify_library_additions(config, additions):
+    names = {}
+
+    def name(app_id):
+        if app_id not in names:
+            try:
+                names[app_id] = (titles_lib.get_game_info(app_id) or {}).get('name') or app_id
+            except Exception:
+                names[app_id] = app_id
+        return names[app_id]
+
+    lines = []
+    for kind, title_id, app_id, version in additions:
+        if kind == 'base':
+            lines.append(f'Game: {name(title_id)}')
+        elif kind == 'update':
+            lines.append(f'Update: {name(title_id)} v{version}')
+        else:
+            lines.append(f'DLC: {name(title_id)} - {name(app_id)} v{version}')
+    _send_library_summary(config, 'library', lines, additions[0][1])
+
+
+def _send_library_summary(config, group, lines, title_id):
+    image_kind = config.get(group + '_image')
+    url = None
+    if image_kind in ('icon', 'banner'):
+        try:
+            info = titles_lib.get_game_info(title_id) or {}
+            url = info.get(image_kind + 'Url')
+        except Exception:
+            logger.warning('Could not look up Telegram artwork for %s', title_id)
+    notifications.dispatch_library_summary(config, group, lines, image_url=url)
+
+
+def _availability_lines(title_id, known, discovered, selected):
+    lines = []
+    for app_id, version in discovered.items():
+        previous = known.get(app_id)
+        if app_id == title_id[:-3] + '800':
+            event = 'update'
+        else:
+            event = 'dlc' if previous is None else 'dlc_update'
+        if event not in selected or version <= known.get(app_id, -1):
+            continue
+        if not lines:
+            title_name = (titles_lib.get_game_info(title_id) or {}).get('name') or title_id
+        if event == 'update':
+            lines.append(f'Game update: {title_name} v{version}')
+        else:
+            dlc_name = (titles_lib.get_game_info(app_id) or {}).get('name') or app_id
+            label = 'New DLC' if event == 'dlc' else 'DLC update'
+            lines.append(f'{label}: {title_name} - {dlc_name} v{version}')
+    return lines
+
+
 def add_missing_apps_to_db():
     phase = 'add_missing_apps_to_db'
     _diag_phase_start(phase)
     logger.info('Adding missing apps to database...')
+    config = notifications.get_telegram_config(load_settings())
+    selected = (
+        config.get('availability_types', [])
+        if notifications.is_telegram_configured(config) and config.get('availability_enabled', True)
+        else []
+    )
+    alerts = []
+    first_alert_title = None
     apps_added = 0
     processed = 0
     last_title_pk = 0
@@ -545,10 +625,13 @@ def add_missing_apps_to_db():
                     Apps.app_id,
                     Apps.app_version,
                     Apps.app_type,
+                    Apps.owned,
                 )
                 .filter(Apps.title_id.in_(title_db_ids))
                 .all()
             )
+            owned_bases = set()
+            known_versions = {}
             existing_base_by_title = {}
             existing_app_pairs = set()
             for app_row in existing_apps_rows:
@@ -557,6 +640,11 @@ def add_missing_apps_to_db():
                     existing_base_by_title[title_fk] = False
                 if app_row.app_type == APP_TYPE_BASE:
                     existing_base_by_title[title_fk] = True
+                    if app_row.owned:
+                        owned_bases.add(title_fk)
+                elif selected:
+                    known = known_versions.setdefault(title_fk, {})
+                    known[app_row.app_id] = max(known.get(app_row.app_id, 0), _safe_int(app_row.app_version))
                 existing_app_pairs.add((
                     int(title_fk),
                     str(app_row.app_id or ''),
@@ -586,6 +674,8 @@ def add_missing_apps_to_db():
                     existing_app_pairs.add((int(title_db_id), str(title_id), "0"))
                     logger.debug(f'Added missing base app: {title_id}')
 
+                # Compare only the newest insertion per app against the pre-scan catalog.
+                discovered = {}
                 # Add missing update versions.
                 title_versions = titles_lib.get_all_existing_versions(title_id)
                 for version_info in title_versions:
@@ -601,6 +691,8 @@ def add_missing_apps_to_db():
                             title_id=title_db_id
                         )
                         db.session.add(new_update_app)
+                        if selected:
+                            discovered[update_app_id] = max(discovered.get(update_app_id, 0), _safe_int(version))
                         apps_added += 1
                         existing_app_pairs.add(pair)
                         logger.debug(f'Added missing update app: {update_app_id} v{version}')
@@ -624,9 +716,22 @@ def add_missing_apps_to_db():
                             title_id=title_db_id
                         )
                         db.session.add(new_dlc_app)
+                        if selected:
+                            discovered[dlc_app_id] = max(discovered.get(dlc_app_id, 0), _safe_int(dlc_version))
                         apps_added += 1
                         existing_app_pairs.add(pair)
                         logger.debug(f'Added missing DLC app: {dlc_app_id} v{dlc_version}')
+
+                if discovered and title_db_id in owned_bases:
+                    try:
+                        lines = _availability_lines(
+                            title_id, known_versions.get(title_db_id, {}), discovered, selected
+                        )
+                        if lines and not alerts:
+                            first_alert_title = title_id
+                        alerts.extend(lines)
+                    except Exception:
+                        logger.exception('Could not prepare Telegram availability alert for %s', title_id)
 
                 if processed % _IDENTIFY_COMMIT_INTERVAL == 0:
                     db.session.commit()
@@ -643,6 +748,8 @@ def add_missing_apps_to_db():
         gc.collect()
         _diag_note_gc(phase)
         logger.info(f'Finished adding missing apps to database. Total apps added: {apps_added}')
+        if alerts:
+            _send_library_summary(config, 'availability', alerts, first_alert_title)
     except Exception as e:
         _diag_phase_error(phase, e)
         raise
