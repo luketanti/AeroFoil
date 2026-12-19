@@ -803,7 +803,8 @@ def update_titles():
                     Apps.app_id,
                     Apps.app_version,
                     Apps.app_type,
-                    Apps.owned
+                    Apps.owned,
+                    Apps.ignored,
                 )
                 .filter(Apps.title_id.in_(title_batch_ids))
                 .all()
@@ -822,29 +823,19 @@ def update_titles():
                 ]
                 have_base = len(owned_base_apps) > 0
 
-                # check up_to_date - find highest owned update version
-                owned_update_apps = [
+                # Version zero requires no update, matching the browse filters.
+                updates = [
                     app for app in title_apps
-                    if app.app_type == APP_TYPE_UPD and bool(app.owned) and not bool(getattr(app, 'ignored', False))
+                    if app.app_type == APP_TYPE_UPD and not app.ignored
                 ]
-                available_update_apps = [
-                    app for app in title_apps
-                    if app.app_type == APP_TYPE_UPD and not bool(getattr(app, 'ignored', False))
-                ]
-
-                if not available_update_apps:
-                    up_to_date = True
-                elif not owned_update_apps:
-                    up_to_date = False
-                else:
-                    highest_available_version = max(_safe_int(app.app_version) for app in available_update_apps)
-                    highest_owned_version = max(_safe_int(app.app_version) for app in owned_update_apps)
-                    up_to_date = highest_owned_version >= highest_available_version
+                latest = max((_safe_int(app.app_version) for app in updates), default=0)
+                owned = max((_safe_int(app.app_version) for app in updates if app.owned), default=0)
+                up_to_date = owned >= latest
 
                 # check complete - latest version of all available DLC are owned
                 available_dlc_apps = [
                     app for app in title_apps
-                    if app.app_type == APP_TYPE_DLC and not bool(getattr(app, 'ignored', False))
+                    if app.app_type == APP_TYPE_DLC and not app.ignored
                 ]
                 if not available_dlc_apps:
                     complete = True
@@ -983,7 +974,7 @@ def get_library_cache_state_token(force_refresh=False):
 
 
 # Bump this when the cached library schema changes.
-LIBRARY_CACHE_VERSION = 8
+LIBRARY_CACHE_VERSION = 9
 
 def is_library_unchanged():
     cache_path = Path(LIBRARY_CACHE_FILE)
@@ -1150,6 +1141,7 @@ def generate_library():
                         version_list.append({
                             'version': app_version,
                             'owned': update_app.get('owned', False),
+                            'ignored': update_app.get('ignored', False),
                             'size': update_app.get('size', 0) or 0,
                             'release_date': version_release_dates.get(app_version, 'Unknown')
                         })
@@ -1172,20 +1164,16 @@ def generate_library():
                         version_list.append({
                             'version': app_version,
                             'owned': dlc_app.get('owned', False),
+                            'ignored': dlc_app.get('ignored', False),
                             'release_date': dlc_version_dates.get(app_version, 'Unknown')
                         })
 
                     title['version'] = sorted(version_list, key=lambda x: x['version'], reverse=True)
                     title['owned'] = any(app.get('owned') for app in dlc_apps)
 
-                    if dlc_apps:
-                        highest_version = max(int(app['app_version']) for app in dlc_apps)
-                        owned_versions = [int(app['app_version']) for app in dlc_apps if app.get('owned')]
-                        title['has_latest_version'] = (
-                            len(owned_versions) > 0 and max(owned_versions) >= highest_version
-                        )
-                    else:
-                        title['has_latest_version'] = True
+                    title['has_latest_version'] = next(
+                        (item['owned'] for item in title['version'] if not item['ignored']), True
+                    )
 
                     titleid_info = _titledb_info(title.get('title_id'))
                     title['title_id_name'] = titleid_info['name'] if titleid_info else 'Unrecognized'

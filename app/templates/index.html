@@ -2125,14 +2125,14 @@
         return `${id}|${type}`;
     }
 
-    function fetchGameDetails(appId, appType) {
+    function fetchGameDetails(appId, appType, forceRefresh = false) {
         const key = buildGameKey(appId, appType);
         if (gameDetailsCache.has(key)) {
             return Promise.resolve(gameDetailsCache.get(key));
         }
 
         const local = findGameByKey(appId, appType);
-        if (local && Array.isArray(local.version) && local.version.length) {
+        if (!forceRefresh && local && Array.isArray(local.version) && local.version.length) {
             gameDetailsCache.set(key, local);
             return Promise.resolve(local);
         }
@@ -2471,7 +2471,8 @@
                     </button>
             `
             : '';
-        const missingDlcCount = dlcList.filter(dlc => !dlc.owned && !dlc.ignored).length;
+        const needsDlc = dlc => !dlc.owned || (dlc.latest_version != null && dlc.owned_version < dlc.latest_version);
+        const missingDlcCount = dlcList.filter(dlc => needsDlc(dlc) && !dlc.ignored).length;
         const ignoreAllMissingDlcButton = (canManageDownloads && game.title_id && missingDlcCount > 0)
             ? `
                     <button type="button" class="btn btn-outline-secondary btn-sm details-ignore-all-dlc-btn"
@@ -2525,10 +2526,11 @@
         )) && dlcList.length > 0;
         const dlcRows = dlcList.map(dlc => {
             const name = escapeHtml(dlc.name || dlc.app_id || '-');
-            const status = dlc.owned ? 'Owned' : (dlc.ignored ? 'Ignored' : 'Missing');
-            const statusClass = dlc.owned ? 'text-bg-success' : (dlc.ignored ? 'text-bg-secondary' : 'text-bg-warning');
-            const latest = dlc.latest_version ? `v${dlc.latest_version}` : '-';
-            const owned = dlc.owned_version ? `v${dlc.owned_version}` : '-';
+            const missing = needsDlc(dlc);
+            const status = dlc.ignored ? 'Ignored' : (missing ? (dlc.owned ? 'Update Available' : 'Missing') : 'Owned');
+            const statusClass = dlc.ignored ? 'text-bg-secondary' : (missing ? 'text-bg-warning' : 'text-bg-success');
+            const latest = dlc.latest_version != null ? `v${dlc.latest_version}` : '-';
+            const owned = dlc.owned_version != null ? `v${dlc.owned_version}` : '-';
             const rawName = String(dlc.name || game.title_id_name || game.title_id || '').trim();
             const dlcSearchQuery = rawName ? `${rawName} DLC` : '';
             const actionCell = canDlcActions
@@ -2543,7 +2545,7 @@
                                     <i class="bi bi-cloud-arrow-down"></i>
                                </button>`
                             : ''}
-                        ${canManageDownloads && !dlc.owned
+                        ${canManageDownloads && (missing || dlc.ignored)
                             ? `<button type="button" class="btn btn-outline-secondary btn-sm details-ignore-content-btn ms-1"
                                     title="${dlc.ignored ? 'Restore DLC to completeness checks' : 'Ignore DLC for completeness checks'}"
                                     data-app-id="${escapeHtml(String(dlc.app_id || ''))}"
@@ -3232,18 +3234,25 @@
         });
     });
 
-    function setIgnoredContentRowState(button, appType, isIgnored) {
-        const isDlc = appType === 'DLC';
-        const contentLabel = isDlc ? 'DLC' : 'update';
-        const statusCell = button.closest('tr').children('td').eq(1);
-        statusCell.html(isDlc
-            ? `<span class="badge ${isIgnored ? 'text-bg-secondary' : 'text-bg-warning'}">${isIgnored ? 'Ignored' : 'Missing'}</span>`
-            : (isIgnored ? 'Ignored' : 'Missing'));
-        button
-            .data('ignored', isIgnored ? 'false' : 'true')
-            .attr('title', isIgnored ? `Restore ${contentLabel} to completeness checks` : `Ignore ${contentLabel} for completeness checks`)
-            .find('i')
-            .attr('class', `bi bi-${isIgnored ? 'arrow-counterclockwise' : 'eye-slash'}`);
+    function refreshCompleteness() {
+        gameDetailsCache.clear();
+        refreshGames(false);
+        const context = currentDetailsContext;
+        if (!context) {
+            return;
+        }
+        fetchGameDetails(context.appId, context.appType, true).then(game => {
+            if (game && currentDetailsContext === context) {
+                const tab = detailsModalEl.querySelector('.nav-link.active');
+                const list = detailsModalEl.querySelector('.tab-pane.active .details-list-scroll');
+                const scrollTop = list?.scrollTop || 0;
+                renderDetails(game, tab?.id);
+                const refreshed = detailsModalEl.querySelector('.tab-pane.active .details-list-scroll');
+                if (refreshed) {
+                    refreshed.scrollTop = scrollTop;
+                }
+            }
+        });
     }
 
     $(document).on('click', '.details-ignore-all-dlc-btn', function () {
@@ -3265,14 +3274,7 @@
                 button.prop('disabled', false);
                 return;
             }
-            $('.details-ignore-content-btn[data-app-type="DLC"]').each(function () {
-                const dlcButton = $(this);
-                if (String(dlcButton.data('ignored')) === 'true') {
-                    setIgnoredContentRowState(dlcButton, 'DLC', true);
-                }
-            });
-            button.remove();
-            gameDetailsCache.clear();
+            refreshCompleteness();
         }).fail(function () {
             setDetailsStatus('Unable to ignore missing DLC.', 'danger');
             button.prop('disabled', false);
@@ -3290,7 +3292,6 @@
         }
 
         button.prop('disabled', true);
-        setIgnoredContentRowState(button, appType, ignored);
         $.ajax({
             url: '/api/library/ignored-content',
             type: 'POST',
@@ -3298,14 +3299,11 @@
             data: JSON.stringify({ app_id: appId, app_type: appType, version, ignored }),
         }).done(function (response) {
             if (!response || response.success !== true) {
-                setIgnoredContentRowState(button, appType, !ignored);
                 setDetailsStatus('Unable to update ignored content.', 'danger');
                 return;
             }
-            setIgnoredContentRowState(button, appType, response.ignored === true);
-            gameDetailsCache.clear();
+            refreshCompleteness();
         }).fail(function () {
-            setIgnoredContentRowState(button, appType, !ignored);
             setDetailsStatus('Unable to update ignored content.', 'danger');
         }).always(function () {
             button.prop('disabled', false);

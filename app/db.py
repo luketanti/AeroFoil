@@ -807,6 +807,7 @@ def get_all_apps():
             Apps.app_version.label('app_version'),
             Apps.app_type.label('app_type'),
             Apps.owned.label('owned'),
+            Apps.ignored.label('ignored'),
             func.coalesce(size_subquery.c.size, 0).label('size'),
         )
         .outerjoin(Titles, Apps.title_id == Titles.id)
@@ -827,6 +828,7 @@ def get_all_apps():
             "app_version": row.app_version,
             "app_type": row.app_type,
             "owned": row.owned,
+            "ignored": row.ignored,
             "size": int(row.size or 0),
         })
     if missing_title_refs:

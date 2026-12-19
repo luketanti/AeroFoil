@@ -6890,7 +6890,7 @@ def get_all_titles_api():
             func.max(
                 case(
                     (Apps.owned.is_(True), app_version_num_expr),
-                    else_=0
+                    else_=-1  # Version zero is a valid owned DLC.
                 )
             ).label('max_owned_version')
         )
@@ -7200,6 +7200,7 @@ def get_all_titles_api():
                 Apps.title_id.label('title_fk'),
                 Apps.app_version.label('app_version'),
                 Apps.owned.label('owned'),
+                Apps.ignored.label('ignored'),
                 func.coalesce(size_subquery.c.size, 0).label('size'),
             )
             .outerjoin(size_subquery, size_subquery.c.app_pk == Apps.id)
@@ -7211,6 +7212,7 @@ def get_all_titles_api():
         update_versions_by_title_fk.setdefault(upd.title_fk, []).append({
             'version': int(upd.app_version or 0),
             'owned': bool(upd.owned),
+            'ignored': bool(upd.ignored),
             'size': int(upd.size or 0),
             'release_date': 'Unknown',
         })
@@ -7222,6 +7224,7 @@ def get_all_titles_api():
                 Apps.app_id.label('app_id'),
                 Apps.app_version.label('app_version'),
                 Apps.owned.label('owned'),
+                Apps.ignored.label('ignored'),
             )
             .filter(Apps.app_type == APP_TYPE_DLC, Apps.app_id.in_(dlc_app_ids))
             .all()
@@ -7231,6 +7234,7 @@ def get_all_titles_api():
         dlc_versions_by_app_id.setdefault(dlc.app_id, []).append({
             'version': int(dlc.app_version or 0),
             'owned': bool(dlc.owned),
+            'ignored': bool(dlc.ignored),
             'release_date': 'Unknown',
         })
 
@@ -7571,9 +7575,10 @@ def get_title_details_api():
                     })
                 dlc_versions.sort(key=lambda item: item['version'], reverse=True)
                 game['version'] = dlc_versions
-                latest_available = max([item['version'] for item in dlc_versions if not item['ignored']], default=0)
-                latest_owned = max([item['version'] for item in dlc_versions if item['owned']], default=0)
-                game['has_latest_version'] = latest_owned >= latest_available
+                # Versions are newest first. An unowned v0 is still missing.
+                game['has_latest_version'] = next(
+                    (item['owned'] for item in dlc_versions if not item['ignored']), True
+                )
 
     return jsonify({
         'success': bool(game),
@@ -7644,70 +7649,45 @@ def _build_title_details_dlc_items(title_fk, title_id):
         .filter(Apps.title_id == title_fk, Apps.app_type == APP_TYPE_DLC)
         .all()
     )
-    dlc_state = {}
+    by_id = {}
     for dlc in dlc_rows:
         app_id = str(dlc.app_id or '').strip().upper()
-        if not app_id:
-            continue
-        entry = dlc_state.setdefault(app_id, {
-            'max_version': None,
-            'max_owned': None,
-            'has_owned': False,
-            'ignored': True,
-        })
-        version_value = int(dlc.app_version or 0)
-        if entry['max_version'] is None or version_value > entry['max_version']:
-            entry['max_version'] = version_value
-        if dlc.owned:
-            entry['has_owned'] = True
-            if entry['max_owned'] is None or version_value > entry['max_owned']:
-                entry['max_owned'] = version_value
-        if not bool(getattr(dlc, 'ignored', False)):
-            entry['ignored'] = False
+        if app_id:
+            by_id.setdefault(app_id, []).append(dlc)
 
-    dlc_app_ids = set(dlc_state.keys())
-    if not dlc_app_ids:
-        dlc_app_ids = {
-            str(app_id or '').strip().upper()
-            for app_id in (titles.get_all_existing_dlc(title_id) or [])
-            if str(app_id or '').strip()
-        }
+    if not by_id:
+        for app_id in titles.get_all_existing_dlc(title_id) or []:
+            app_id = str(app_id or '').strip().upper()
+            if app_id:
+                by_id[app_id] = []
 
     dlc_items = []
-    for app_id in sorted(dlc_app_ids):
-        entry = dlc_state.get(app_id) or {
-            'max_version': None,
-            'max_owned': None,
-            'has_owned': False,
-            'ignored': False,
-        }
-        versions_list = titles.get_all_app_existing_versions(app_id) or []
-        max_version = None
-        if versions_list:
-            try:
-                max_version = max(int(v or 0) for v in versions_list)
-            except Exception:
-                max_version = None
-        if max_version is None:
-            try:
-                local_max_version = entry.get('max_version')
-                max_version = int(local_max_version) if local_max_version is not None else None
-            except Exception:
-                max_version = None
-        owned_max_raw = entry.get('max_owned')
-        owned_max = int(owned_max_raw) if owned_max_raw is not None else None
+    has_all_dlcs = True
+    for app_id, rows in sorted(by_id.items()):
+        # Match the library filters while keeping ignored versions visible for restore.
+        versions = sorted(rows, key=lambda row: int(row.app_version or 0), reverse=True)
+        required = next((row for row in versions if not row.ignored), None)
+        owned_max = next((int(row.app_version or 0) for row in versions if row.owned), None)
+        if versions:
+            max_version = int(versions[0].app_version or 0)
+            complete = required is None or bool(required.owned)
+            ignored = bool(versions[0].ignored) and complete
+        else:
+            known = titles.get_all_app_existing_versions(app_id) or []
+            max_version = max((_safe_int(v) for v in known), default=None)
+            complete = ignored = False
+        has_all_dlcs = has_all_dlcs and complete
         dlc_info = titles.get_game_info(app_id) or {}
         dlc_items.append({
             'app_id': app_id,
             'name': dlc_info.get('name') or app_id,
             'latest_version': max_version,
             'owned_version': owned_max,
-            'owned': bool(entry.get('has_owned')),
-            'ignored': bool(entry.get('ignored')),
+            'owned': owned_max is not None,
+            'ignored': ignored,
         })
 
     dlc_items.sort(key=lambda item: str(item.get('name') or '').lower())
-    has_all_dlcs = all(item.get('owned') or item.get('ignored') for item in dlc_items) if dlc_items else True
     return dlc_items, has_all_dlcs
 
 
