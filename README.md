@@ -58,6 +58,22 @@ Running this command will start the remote on port `8465` with the library in `/
 
 The remote is now accessible with your computer/server IP and port, i.e. `http://localhost:8465` from the same computer or `http://192.168.1.100:8465` from a device in your network.
 
+### Container health checks
+
+Both Docker images check `/readyz` every 30 seconds using the configured internal
+host and port. The Compose services inherit this check. Docker allows a 60-second
+startup period and marks the container unhealthy after three consecutive failures.
+Use `docker compose ps` to see the status.
+
+- `GET /healthz` returns HTTP 200 when the web server can respond.
+- `GET /readyz` returns HTTP 200 when AeroFoil can read the library database,
+  or HTTP 503 when it cannot. An empty library is ready. Background scans,
+  external metadata services and download clients do not gate readiness.
+
+Both probes are public and return only a status. The Helm chart uses liveness
+for startup and process checks and readiness to control traffic. Detailed
+diagnostics at `/api/manage/health` remain restricted to admins.
+
 ### Docker compose
 
 The Compose examples use host networking for [LAN discovery](#lan-discovery).

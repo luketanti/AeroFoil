@@ -63,4 +63,7 @@ RUN sed -i 's/\r$//' /app/run.sh \
 ARG AEROFOIL_VERSION
 ENV AEROFOIL_VERSION="${AEROFOIL_VERSION}"
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python", "/app/healthcheck.py"]
+
 ENTRYPOINT ["/app/run.sh"]

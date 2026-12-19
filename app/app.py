@@ -13,6 +13,8 @@ from werkzeug.security import check_password_hash
 from werkzeug.exceptions import RequestEntityTooLarge
 from sqlalchemy import func, and_, or_, case, literal
 from sqlalchemy import inspect
+from sqlalchemy.exc import SQLAlchemyError
+from app.healthcheck import server_address
 from app.scheduler import init_scheduler
 from functools import wraps
 from app.file_watcher import Watcher
@@ -2571,8 +2573,30 @@ def handle_request_entity_too_large(_error):
     )
 
 
+# Public container probes expose no diagnostics and must not depend on sessions,
+# settings, GeoIP or the activity recorder. Admin diagnostics stay protected.
+_PROBE_ENDPOINTS = {'healthz', 'readyz'}
+
+
+@app.get('/healthz')
+def healthz():
+    return jsonify(status='ok'), 200, {'Cache-Control': 'no-store'}
+
+
+@app.get('/readyz')
+def readyz():
+    # A real table read also detects an unmigrated database. An empty library is ready.
+    try:
+        db.session.query(Titles.id).first()
+    except SQLAlchemyError:
+        return jsonify(status='not_ready'), 503, {'Cache-Control': 'no-store'}
+    return jsonify(status='ready'), 200, {'Cache-Control': 'no-store'}
+
+
 @app.before_request
 def _block_permanent_blacklist_requests():
+    if request.endpoint in _PROBE_ENDPOINTS:
+        return None
     try:
         settings = {}
         try:
@@ -2668,6 +2692,8 @@ def _block_permanent_blacklist_requests():
 @app.before_request
 def _block_frozen_web_ui():
     """Frozen accounts should only see the MOTD page in the web UI."""
+    if request.endpoint in _PROBE_ENDPOINTS:
+        return None
     try:
         # Let Tinfoil/Cyberfoil flows be handled by tinfoil_access.
         if _is_shop_client_request():
@@ -3610,6 +3636,8 @@ def _prune_stale_active_transfers(now=None, stale_after_s=None):
 @app.before_request
 def _activity_before_request():
     # Track recent clients in-memory for the admin activity page.
+    if request.endpoint in _PROBE_ENDPOINTS:
+        return None
     try:
         _touch_client()
     except Exception:
@@ -8326,8 +8354,7 @@ if __name__ == '__main__':
     init_users(app)
     init()
     logger.info('Initialization steps done, starting server...')
-    host = (os.environ.get('AEROFOIL_HOST') or os.environ.get('OWNFOIL_HOST') or '0.0.0.0').strip() or '0.0.0.0'
-    port = _read_int_env('AEROFOIL_PORT', _read_int_env('OWNFOIL_PORT', 8465, minimum=1, maximum=65535), minimum=1, maximum=65535)
+    host, port = server_address()
     use_flask_dev_server = str(os.environ.get('AEROFOIL_USE_FLASK_DEV') or os.environ.get('OWNFOIL_USE_FLASK_DEV') or '').strip().lower() in ('1', 'true', 'yes', 'on')
 
     discovery.reconcile(http_port=port)
