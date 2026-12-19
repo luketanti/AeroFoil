@@ -6,7 +6,7 @@ PROJECT_DIR = os.path.dirname(APP_DIR)
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-from flask import Flask, render_template, request, redirect, url_for, jsonify, send_from_directory, Response, has_app_context, has_request_context, g
+from flask import Flask, abort, render_template, request, redirect, url_for, jsonify, send_from_directory, Response, has_app_context, has_request_context, g
 from flask_login import LoginManager, current_user
 from werkzeug.utils import secure_filename
 from werkzeug.security import check_password_hash
@@ -4922,11 +4922,43 @@ def admin_clients_history_clear_api():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
+def _json_options(*boolean_fields):
+    """Validate request flags before a route can start work or apply defaults."""
+    def invalid(message):
+        response = jsonify(success=False, error=message, errors=[{'error': message}])
+        response.status_code = 400
+        abort(response)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        invalid('Expected a JSON object.')
+    data = payload.copy()
+    for field in boolean_fields:
+        if field not in data:
+            continue
+        value = data[field]
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value in (0, 1):
+            data[field] = bool(value)
+            continue
+        if isinstance(value, str):
+            token = value.strip().lower()
+            if token in ('true', '1', 'yes', 'on'):
+                data[field] = True
+                continue
+            if token in ('false', '0', 'no', 'off'):
+                data[field] = False
+                continue
+        invalid(f'{field} must be a boolean.')
+    return data
+
+
 @app.post('/api/admin/access-history/clear')
 @access_required('admin')
 def admin_access_history_clear_api():
-    data = request.json or {}
-    include_clients = bool(data.get('include_clients', False))
+    data = _json_options('include_clients')
+    include_clients = data.get('include_clients', False)
     try:
         if include_clients:
             ok = delete_access_events()
@@ -5137,8 +5169,8 @@ def test_telegram_notification_api():
 @app.post('/api/settings/content-filter')
 @access_required('admin')
 def set_content_filter_settings_api():
-    data = request.json or {}
-    block_unrated = bool(data.get('block_unrated'))
+    data = _json_options('block_unrated')
+    block_unrated = data.get('block_unrated', False)
     set_content_filter_settings({'block_unrated': block_unrated})
     reload_conf()
     # Encrypted shop payloads vary by filter; drop caches so changes apply now.
@@ -5163,10 +5195,10 @@ def set_metadata_sources_settings_api():
 @app.post('/api/settings/titles')
 @access_required('admin')
 def set_titles_settings_api():
-    settings = request.json
+    settings = _json_options('prefer_english_metadata')
     region = settings['region']
     language = settings['language']
-    prefer_english_metadata = bool(settings.get('prefer_english_metadata'))
+    prefer_english_metadata = settings.get('prefer_english_metadata', False)
     languages_file = os.path.join(TITLEDB_DIR, 'languages.json')
     if os.path.exists(languages_file):
         with open(languages_file) as f:
@@ -5680,13 +5712,13 @@ def downloads_search():
 @app.post('/api/downloads/queue')
 @access_required('admin')
 def downloads_queue():
-    data = request.json or {}
+    data = _json_options('update_only', 'dlc_only')
     download_url = str(data.get('download_url') or '')
     expected_name = data.get('title')
     title_id = data.get('title_id')
     protocol = data.get('protocol')
-    update_only = bool(data.get('update_only', False))
-    dlc_only = bool(data.get('dlc_only', False))
+    update_only = data.get('update_only', False)
+    dlc_only = data.get('dlc_only', False)
     expected_version = data.get('expected_version')
     if not download_url:
         return jsonify({'success': False, 'message': 'Missing download URL.'})
@@ -5714,9 +5746,9 @@ def downloads_queue():
 @app.post('/api/manage/organize')
 @access_required('admin')
 def manage_organize_library():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = organize_library(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5725,9 +5757,9 @@ def manage_organize_library():
 @app.post('/api/manage/delete-updates')
 @access_required('admin')
 def manage_delete_updates():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = delete_older_updates(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5736,9 +5768,9 @@ def manage_delete_updates():
 @app.post('/api/manage/delete-duplicates')
 @access_required('admin')
 def manage_delete_duplicates():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = delete_duplicates(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5747,9 +5779,9 @@ def manage_delete_duplicates():
 @app.post('/api/manage/delete-library-content')
 @access_required('admin')
 def manage_delete_library_content():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     scope = str(data.get('scope') or '').strip()
     title_id = data.get('title_id')
     app_id = data.get('app_id')
@@ -5773,9 +5805,9 @@ def manage_delete_library_content():
 @app.post('/api/manage/delete-orphaned-addons')
 @access_required('admin')
 def manage_delete_orphaned_addons():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = delete_orphaned_addons(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5845,11 +5877,11 @@ def manage_downloads_queue():
 @app.post('/api/manage/convert')
 @access_required('admin')
 def manage_convert_nsz():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     command = data.get('command')
     results = convert_to_nsz(
@@ -5874,12 +5906,12 @@ def manage_convertible_files():
 @app.post('/api/manage/convert-single')
 @access_required('admin')
 def manage_convert_single():
-    data = request.json or {}
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
     file_id = data.get('file_id')
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     command = data.get('command')
     if not file_id:
@@ -5900,11 +5932,11 @@ def manage_convert_single():
 @app.post('/api/manage/convert-job')
 @access_required('admin')
 def manage_convert_job():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     library_id = data.get('library_id')
     timeout_seconds = data.get('timeout_seconds')
@@ -5956,12 +5988,12 @@ def manage_convert_job():
 @app.post('/api/manage/convert-single-job')
 @access_required('admin')
 def manage_convert_single_job():
-    data = request.json or {}
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
     file_id = data.get('file_id')
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     timeout_seconds = data.get('timeout_seconds')
     command = data.get('command')
@@ -7589,10 +7621,12 @@ def get_title_details_api():
 @app.post('/api/library/ignored-content')
 @access_required('admin')
 def set_ignored_library_content_api():
-    data = request.get_json(silent=True) or {}
+    data = _json_options('ignored')
     app_id = str(data.get('app_id') or '').strip().upper()
     app_type = str(data.get('app_type') or '').strip().upper()
-    ignored = bool(data.get('ignored'))
+    if 'ignored' not in data:
+        return jsonify({'success': False, 'error': 'missing_ignored'}), 400
+    ignored = data['ignored']
 
     if not app_id or app_type not in (APP_TYPE_UPD, APP_TYPE_DLC):
         return jsonify({'success': False, 'error': 'invalid_content'}), 400
@@ -8172,10 +8206,10 @@ def sync_cheats_api():
 @app.post('/api/settings/cheats')
 @access_required('admin')
 def set_cheats_settings_api():
-    data = request.get_json(silent=True) or {}
+    data = _json_options('enabled')
     updates = {}
     if 'enabled' in data:
-        updates['enabled'] = bool(data.get('enabled'))
+        updates['enabled'] = data.get('enabled')
     if 'sync_url' in data:
         updates['sync_url'] = str(data.get('sync_url') or '').strip()
     set_cheats_settings(updates)
