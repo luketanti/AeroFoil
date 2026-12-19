@@ -61,7 +61,8 @@ class ShopTitleInfoTests(unittest.TestCase):
             self.stack.enter_context(patch(target, return_value=value))
         self.metadata = self.stack.enter_context(patch('app.app.titles.get_game_info', side_effect=lambda _: self.info))
         self.fetch = self.stack.enter_context(patch('app.sphaira.requests.get'))
-        self.directory = self.enterContext(tempfile.TemporaryDirectory(dir='.tmp'))
+        # Flask resolves relative paths against the app root. Match the absolute production cache path.
+        self.directory = self.enterContext(tempfile.TemporaryDirectory(dir=Path('.tmp').resolve()))
         self.stack.enter_context(patch('app.app.CACHE_DIR', self.directory))
 
     def get(self, url, password='fixture-password', **kwargs):

@@ -147,16 +147,16 @@ New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still acc
 
 ## Using Python
 
-Clone the repository using `git`, install the dependencies and you're good to go:
+Use Python 3.11 or newer. Run the following commands in your chosen Python environment.
 
 ```bash
 $ git clone https://github.com/luketanti/aerofoil
 $ cd aerofoil
-$ pip install -r requirements.txt
+$ python -m pip install -r requirements.txt
 $ python app/app.py
 ```
 
-To update the app you will need to pull the latest commits.
+After pulling updates, run `python -m pip install -r requirements.txt` in the same environment before restarting AeroFoil.
 
 By default, `python app/app.py` runs AeroFoil with the Waitress WSGI server (production-oriented). Set `AEROFOIL_USE_FLASK_DEV=true` only if you need the Flask development server for debugging.
 
