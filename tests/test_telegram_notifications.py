@@ -158,7 +158,7 @@ class TelegramAvailabilityTests(unittest.TestCase):
                 patch.object(library.titles_lib, 'get_game_info', return_value=info),
                 patch.object(notifications, 'load_image', return_value=(b'photo', 'art.png')) as load,
                 patch.object(notifications, 'send_telegram_photo', return_value=(True, None)) as photo,
-                patch.object(notifications.threading.Thread, 'start', autospec=True, side_effect=lambda thread: thread.run()),
+                patch.object(notifications._delivery_queue, 'submit', side_effect=notifications._delivery_queue._deliver),
             ):
                 library._send_library_summary(config, group, ['Example Title', 'Example DLC'], '0100000000010000')
                 load.assert_called_once_with(url=info[image + 'Url'])

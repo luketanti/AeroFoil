@@ -1,6 +1,7 @@
 """Shop and library notifications (Telegram)."""
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -158,25 +159,165 @@ def _check_credentials(bot_token, chat_id):
     return None
 
 
-def _call_telegram(bot_token, method, timeout=TELEGRAM_TIMEOUT_S, **request_kwargs):
-    """POST to a Bot API method. Returns ``(ok, error_message)``."""
+class _Delivery:
+    """A completion handle for callers that previously joined a sender thread."""
+
+    def __init__(self):
+        self.done = threading.Event()
+
+    def join(self, timeout=None):
+        self.done.wait(timeout)
+
+
+class _DeliveryQueue:
+    def __init__(self, capacity=100):
+        self._jobs = queue.Queue(maxsize=capacity)
+        self._lock = threading.Lock()
+        self._worker = None
+        self._closed = False
+        self._stop = threading.Event()
+        self._resume_at = 0.0
+
+    def submit(self, build, config):
+        handle = _Delivery()
+        with self._lock:
+            if self._closed:
+                logger.warning('Telegram delivery stopped; dropping notification.')
+                return None
+            if self._worker is None:
+                worker = threading.Thread(target=self._run, name='telegram-delivery', daemon=True)
+                worker.start()
+                self._worker = worker
+            try:
+                self._jobs.put_nowait((build, config, handle))
+            except queue.Full:
+                logger.warning('Telegram delivery queue full; dropping newest notification.')
+                return None
+        return handle
+
+    def _run(self):
+        while True:
+            job = self._jobs.get()
+            try:
+                if job is None:
+                    return
+                self._process(*job)
+            finally:
+                self._jobs.task_done()
+                del job  # Do not retain the last event and credentials while idle.
+            with self._lock:
+                if self._closed and self._jobs.empty():
+                    return
+
+    def _process(self, build, config, handle):
+        try:
+            if not self._stop.is_set():
+                self._deliver(build, config)
+        except Exception as exc:
+            logger.warning('Telegram notification failed: %s', _redact(exc, config.get('bot_token')))
+        finally:
+            handle.done.set()
+
+    def _deliver(self, build, config):
+        # Resolve metadata and artwork once, even when Telegram needs a retry.
+        text, image = build()
+        ok, error = send_telegram_notification(
+            config.get('bot_token'), config.get('chat_id'), text, image=image, delivery=self,
+        )
+        if not ok:
+            logger.warning('Telegram notification failed: %s', error)
+
+    def wait_for_send(self):
+        delay = max(0, self._resume_at - time.monotonic())
+        if self._stop.wait(min(delay, threading.TIMEOUT_MAX)):
+            raise RuntimeError('Telegram delivery stopped.')
+
+    def defer(self, seconds):
+        self._resume_at = time.monotonic() + seconds
+
+    def shutdown(self, timeout=5):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._worker is None:
+                return
+            try:
+                self._jobs.put_nowait(None)
+            except queue.Full:
+                pass  # The worker exits when it drains the closed queue.
+        self._worker.join(timeout)
+        if self._worker.is_alive():
+            self._stop.set()
+            logger.warning('Telegram shutdown timed out; abandoning remaining notifications.')
+
+
+_delivery_queue = _DeliveryQueue()
+
+
+def shutdown_telegram_delivery(timeout=5):
+    _delivery_queue.shutdown(timeout)
+
+
+def _retry_after(response, payload):
+    parameters = payload.get('parameters')
+    seconds = parameters.get('retry_after') if isinstance(parameters, dict) else None
+    if seconds is None:
+        seconds = getattr(response, 'headers', {}).get('Retry-After')
+    try:
+        return max(0, int(str(seconds)))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _call_telegram(bot_token, method, timeout=TELEGRAM_TIMEOUT_S, delivery=None, **request_kwargs):
+    """Retry transient failures only for background delivery, never admin tests."""
     url = f"{TELEGRAM_API_BASE}/bot{bot_token}/{method}"
-    try:
-        response = requests.post(url, timeout=timeout, **request_kwargs)
-    except requests.RequestException as exc:
-        # Request exceptions embed the URL, which contains the bot token.
-        return False, _redact(f"Telegram request failed: {exc}", bot_token)
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = {}
-    if response.status_code == 200 and payload.get('ok'):
-        return True, None
-    description = payload.get('description') or f"HTTP {response.status_code}"
-    return False, _redact(f"Telegram API error: {description}", bot_token)
+    attempts = 3 if delivery else 1
+    for attempt in range(attempts):
+        if delivery:
+            delivery.wait_for_send()
+        delay = 2 ** attempt
+        try:
+            response = requests.post(url, timeout=timeout, **request_kwargs)
+        except requests.RequestException as exc:
+            # Request exceptions embed the URL, which contains the bot token.
+            error = _redact(f"Telegram request failed: {exc}", bot_token)
+            retryable = isinstance(exc, (requests.ConnectionError, requests.Timeout))
+        else:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            status = response.status_code
+            if status == 200 and payload.get('ok'):
+                return True, None
+            description = payload.get('description') or f"HTTP {status}"
+            error = _redact(f"Telegram API error: {description}", bot_token)
+            if status == 200 and isinstance(payload.get('error_code'), int):
+                status = payload['error_code']
+            if not delivery or status == 400:
+                # A rejected image can still be delivered as plain text.
+                return False, error
+            retryable = status in (408, 429) or 500 <= status < 600
+            if status == 429:
+                delay = max(delay, _retry_after(response, payload))
+                if attempt + 1 == attempts:
+                    delivery.defer(delay)  # Also cool down the next notification.
+        if not delivery:
+            return False, error
+        if not retryable or attempt + 1 == attempts:
+            # Do not bypass a rate limit or duplicate an ambiguous photo send
+            # by immediately falling back to a second Bot API method.
+            raise RuntimeError(error)
+        logger.warning('Telegram %s failed; retrying in %s seconds (attempt %s/%s).',
+                       method, delay, attempt + 2, attempts)
+        delivery.defer(delay)
 
 
-def send_telegram_message(bot_token, chat_id, text, timeout=TELEGRAM_TIMEOUT_S):
+def send_telegram_message(bot_token, chat_id, text, timeout=TELEGRAM_TIMEOUT_S, *, delivery=None):
     """Send a plain-text message. Returns ``(ok, error_message)``."""
     bot_token = str(bot_token or '').strip()
     chat_id = str(chat_id or '').strip()
@@ -186,13 +327,13 @@ def send_telegram_message(bot_token, chat_id, text, timeout=TELEGRAM_TIMEOUT_S):
     if not str(text or '').strip():
         return False, 'Message is empty.'
     return _call_telegram(
-        bot_token, 'sendMessage', timeout=timeout,
+        bot_token, 'sendMessage', timeout=timeout, delivery=delivery,
         json={'chat_id': chat_id, 'text': text, 'disable_web_page_preview': True},
     )
 
 
 def send_telegram_photo(bot_token, chat_id, photo_bytes, filename='image.jpg', caption=None,
-                        timeout=TELEGRAM_TIMEOUT_S):
+                        timeout=TELEGRAM_TIMEOUT_S, *, delivery=None):
     """Upload a photo with an optional plain-text caption. Returns ``(ok, error_message)``."""
     bot_token = str(bot_token or '').strip()
     chat_id = str(chat_id or '').strip()
@@ -205,7 +346,7 @@ def send_telegram_photo(bot_token, chat_id, photo_bytes, filename='image.jpg', c
     if caption:
         data['caption'] = caption
     return _call_telegram(
-        bot_token, 'sendPhoto', timeout=timeout,
+        bot_token, 'sendPhoto', timeout=timeout, delivery=delivery,
         data=data, files={'photo': (filename or 'image.jpg', photo_bytes)},
     )
 
@@ -255,20 +396,20 @@ def load_image(path=None, url=None, max_bytes=TELEGRAM_MAX_PHOTO_BYTES):
     return content, filename
 
 
-def send_telegram_notification(bot_token, chat_id, text, image=None):
+def send_telegram_notification(bot_token, chat_id, text, image=None, *, delivery=None):
     """Send ``text``, with ``image`` (``(bytes, filename)``) attached when given.
 
-    The image is dropped when ``text`` is too long for a photo caption, and a
-    text-only message is sent if the photo cannot be uploaded, so a bad image
-    never loses the notification. Returns ``(ok, error_message)``.
+    Use plain text for long captions and rejected images. Background delivery
+    stops on exhausted retries instead of sending a second message.
     """
+    options = {'delivery': delivery} if delivery is not None else {}
     if image and len(text or '') <= TELEGRAM_MAX_CAPTION_LENGTH:
         photo_bytes, filename = image
-        ok, error = send_telegram_photo(bot_token, chat_id, photo_bytes, filename, caption=text)
+        ok, error = send_telegram_photo(bot_token, chat_id, photo_bytes, filename, caption=text, **options)
         if ok:
             return True, None
         logger.warning('Telegram photo upload failed, sending text only: %s', error)
-    return send_telegram_message(bot_token, chat_id, text)
+    return send_telegram_message(bot_token, chat_id, text, **options)
 
 
 def render_library_summary(config, group, lines):
@@ -294,55 +435,33 @@ def render_library_summary(config, group, lines):
 
 
 def dispatch_library_summary(config, group, lines, image_url=None):
-    def _run():
-        try:
-            text = render_library_summary(config, group, lines)
-            image = None
-            if image_url and len(text) <= TELEGRAM_MAX_CAPTION_LENGTH:
-                image = load_image(url=image_url)
-            ok, error = send_telegram_notification(config['bot_token'], config['chat_id'], text, image=image)
-            if not ok:
-                logger.warning('Telegram library summary failed: %s', error)
-        except Exception as exc:
-            logger.warning('Telegram library summary failed: %s', _redact(str(exc), config['bot_token']))
+    config = dict(config)
+    lines = tuple(lines)
 
-    thread = threading.Thread(target=_run, name='telegram-library', daemon=True)
-    thread.start()
-    return thread
+    def build():
+        text = render_library_summary(config, group, lines)
+        image = None
+        if image_url and len(text) <= TELEGRAM_MAX_CAPTION_LENGTH:
+            image = load_image(url=image_url)
+        return text, image
+
+    return _delivery_queue.submit(build, config)
 
 
 def dispatch_download_notification(config, event_builder):
-    """Send a download notification in a background thread.
-
-    ``event_builder`` is a callable returning the event dict; it runs in the
-    background thread so slow lookups (TitleDB names, images) never delay the
-    transfer. An optional ``image`` entry (``{'path': ..., 'url': ...}``) in the
-    event attaches the game image.
-    """
+    """Defer slow TitleDB and artwork lookups until the worker takes this event."""
     config = dict(config or {})
 
-    def _run():
-        try:
-            event = event_builder() if callable(event_builder) else dict(event_builder or {})
-            text = render_template(config.get('message_template'), build_template_values(event))
-            image = None
-            image_source = event.get('image')
-            if isinstance(image_source, dict):
-                image = load_image(path=image_source.get('path'), url=image_source.get('url'))
-            ok, error = send_telegram_notification(
-                config.get('bot_token'), config.get('chat_id'), text, image=image,
-            )
-            if not ok:
-                logger.warning('Telegram download notification failed: %s', error)
-        except Exception as exc:
-            logger.warning(
-                'Telegram download notification failed: %s',
-                _redact(str(exc), config.get('bot_token')),
-            )
+    def build():
+        event = event_builder() if callable(event_builder) else dict(event_builder or {})
+        text = render_template(config.get('message_template'), build_template_values(event))
+        image = None
+        source = event.get('image')
+        if isinstance(source, dict) and len(text) <= TELEGRAM_MAX_CAPTION_LENGTH:
+            image = load_image(path=source.get('path'), url=source.get('url'))
+        return text, image
 
-    thread = threading.Thread(target=_run, name='telegram-notify', daemon=True)
-    thread.start()
-    return thread
+    return _delivery_queue.submit(build, config)
 
 
 __all__ = [
@@ -364,5 +483,6 @@ __all__ = [
     'send_telegram_message',
     'send_telegram_notification',
     'send_telegram_photo',
+    'shutdown_telegram_delivery',
     'should_notify',
 ]

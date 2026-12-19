@@ -8719,3 +8719,4 @@ if __name__ == '__main__':
             logger.debug('Scheduler terminated.')
         except Exception:
             logger.exception('Scheduler shutdown failed')
+        notifications.shutdown_telegram_delivery()
