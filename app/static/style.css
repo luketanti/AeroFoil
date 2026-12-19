@@ -1224,11 +1224,6 @@ p.game-description {
 }
 
 /* Settings sidebar navigation */
-.setting-body {
-    padding-left: 0;
-    padding-right: 0;
-}
-
 #settingsSidebar {
     min-height: calc(100vh - 56px);
     position: sticky;

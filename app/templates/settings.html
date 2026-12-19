@@ -2819,7 +2819,7 @@
             const lower = code.toLowerCase();
             const chip = $(`
                 <span class="badge text-bg-secondary d-inline-flex align-items-center gap-2">
-                    <img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${lower}.svg" alt="" class="settings-flag-icon" loading="lazy" />
+                    <img src="${countryFlagUrl(lower)}" alt="" class="settings-flag-icon" loading="lazy" />
                     <span class="font-monospace">${code}</span>
                     <button type="button" class="btn-close btn-close-white btn-sm" aria-label="Remove ${code}"></button>
                 </span>
@@ -2874,7 +2874,7 @@
             const lower = code.toLowerCase();
             const chip = $(`
                 <span class="badge text-bg-success d-inline-flex align-items-center gap-2">
-                    <img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${lower}.svg" alt="" class="settings-flag-icon" loading="lazy" />
+                    <img src="${countryFlagUrl(lower)}" alt="" class="settings-flag-icon" loading="lazy" />
                     <span class="font-monospace">${code}</span>
                     <button type="button" class="btn-close btn-close-white btn-sm" aria-label="Remove ${code}"></button>
                 </span>
@@ -3562,7 +3562,7 @@
             $('#selectRegion').on('change', function () {
                 $('#selectLanguage').empty()
                 region = $(this).find(":selected").val();
-                availableLanguages = languages[region];
+                const availableLanguages = Array.isArray(languages[region]) ? languages[region] : [];
                 availableLanguages.forEach(function (key) {
                     $('#selectLanguage').append(`<option value="${key}">${key}</option>`);
                 });

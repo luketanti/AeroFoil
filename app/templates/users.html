@@ -710,7 +710,7 @@
             const lastLoginIp = _escapeHtml(user['last_login_ip'] || '-');
             const locationLabel = user['last_login_country'] ? user['last_login_country'] : '-';
             const countryCode = String(user['last_login_country_code'] || '').trim().toLowerCase();
-            const flagIcon = countryCode ? `<img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${countryCode}.svg" alt="" class="flag-icon" loading="lazy" />` : '';
+            const flagIcon = countryCode ? `<img src="${countryFlagUrl(countryCode)}" alt="" class="flag-icon" loading="lazy" />` : '';
             const clientMeta = [
                 `<div class="client-meta-line"><span class="client-meta-label">UID</span><span class="client-meta-value"><code>${uidValue}</code></span></div>`,
                 `<div class="client-meta-line"><span class="client-meta-label">Login</span><span class="client-meta-value">${_escapeHtml(lastLoginAt)}</span></div>`,

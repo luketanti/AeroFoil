@@ -1474,7 +1474,7 @@
                 .trim()
                 .toLowerCase();
             const flagIcon = countryCode
-                ? `<img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${countryCode}.svg" alt="" class="flag-icon" loading="lazy" />`
+                ? `<img src="${countryFlagUrl(countryCode)}" alt="" class="flag-icon" loading="lazy" />`
                 : "";
             const row = $(
                 `<tr>
@@ -1675,7 +1675,7 @@
                 .trim()
                 .toLowerCase();
             const flagIcon = countryCode
-                ? `<img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${countryCode}.svg" alt="" class="flag-icon" loading="lazy" />`
+                ? `<img src="${countryFlagUrl(countryCode)}" alt="" class="flag-icon" loading="lazy" />`
                 : "";
             const row = $(
                 `<tr>
@@ -1743,7 +1743,7 @@
                 .trim()
                 .toLowerCase();
             const flagIcon = countryCode
-                ? `<img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${countryCode}.svg" alt="" class="flag-icon" loading="lazy" />`
+                ? `<img src="${countryFlagUrl(countryCode)}" alt="" class="flag-icon" loading="lazy" />`
                 : "";
             const statusText =
                 item.ok === true ? "OK" : item.ok === false ? "Fail" : "-";
@@ -1805,7 +1805,7 @@
                 .trim()
                 .toLowerCase();
             const flagIcon = countryCode
-                ? `<img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${countryCode}.svg" alt="" class="flag-icon" loading="lazy" />`
+                ? `<img src="${countryFlagUrl(countryCode)}" alt="" class="flag-icon" loading="lazy" />`
                 : "";
             const row = $(
                 `<tr>
@@ -1853,7 +1853,7 @@
                 .trim()
                 .toLowerCase();
             const flagIcon = countryCode
-                ? `<img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${countryCode}.svg" alt="" class="flag-icon" loading="lazy" />`
+                ? `<img src="${countryFlagUrl(countryCode)}" alt="" class="flag-icon" loading="lazy" />`
                 : "";
             const statusLabel = item.status_code
                 ? ` ${escapeHtml(item.status_code)}`
