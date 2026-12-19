@@ -1,4 +1,8 @@
 from app.constants import *
+import copy
+import tempfile
+from contextlib import contextmanager
+
 import yaml
 import os
 from urllib.parse import urlparse
@@ -31,7 +35,7 @@ _DOCKER_CONVERSION_STAGING_DIR = '/app/conversion-tmp'
 def _get_config_signature():
     try:
         stat = os.stat(CONFIG_FILE)
-        return (int(stat.st_mtime_ns), int(stat.st_size))
+        return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
     except OSError:
         return None
 
@@ -45,7 +49,8 @@ def _get_keys_signature():
 
 
 def _get_settings_signature():
-    return (_get_config_signature(), _get_keys_signature())
+    return (_get_config_signature(), _get_keys_signature(),
+            _security_overrides(), _resolve_env_conversion_staging_dir())
 
 
 def _is_settings_cache_valid(current_signature, current_time):
@@ -777,14 +782,109 @@ def validate_keys_file(key_file=KEYS_FILE):
             logger.error(f'Provided keys file {key_file} is invalid: {e}')
             return False, [str(e)]
 
+@contextmanager
+def _config_writer():
+    """Serialize writers across processes, even when the YAML inode is replaced."""
+    with open(f'{CONFIG_FILE}.lock', 'a+b') as handle:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        # Closing the descriptor releases the lock on both platforms.
+        yield
+
+
+def _atomic_write(path, content):
+    directory = os.path.dirname(os.path.abspath(path))
+    temp = tempfile.NamedTemporaryFile(dir=directory, prefix='.settings-', delete=False)
+    try:
+        with temp:
+            temp.write(content)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
+
+
+def _read_config(path):
+    with open(path, 'rb') as handle:
+        content = handle.read()
+    settings = yaml.safe_load(content)
+    if not isinstance(settings, dict):
+        raise ValueError('Expected a YAML settings mapping')
+    return settings, content
+
+
+def _serialize_config(settings):
+    # Older releases wrote these derived values into settings.yaml.
+    titles = settings.get('titles')
+    if isinstance(titles, dict):
+        titles.pop('valid_keys', None)
+        titles.pop('effective_manual_overrides', None)
+    return yaml.safe_dump(settings, sort_keys=False).encode('utf-8')
+
+
+def _read_or_restore_config():
+    """Called under the writer lock. Never rotate damaged data into the backup."""
+    try:
+        return _read_config(CONFIG_FILE)
+    except (FileNotFoundError, yaml.YAMLError, ValueError) as error:
+        missing = isinstance(error, FileNotFoundError)
+
+    try:
+        settings, content = _read_config(f'{CONFIG_FILE}.bak')
+    except FileNotFoundError:
+        if not missing:
+            raise ValueError('Invalid settings.yaml and no recovery backup available') from None
+        settings = copy.deepcopy(DEFAULT_SETTINGS)
+        content = _serialize_config(settings)
+    except (yaml.YAMLError, ValueError):
+        raise ValueError('Cannot recover settings.yaml from invalid backup') from None
+    else:
+        logger.warning('Restoring missing or invalid settings.yaml from settings.yaml.bak')
+    _atomic_write(CONFIG_FILE, content)
+    return settings, content
+
+
+@contextmanager
+def _edit_settings():
+    """Edit a private disk snapshot. Runtime overrides never enter the transaction."""
+    with _settings_cache_lock, _config_writer():
+        settings, previous = _read_or_restore_config()
+        original = copy.deepcopy(settings)
+        # Match load_settings when a hand-edited section is empty or not a mapping.
+        for key, default in DEFAULT_SETTINGS.items():
+            if isinstance(default, dict) and key in settings and not isinstance(settings[key], dict):
+                settings[key] = copy.deepcopy(default)
+        yield settings
+        if settings == original:
+            return
+        content = _serialize_config(settings)
+        _atomic_write(f'{CONFIG_FILE}.bak', previous)
+        _atomic_write(CONFIG_FILE, content)
+        _invalidate_settings_cache()
+
+
+def _security_overrides():
+    overrides = {
+        'trust_proxy_headers': _read_env_trust_proxy_headers(),
+        'trusted_proxies': _read_env_trusted_proxies(),
+    }
+    for key in ('auth_blocked_country_codes', 'auth_allowed_country_codes'):
+        value = _read_env_csv('AEROFOIL_' + key.upper())
+        if value is None:
+            value = _read_env_csv('OWNFOIL_' + key.upper())
+        overrides[key] = value
+    return {key: value for key, value in overrides.items() if value is not None}
+
+
 def load_settings(force_reload=False):
     global _settings_cache, _settings_cache_time, _settings_cache_signature
-
-    current_time = time.time()
-    current_signature = _get_settings_signature()
-
-    if not force_reload and _is_settings_cache_valid(current_signature, current_time):
-        return _settings_cache
 
     with _settings_cache_lock:
         current_time = time.time()
@@ -792,15 +892,12 @@ def load_settings(force_reload=False):
         if not force_reload and _is_settings_cache_valid(current_signature, current_time):
             return _settings_cache
 
-        config_exists = os.path.exists(CONFIG_FILE)
-        if config_exists:
-            logger.debug('Reading configuration file.')
-            with open(CONFIG_FILE, 'r') as yaml_file:
-                settings = yaml.safe_load(yaml_file) or {}
-            if not isinstance(settings, dict):
-                settings = {}
-        else:
-            settings = {}
+        try:
+            settings, _ = _read_config(CONFIG_FILE)
+        except (FileNotFoundError, yaml.YAMLError, ValueError):
+            with _config_writer():
+                settings, _ = _read_or_restore_config()
+                current_signature = _get_settings_signature()
 
         def _merge_section(name):
             defaults = DEFAULT_SETTINGS.get(name, {})
@@ -818,27 +915,8 @@ def load_settings(force_reload=False):
         _merge_section('cheats')
         _merge_section('content_filter')
 
-        env_trust = _read_env_trust_proxy_headers()
-        if env_trust is not None:
-            settings['security']['trust_proxy_headers'] = env_trust
-
-        env_proxies = _read_env_trusted_proxies()
-        if env_proxies is not None:
-            settings['security']['trusted_proxies'] = env_proxies
-
-        env_country_block = _read_env_csv('AEROFOIL_AUTH_BLOCKED_COUNTRY_CODES')
-        if env_country_block is None:
-            env_country_block = _read_env_csv('OWNFOIL_AUTH_BLOCKED_COUNTRY_CODES')
-        if env_country_block is not None:
-            settings['security']['auth_blocked_country_codes'] = env_country_block
-
-        env_country_allow = _read_env_csv('AEROFOIL_AUTH_ALLOWED_COUNTRY_CODES')
-        if env_country_allow is None:
-            env_country_allow = _read_env_csv('OWNFOIL_AUTH_ALLOWED_COUNTRY_CODES')
-        if env_country_allow is not None:
-            settings['security']['auth_allowed_country_codes'] = env_country_allow
-
-        env_conversion_staging_dir = _resolve_env_conversion_staging_dir()
+        _, _, security_overrides, env_conversion_staging_dir = current_signature
+        settings['security'].update(security_overrides)
         if env_conversion_staging_dir is not None:
             settings['library']['conversion_staging_dir'] = env_conversion_staging_dir
 
@@ -857,36 +935,39 @@ def load_settings(force_reload=False):
             settings['library'].get('naming_templates')
         )
 
-        if not config_exists:
-            with open(CONFIG_FILE, 'w') as yaml_file:
-                yaml.dump(settings, yaml_file)
-
         settings['titles']['valid_keys'] = load_keys()
 
         _settings_cache = settings
         _settings_cache_time = current_time
-        _settings_cache_signature = _get_settings_signature()
+        _settings_cache_signature = current_signature
         return settings
 
 
+def _update_security(settings, data):
+    overrides = _security_overrides()
+    security = _normalize_security_settings(settings.get('security'))
+    security.update({key: value for key, value in (data or {}).items() if key not in overrides})
+    settings['security'] = _normalize_security_settings(security)
+
+
+def add_permanent_ip_blacklist_entry(ip_value):
+    with _edit_settings() as settings:
+        security = _normalize_security_settings(settings.get('security'))
+        entries = security['auth_permanent_ip_blacklist']
+        security['auth_permanent_ip_blacklist'] = _normalize_ip_entries(entries + [ip_value])
+        settings['security'] = security
+        return security['auth_permanent_ip_blacklist']
+
+
 def set_security_settings(data):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('security', {})
-    settings['security'].update(data or {})
-    settings['security'] = _normalize_security_settings(settings.get('security'))
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        _update_security(settings, data)
 
 
 def set_cheats_settings(data):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('cheats', {})
-    settings['cheats'].update(data or {})
-    settings['cheats'] = _normalize_cheats_settings(settings.get('cheats'))
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        settings.setdefault('cheats', {}).update(data or {})
+        settings['cheats'] = _normalize_cheats_settings(settings['cheats'])
 
 
 def verify_settings(section, data):
@@ -981,54 +1062,29 @@ def verify_settings(section, data):
     return success, errors
 
 def add_library_path_to_settings(path):
-    success = True
-    errors = []
     if not os.path.exists(path):
-        success = False
-        errors.append({
-            'path': 'library/paths',
-            'error': f"Path {path} does not exists."
-        })
-        return success, errors
+        return False, [{'path': 'library/paths', 'error': f"Path {path} does not exists."}]
 
-    settings = load_settings(force_reload=True)
-    library_paths = settings['library']['paths']
-    if library_paths:
-        if path in library_paths:
-            success = False
-            errors.append({
-                'path': 'library/paths',
-                'error': f"Path {path} already configured."
-            })
-            return success, errors
-        library_paths.append(path)
-    else:
-        library_paths = [path]
-    settings['library']['paths'] = library_paths
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
-    return success, errors
+    with _edit_settings() as settings:
+        library = settings.setdefault('library', {})
+        paths = list(library.get('paths', DEFAULT_SETTINGS['library']['paths']) or [])
+        if path in paths:
+            return False, [{'path': 'library/paths', 'error': f"Path {path} already configured."}]
+        library['paths'] = paths + [path]
+    return True, []
+
 
 def delete_library_path_from_settings(path):
-    success = True
-    errors = []
-    settings = load_settings(force_reload=True)
-    library_paths = settings['library']['paths']
-    if library_paths:
-        if path in library_paths:
-            library_paths.remove(path)
-            settings['library']['paths'] = library_paths
-            with open(CONFIG_FILE, 'w') as yaml_file:
-                yaml.dump(settings, yaml_file)
-            _invalidate_settings_cache()
-        else:
-            success = False
-            errors.append({
-                    'path': 'library/paths',
-                    'error': f"Path {path} not configured."
-                })
-    return success, errors
+    with _edit_settings() as settings:
+        library = settings.setdefault('library', {})
+        paths = list(library.get('paths', DEFAULT_SETTINGS['library']['paths']) or [])
+        if paths:
+            if path not in paths:
+                return False, [{'path': 'library/paths', 'error': f"Path {path} not configured."}]
+            paths.remove(path)
+            library['paths'] = paths
+    return True, []
+
 
 def _normalize_metadata_sources_settings(data):
     data = data if isinstance(data, dict) else {}
@@ -1036,34 +1092,25 @@ def _normalize_metadata_sources_settings(data):
 
 
 def set_metadata_sources_settings(data):
-    settings = load_settings(force_reload=True)
-    settings['metadata_sources'] = _normalize_metadata_sources_settings(data)
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        settings['metadata_sources'] = _normalize_metadata_sources_settings(data)
 
 
 def set_titles_settings(region, language, prefer_english_metadata=False):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('titles', {})
-    settings['titles'].update({
-        'region': region,
-        'language': language,
-        'prefer_english_metadata': prefer_english_metadata,
-    })
-    settings['titles'] = _normalize_titles_settings(settings.get('titles'))
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        settings.setdefault('titles', {}).update({
+            'region': region,
+            'language': language,
+            'prefer_english_metadata': prefer_english_metadata,
+        })
+        settings['titles'] = _normalize_titles_settings(settings['titles'])
+
 
 def set_manual_title_override(title_id, data):
     title_id = str(title_id or '').strip().upper()
     if not title_id:
         return False
 
-    settings = load_settings(force_reload=True)
-    settings.setdefault('titles', {})
-    overrides = _normalize_titles_manual_overrides(settings['titles'].get('manual_overrides'))
     payload = _normalize_titles_manual_overrides({title_id: data}).get(title_id)
     if not payload:
         return False
@@ -1078,87 +1125,74 @@ def set_manual_title_override(title_id, data):
         payload.get('rating'),
         bool(payload.get('screenshots')),
     ])
-    if has_value:
-        overrides[title_id] = payload
-    else:
-        overrides.pop(title_id, None)
-
-    settings['titles']['manual_overrides'] = overrides
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        titles = settings.setdefault('titles', {})
+        overrides = _normalize_titles_manual_overrides(titles.get('manual_overrides'))
+        if has_value:
+            overrides[title_id] = payload
+        else:
+            overrides.pop(title_id, None)
+        titles['manual_overrides'] = overrides
     return True
 
-def set_shop_settings(data):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('shop', {})
-    shop_host = data['host']
-    if '://' in shop_host:
-        data['host'] = shop_host.split('://')[-1]
-    settings['shop'].update(data)
-    settings['shop'] = _normalize_shop_settings(settings.get('shop'))
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+
+def initialize_shop_hauth(host, hauth):
+    # A concurrent admin request may have changed the host or already set the value.
+    with _edit_settings() as settings:
+        shop = _normalize_shop_settings(settings.get('shop'))
+        if shop['host'] != host:
+            return False
+        if shop['hauth']:
+            return shop['hauth'] == hauth
+        shop['hauth'] = hauth or ''
+        settings['shop'] = shop
+        return True
+
+
+def set_shop_settings(data, security_data=None):
+    incoming = dict(data)
+    incoming['host'] = incoming['host'].split('://')[-1]
+    with _edit_settings() as settings:
+        settings.setdefault('shop', {}).update(incoming)
+        settings['shop'] = _normalize_shop_settings(settings['shop'])
+        if security_data:
+            _update_security(settings, security_data)
+
 
 def set_content_filter_settings(data):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('content_filter', {})
-    settings['content_filter'].update(data or {})
-    settings['content_filter'] = _normalize_content_filter_settings(settings.get('content_filter'))
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        settings.setdefault('content_filter', {}).update(data or {})
+        settings['content_filter'] = _normalize_content_filter_settings(settings['content_filter'])
 
 
 def set_telegram_notification_settings(data):
-    """Merge Telegram notification updates into settings.
-
-    An empty or missing ``bot_token`` keeps the stored token so the UI never has
-    to echo the secret back; pass ``clear_bot_token=True`` to remove it.
-    """
-    settings = load_settings(force_reload=True)
-    current = dict(((settings.get('notifications') or {}).get('telegram') or {}))
+    """Keep the saved token unless a new token or an explicit clear is supplied."""
     incoming = dict(data or {})
-    clear_token = bool(incoming.pop('clear_bot_token', False))
+    clear_token = incoming.pop('clear_bot_token', False)
     if not str(incoming.get('bot_token') or '').strip():
         incoming.pop('bot_token', None)
-    current.update(incoming)
-    if clear_token:
-        current['bot_token'] = ''
-    settings['notifications'] = _normalize_notifications_settings({'telegram': current})
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        current = _normalize_notifications_settings(settings.get('notifications'))['telegram']
+        current.update(incoming)
+        if clear_token is True:
+            current['bot_token'] = ''
+        settings['notifications'] = _normalize_notifications_settings({'telegram': current})
 
 
 def set_download_settings(data):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('downloads', {})
-    incoming = dict(data or {})
-    if 'search_char_replacements' in incoming:
-        incoming['search_char_replacements'] = _normalize_download_search_char_replacements(
-            incoming.get('search_char_replacements')
-        )
-    current = settings.get('downloads', {})
-    merged = dict(current)
-    merged.update(incoming)
-    settings['downloads'] = _normalize_download_settings(merged)
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    with _edit_settings() as settings:
+        current = _normalize_download_settings(settings.get('downloads'))
+        current.update(data or {})
+        settings['downloads'] = _normalize_download_settings(current)
 
 
 def set_library_settings(data):
-    settings = load_settings(force_reload=True)
-    settings.setdefault('library', {})
-    if data and 'naming_templates' in data:
-        data['naming_templates'] = _normalize_library_naming_templates(data.get('naming_templates'))
-    if data and 'conversion_staging_dir' in data:
-        data['conversion_staging_dir'] = _normalize_conversion_staging_dir(
-            data.get('conversion_staging_dir')
-        )
-    settings['library'].update(data)
-    with open(CONFIG_FILE, 'w') as yaml_file:
-        yaml.dump(settings, yaml_file)
-    _invalidate_settings_cache()
+    incoming = dict(data or {})
+    if 'naming_templates' in incoming:
+        incoming['naming_templates'] = _normalize_library_naming_templates(incoming['naming_templates'])
+    if _resolve_env_conversion_staging_dir() is not None:
+        incoming.pop('conversion_staging_dir', None)
+    elif 'conversion_staging_dir' in incoming:
+        incoming['conversion_staging_dir'] = _normalize_conversion_staging_dir(incoming['conversion_staging_dir'])
+    with _edit_settings() as settings:
+        settings.setdefault('library', {}).update(incoming)

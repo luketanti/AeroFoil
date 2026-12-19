@@ -145,6 +145,14 @@ New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still acc
 - `AEROFOIL_WATCHDOG_POLL_INTERVAL_S`: delay between recursive filesystem snapshots when polling is enabled (default `10` seconds; range `1`-`3600`). Increase to `30` or `60` for lower idle filesystem/CPU overhead on large or network libraries. Longer intervals delay detection of external changes; snapshot time and file-stability checks add to that delay. Native watching is unaffected.
 - `LOG_LEVEL`: Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL (default: INFO)
 
+## Settings recovery
+
+AeroFoil saves changes through a temporary file in the configuration directory. Keep the directory writable and mount the entire directory in Docker. The adjacent `settings.yaml.lock` file coordinates writers and can remain in place when AeroFoil stops.
+
+After a change, `settings.yaml.bak` holds the previous configuration. Protect it like `settings.yaml` because it can contain credentials. If the primary file is missing, empty, malformed, or has a non-mapping root, AeroFoil restores the backup and logs a warning. Check recent changes after recovery, especially credentials and access settings. If a damaged file has no usable backup, repair it or restore a known good copy before restarting. For an intentional reset, stop AeroFoil and move both YAML files out of the config directory.
+
+Environment overrides apply at runtime. Saving another setting preserves the underlying YAML values.
+
 ## Using Python
 
 Use Python 3.11 or newer. Run the following commands in your chosen Python environment.

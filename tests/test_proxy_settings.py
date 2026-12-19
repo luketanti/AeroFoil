@@ -114,7 +114,8 @@ class ShopSettingsProxyApiTests(unittest.TestCase):
             'trusted_proxies': ['172.16.0.0/12'],
         })
         self.assertTrue(response.get_json()['success'])
-        save_security.assert_called_once_with({
+        save_security.assert_not_called()
+        self.assertEqual(save_shop.call_args.kwargs['security_data'], {
             'trust_proxy_headers': True,
             'trusted_proxies': ['172.16.0.0/12'],
         })
@@ -135,7 +136,7 @@ class ShopSettingsProxyApiTests(unittest.TestCase):
         save_security.assert_not_called()
 
     def test_env_pinned_proxy_values_are_not_saved(self):
-        response, _, save_security = self._post_shop_settings(
+        response, save_shop, save_security = self._post_shop_settings(
             {
                 'host': '',
                 'trust_proxy_headers': False,
@@ -145,7 +146,8 @@ class ShopSettingsProxyApiTests(unittest.TestCase):
             env_overrides={'trust_proxy_headers': True, 'trusted_proxies': True},
         )
         self.assertTrue(response.get_json()['success'])
-        save_security.assert_called_once_with({'auth_ip_lockout_enabled': True})
+        save_security.assert_not_called()
+        self.assertEqual(save_shop.call_args.kwargs['security_data'], {'auth_ip_lockout_enabled': True})
 
     def test_settings_payload_exposes_env_overrides_and_request_diagnostics(self):
         module = self.app_module

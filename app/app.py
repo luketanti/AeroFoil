@@ -3866,11 +3866,12 @@ def tinfoil_access(f):
                 # Try authentication, if an admin user is logging in then set the hauth
                 auth_success, auth_error, auth_is_admin =  basic_auth(request)
                 if auth_success and auth_is_admin:
-                    shop_settings = app_settings['shop']
-                    shop_settings['hauth'] = request_hauth
-                    set_shop_settings(shop_settings)
-                    logger.info(f"Successfully set Hauth value for host {request_host}.")
-                    hauth_success = True
+                    hauth_success = initialize_shop_hauth(request_host, request_hauth)
+                    reload_conf()
+                    if hauth_success:
+                        logger.info(f"Successfully set Hauth value for host {request_host}.")
+                    else:
+                        error = "Shop settings changed. Please retry the request."
                 else:
                     logger.warning(f"Hauth value not set for host {request_host}, Host verification is disabled. Connect to the shop from Tinfoil with an admin account to set it.")
 
@@ -4947,13 +4948,7 @@ def admin_blacklist_ip_api():
     if not ip_value:
         return jsonify({'success': False, 'error': 'Missing IP.'}), 400
     try:
-        settings = load_settings(force_reload=True)
-        security = settings.get('security') or {}
-        existing = security.get('auth_permanent_ip_blacklist') or []
-        entries = [str(item).strip() for item in existing if str(item).strip()]
-        if ip_value not in entries:
-            entries.append(ip_value)
-        set_security_settings({'auth_permanent_ip_blacklist': entries})
+        entries = add_permanent_ip_blacklist_entry(ip_value)
         reload_conf()
         return jsonify({'success': True, 'blacklist': entries})
     except Exception as e:
@@ -5242,10 +5237,11 @@ def set_shop_settings_api():
     security_success, security_errors = verify_settings('security', security_data)
     if not (success and security_success):
         return jsonify({'success': False, 'errors': errors + security_errors}), 400
-    set_shop_settings(shop_data)
-    discovery.reconcile()
     if security_data:
-        set_security_settings(security_data)
+        set_shop_settings(shop_data, security_data=security_data)
+    else:
+        set_shop_settings(shop_data)
+    discovery.reconcile()
     reload_conf()
     _invalidate_shop_root_cache()
     resp = {
