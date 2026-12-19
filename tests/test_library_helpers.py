@@ -44,6 +44,7 @@ try:
         enqueue_cleanup_roots,
         enqueue_organize_paths,
         generate_library,
+        organize_library,
         organize_pending_downloads,
     )
     from app.titles import getDirsAndFiles
@@ -938,6 +939,42 @@ class LibraryHelperTests(unittest.TestCase):
 
         self.assertFalse(response.get_json()["success"])
         post_library_change_mock.assert_called_once_with()
+
+    def test_organize_dry_run_keeps_signature_duplicates(self):
+        tmp_root = self._make_test_temp_root("organize-dry-run-duplicate")
+        old_path = os.path.join(tmp_root, "Example Title.nsp")
+        dest_dir = os.path.join(tmp_root, "Example Title [0100AAAA00000000]", "Base")
+        dest_name = "Example Title [0100AAAA00000000] [BASE][v0].nsp"
+        os.makedirs(dest_dir)
+        for path in (old_path, os.path.join(dest_dir, dest_name)):
+            with open(path, "wb") as handle:
+                handle.write(b"fixture")
+        app = SimpleNamespace(app_id="0100AAAA00000000", app_type="BASE", title=SimpleNamespace(title_id="0100AAAA00000000"))
+        file_entry = self._make_file(1, old_path, [app])
+        file_entry.library_id = 1
+        files_mock = patch("app.library.Files").start()
+        self.addCleanup(patch.stopall)
+        files_mock.id.__gt__.return_value = True
+        files_mock.query.filter.return_value.order_by.return_value.limit.return_value.all.side_effect = [[file_entry], []]
+
+        with (
+            patch("app.library.titles_lib.titledb_session"),
+            patch("app.library.titles_lib.get_game_info", return_value={"name": "Example Title"}),
+            patch("app.library.get_library_path", return_value=tmp_root),
+            patch("app.library.get_libraries", return_value=[]),
+            patch("app.library._choose_primary_app", return_value=app),
+            patch("app.library._get_active_template", return_value=None),
+            patch("app.library._build_destination", return_value=(dest_dir, dest_name)),
+            patch("app.library._get_file_signature", return_value={"sig"}),
+            patch("app.library.db.session") as session_mock,
+        ):
+            result = organize_library(dry_run=True)
+
+        self.assertTrue(os.path.exists(old_path))
+        self.assertEqual(result["skipped"], 1)
+        self.assertFalse(result["mutated"])
+        session_mock.delete.assert_not_called()
+        self.assertIn("Plan remove duplicate", result["details"][0])
 
 
 if __name__ == '__main__':

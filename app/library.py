@@ -1823,6 +1823,10 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         old_size = None
                         dest_size = None
 
+                    if signature_match and dry_run:
+                        results['skipped'] += 1
+                        add_detail(f"Plan remove duplicate: {old_path} (kept {dest_path}).")
+                        continue
                     if signature_match:
                         existing_entry = Files.query.filter_by(filepath=dest_path).first()
                         if existing_entry:
