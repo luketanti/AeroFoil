@@ -1197,6 +1197,12 @@ def _search_and_queue(
         if known_highest >= requested_version:
             return False, f"duplicate update: {update['title_id']} v{requested_version} already known (latest v{known_highest})"
 
+    ignored_dlc = set()
+    if update.get("automatic"):
+        ignored_versions, ignored_dlc = _ignored_download_content(get_all_title_apps(update["title_id"]))
+        if requested_version in ignored_versions:
+            return False, "Update is ignored."
+
     excluded_releases = _excluded_releases_for_search(key)
     query_candidates = _build_queries(update)
     result = None
@@ -1208,6 +1214,11 @@ def _search_and_queue(
             update.get("version"),
         )
         results = client.search(query, indexer_ids=indexer_ids, categories=categories, limit=search_limit)
+        if ignored_dlc:
+            results = [
+                item for item in results or []
+                if ignored_dlc.isdisjoint(_release_app_ids(item.get("title")))
+            ]
         if excluded_releases:
             skipped = [item for item in results or [] if _release_identity(item) in excluded_releases]
             if skipped:
@@ -1330,6 +1341,24 @@ def _build_queries(update):
     ]
 
 
+def _release_app_ids(name):
+    title = str(name or "").upper()
+    return re.findall(r"(?<![0-9A-F])[0-9A-F]{16}(?![0-9A-F])", title)
+
+
+def _ignored_download_content(apps):
+    versions = set()
+    dlc_ids = set()
+    for app in apps:
+        if not app.get("ignored"):
+            continue
+        if app.get("app_type") == APP_TYPE_UPD:
+            versions.add(int(app.get("app_version") or 0))
+        elif app.get("app_type") == APP_TYPE_DLC and app.get("app_id"):
+            dlc_ids.add(app["app_id"].upper())
+    return versions, dlc_ids
+
+
 def _get_missing_updates():
     titles_lib.load_titledb()
     try:
@@ -1342,19 +1371,19 @@ def _get_missing_updates():
             title_info = titles_lib.get_game_info(title_id) or {}
             title_name = title_info.get("name") or title_id
             versions = titles_lib.get_all_existing_versions(title_id) or []
+            apps = get_all_title_apps(title_id)
+            ignored_versions, _ = _ignored_download_content(apps)
             owned_updates = [
-                app for app in get_all_title_apps(title_id)
+                app for app in apps
                 if app.get("app_type") == APP_TYPE_UPD and app.get("owned")
             ]
             owned_versions = {
                 int(app.get("app_version") or 0) for app in owned_updates
                 if app.get("app_version") is not None
             }
-            available_versions = [
-                int(version_info.get("version") or 0)
-                for version_info in versions
-                if int(version_info.get("version") or 0) > 0
-            ]
+            available_versions = {
+                int(version_info.get("version") or 0) for version_info in versions
+            } - ignored_versions
             if not available_versions:
                 continue
             highest_available = max(available_versions)
@@ -1365,6 +1394,7 @@ def _get_missing_updates():
                 "title_id": title_id,
                 "title_name": title_name,
                 "version": highest_available,
+                "automatic": True,
             })
         return missing
     finally:
@@ -1474,6 +1504,28 @@ def _build_restored_pending_key(item):
     label = _normalize_match_text((item or {}).get("name")) or "unknown"
     return f"restored:{protocol}:{client_type}:name:{label}"
 
+def _identify_download_contents(path):
+    try:
+        _, success, contents, _ = titles_lib.identify_file(path)
+    except Exception:
+        success = False
+        contents = []
+    if not success or not contents:
+        normalized_name = os.path.basename(path)
+        normalized_extension = _get_import_extension(path)
+        if normalized_extension and normalized_name.lower().endswith(f".{normalized_extension}.hdf"):
+            normalized_name = normalized_name[:-4]
+        app_id, title_id, app_type, version, error = titles_lib.identify_file_from_filename(normalized_name)
+        if not error and title_id and app_type:
+            contents = [{
+                "title_id": title_id,
+                "app_id": app_id,
+                "type": app_type,
+                "version": version,
+            }]
+    return contents or []
+
+
 def _infer_content_info_from_completed_item(item):
     src_path = str((item or {}).get("path") or "").strip()
     if not src_path:
@@ -1481,25 +1533,7 @@ def _infer_content_info_from_completed_item(item):
 
     candidates = []
     for path in _iter_importable_download_files(src_path):
-        try:
-            _, success, contents, _ = titles_lib.identify_file(path)
-        except Exception:
-            success = False
-            contents = []
-        if not success or not contents:
-            normalized_name = os.path.basename(path)
-            normalized_extension = _get_import_extension(path)
-            if normalized_extension and normalized_name.lower().endswith(f".{normalized_extension}.hdf"):
-                normalized_name = normalized_name[:-4]
-            app_id, title_id, app_type, version, error = titles_lib.identify_file_from_filename(normalized_name)
-            if not error and title_id and app_type:
-                contents = [{
-                    "title_id": title_id,
-                    "app_id": app_id,
-                    "type": app_type,
-                    "version": version,
-                }]
-        for content in contents or []:
+        for content in _identify_download_contents(path):
             title_id = str(content.get("title_id") or "").strip().upper() or None
             app_id = str(content.get("app_id") or "").strip().upper() or None
             app_type = str(content.get("type") or "").strip().upper() or None
@@ -1709,6 +1743,7 @@ def _track_pending(key, update, item_id, expected_name=None, protocol=None, clie
             "title_id": update["title_id"],
             "app_id": update.get("app_id"),
             "app_type": update.get("app_type"),
+            "automatic": bool(update.get("automatic")),
             "version": update["version"],
             "hash": normalized_id or None,
             "id": normalized_id or None,
@@ -1777,9 +1812,11 @@ def _iter_completed_files(src_path):
             yield os.path.join(root, filename)
 
 
-def _collect_completed_update_candidates(src_path):
+def _collect_completed_update_candidates(src_path, excluded_paths=()):
     candidates = []
     for path in _iter_completed_files(src_path) or []:
+        if path in excluded_paths:
+            continue
         filename = os.path.basename(path)
         version = _extract_update_version_from_name(filename)
         # Archive releases can carry the same version markers as the extracted
@@ -1797,8 +1834,8 @@ def _collect_completed_update_candidates(src_path):
     return candidates
 
 
-def _select_completed_update_candidate(src_path):
-    candidates = _collect_completed_update_candidates(src_path)
+def _select_completed_update_candidate(src_path, excluded_paths=()):
+    candidates = _collect_completed_update_candidates(src_path, excluded_paths)
     if not candidates:
         return None, None
     version, _, path = candidates[0]
@@ -1992,6 +2029,17 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         moved_result, move_reason = _move_completed_with_reason(match, move_info)
     moved_match_paths = _coerce_moved_paths(moved_result)
     if not moved_match_paths:
+        if move_reason in (_IGNORED_DOWNLOAD, _IGNORED_PAYLOAD):
+            if move_reason == _IGNORED_PAYLOAD:
+                _remember_rejected_release_locked(key, info.get("release_id"))
+            # Leave the client payload alone. Suppress re-adoption without blocking
+            # a fresh search if the admin restores this version.
+            _state["pending"].pop(key, None)
+            identity = _get_pending_identity(match) or _get_pending_identity(info)
+            if identity:
+                _get_completed_identities_locked().add(identity)
+            logger.info("Skipped ignored automatic download %s", key)
+            return []
         if _is_duplicate_reason(move_reason):
             _track_duplicate_locked(info, match, move_reason, key=key)
             _state["pending"].pop(key, None)
@@ -2046,6 +2094,8 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
     for item in bucket["items"]:
         item_id = item.get("id") or item.get("hash")
         if item_id and item_id in bucket["matched_ids"]:
+            continue
+        if item_id and _get_pending_identity(item) in _get_completed_identities_locked():
             continue
         if protocol == "torrent":
             unmatched_count += 1
@@ -2318,6 +2368,32 @@ def _move_completed_with_reason(item, update_info=None, copy_files=False, hardli
         return _move_completed_in_titledb_session(item, update_info, copy_files, hardlink_files)
 
 
+_IGNORED_DOWNLOAD = "ignored automatic download"
+_IGNORED_PAYLOAD = "release contains only ignored content"
+
+
+def _ignored_automatic_paths(paths, ignored_versions, ignored_dlc):
+    excluded = set()
+    for path in paths:
+        name = os.path.basename(path)
+        # Also check the filename used by the fallback update selector.
+        if not ignored_dlc.isdisjoint(_release_app_ids(name)):
+            excluded.add(path)
+            continue
+        contents = _identify_download_contents(path)
+        for content in contents:
+            app_id = str(content.get("app_id") or "").upper()
+            if app_id in ignored_dlc or (
+                content.get("type") == APP_TYPE_UPD
+                and int(content.get("version") or 0) in ignored_versions
+            ):
+                excluded.add(path)
+                break
+        if not contents and _extract_update_version_from_name(name) in ignored_versions:
+            excluded.add(path)
+    return excluded
+
+
 def _move_completed_in_titledb_session(item, update_info=None, copy_files=False, hardlink_files=False):
     library_paths = get_libraries_path()
     if not library_paths:
@@ -2339,14 +2415,21 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         title_id = update_info.get("title_id")
         requested_version = update_info.get("version")
         title_name = update_info.get("title_name") or update_info.get("expected_name")
-        update_path, actual_version = _select_completed_update_candidate(src_path)
+        excluded = set()
+        if update_info.get("automatic"):
+            ignored_versions, ignored_dlc = _ignored_download_content(get_all_title_apps(title_id))
+            if int(requested_version) in ignored_versions:
+                return None, _IGNORED_DOWNLOAD
+            if ignored_versions or ignored_dlc:
+                paths = _iter_importable_download_files(src_path)
+                excluded = _ignored_automatic_paths(paths, ignored_versions, ignored_dlc)
+                if paths and len(excluded) == len(paths):
+                    return None, _IGNORED_PAYLOAD
+        update_path, actual_version = _select_completed_update_candidate(src_path, excluded)
         if not update_path or not actual_version:
-            if copy_files:
-                moved_result, move_reason = _move_generic_importable_files(
-                    src_path, dest_root, copy_files=True, hardlink_files=hardlink_files,
-                )
-            else:
-                moved_result, move_reason = _move_generic_importable_files(src_path, dest_root)
+            moved_result, move_reason = _move_generic_importable_files(
+                src_path, dest_root, excluded_paths=excluded, copy_files=copy_files, hardlink_files=hardlink_files,
+            )
             if moved_result:
                 logger.info(
                     "Imported completed download for %s without update payload; kept generic files from %s.",
@@ -2359,14 +2442,10 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         highest_owned = _get_highest_owned_update_version(title_id)
         effective_highest_owned = max(highest_owned, _get_local_known_update_version(title_id))
         if actual_version <= effective_highest_owned:
-            if copy_files:
-                moved_result, move_reason = _move_generic_importable_files(
-                    src_path, dest_root, excluded_paths=[update_path], copy_files=True, hardlink_files=hardlink_files,
-                )
-            else:
-                moved_result, move_reason = _move_generic_importable_files(
-                    src_path, dest_root, excluded_paths=[update_path],
-                )
+            moved_result, move_reason = _move_generic_importable_files(
+                src_path, dest_root, excluded_paths=[update_path, *excluded],
+                copy_files=copy_files, hardlink_files=hardlink_files,
+            )
             if moved_result:
                 logger.info(
                     "Skipped stale update %s v%s and imported remaining files from %s.",

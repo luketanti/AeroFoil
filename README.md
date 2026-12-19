@@ -358,6 +358,8 @@ Conversion details:
 
 AeroFoil can automatically search for missing updates using Prowlarr, route torrent results to a configured torrent client, route usenet results to a configured usenet client, and ingest completed downloads back into the library. The UI is modeled after apps like Sonarr/Radarr with explicit connection tests.
 
+Automatic searches target the newest non-ignored update above your installed version. Restore a version in title details to make it eligible again. Manual downloads remain available. The scheduler does not search for standalone DLC. It skips releases that list ignored DLC IDs and checks automatic downloads again before importing files. A bundle with incomplete metadata can still transfer ignored files to the download client.
+
 ### Setup
 
 1. Open the `Settings` page and scroll to the **Downloads** section.
