@@ -261,10 +261,11 @@ Download and delete URLs include `?save_type=account|device|unknown`; the server
 AeroFoil supports title request tracking across users:
 
 - A game request entry is shared by title, and multiple users can be linked to that request.
-- Users can view their own requests and current request state in the Web UI.
-- Admins can review all requests, run download search from request entries, deny requests, and delete requests.
+- **Browse** tab: base games from TitleDB with genre, region, players, age rating, year, size and publisher filters; one click requests a game.
+- Users can view their own requests and their status (awaiting approval, searching, downloading, fulfilled, declined) in the Web UI.
+- Admins can review all requests, **Search now**, **Retry** (forget rejected releases), run a manual download search, deny requests, and delete requests.
 - Open requests are automatically closed when the title's base game is in the library.
-- Optional automatic base-game downloads (**Settings → Downloads → General**): each download run searches approved requests (created or approved by an admin; **Approve** button on the requests page) and queues up to *Base games per run* releases, using tagged releases (MULTI, HR, JPN, …) only when ticked under *Allowed base game release tags* and nothing untagged matches, and verifying the title on import.
+- Optional automatic base-game downloads (**Settings → Downloads → General**): each download run searches approved requests (created or approved by an admin; **Approve** button on the requests page) (up to *Request searches per run*, rarely-found games less often) and queues up to *Base games per run* releases, using tagged releases (MULTI, HR, JPN, …) only when ticked under *Allowed base game release tags* and nothing untagged matches, and verifying the title on import.
 
 </details>
 

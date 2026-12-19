@@ -21,7 +21,8 @@ Setting `downloads.request_downloads` (Settings → Downloads → General):
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | off | Search approved requests each download run. |
-| `per_run` | 5 | Bases queued per run (0–50). Searches that find nothing do not count; every open request is searched each run until the cap is reached. |
+| `per_run` | 5 | Bases queued per run (0–50). Searches that find nothing do not count. |
+| `searches_per_run` | 100 | Request searches per run (0–5000, 0 = all due). |
 | `max_size_gb` | 0 | Size cap, 0 = none. |
 | `allowed_tags` | `multi`, `hr` | Tags a release may carry (`multi`, group `hr`, `jpn` = JPN/JP, `cht` = CHT/CHS/CHN, `kor` = KOR/KR, `asia`). Unticked: never used. Ticked: only when no untagged release matches. |
 | `decline_live_service` | on | Open requests for online-only games (`constants.LIVE_SERVICE_TITLES`, curated title IDs; TitleDB has no online-only flag) are denied each run instead of searched. |
@@ -30,11 +31,22 @@ Universal `required_terms` / `blacklist_terms` apply to base searches too.
 
 | Stage | Rule | Code |
 |---|---|---|
-| Source | Open requests with an admin requester (created or **Approve**d by an admin), base not owned, not already tracked. | `title_requests.get_approved_base_requests` |
+| Source | Open requests with an admin requester (created or **Approve**d by an admin), base not owned, not already tracked. Requesting a closed title reopens it; a denied title reopens only for an admin. | `title_requests.get_approved_base_requests`, `create_title_request` |
+| Order | Never searched first (oldest request first), then least recently searched, up to `searches_per_run`. | `manager._select_due_requests` |
+| Backoff | By consecutive no-result searches: 0–1 every run, 2 daily, 3 every 3 days, 4+ weekly. Each tier rotates over run slots (`crc32(title_id) % period`), so stale requests spread evenly across the period; a request overdue by a day is due. New requests and **Search now** skip it. State: `request_searches` in downloads_state.json. | `manager._request_search_due` |
 | Name | Game name plus only tags (region, `PROPER`, `RF`, `<words> Edition`, `vX.Y`) before the platform: sequels, other platforms and add-ons (update/DLC/demo/unlocker) fail. | `prowlarr.release_title_names_base` |
 | Skip | Disallowed tag, over size cap, another library title, remembered release. No-match log counts each reason. | `manager._search_and_queue_base`, `prowlarr.release_tags` |
 | Track | Key `BASE:<title_id>`, `request_base: true`, whole NZB queued. | `manager._track_pending` |
-| Import | Base must identify as the requested title ID, else download deleted and release remembered. Request closes once the base is owned (`Titles.have_base`). | `manager._identify_base_mismatch` |
+| Import | Base must identify as the requested title ID, else download deleted and release remembered. Exception: a US/GB title ID with the same TitleDB name (another edition) is imported and the request closed. Request closes once the base is owned (`Titles.have_base`). | `manager._identify_base_mismatch`, `_english_edition_of` |
+
+## Requests page
+
+| Part | Behavior | Code |
+|---|---|---|
+| Browse | Base games from TitleDB: no demos (incl. unflagged kiosk/trial builds), DLC, updates or system titles. Index `data/titledb/catalog.index.sqlite3`, rebuilt when the titles file changes. Filters: search, genre (any/all), region (US, English regions, all), players, age rating, release years, publisher, max size, English, hide owned / requested / apps / online-only. Sorts: name, release, size, publisher, shuffle (seeded, stable while paging). Filters are kept in the URL. | `app/catalog.py`, `GET /api/requests/catalog`, `GET /api/requests/catalog/genres` |
+| Request | One click; an admin's request is approved. Button: Request, Requested, Awaiting approval, Approve (admin), Request again, Downloading, In library, Online-only. | `POST /api/requests` |
+| Requests tab | Buckets: awaiting approval, searching, downloading, fulfilled, declined; search, sort, 50 per page. Status line: last search (time, misses, result), remembered releases, pending download. | `GET /api/requests?page=` |
+| Admin actions | Approve, **Search now** (one background search; refused during a download run), **Retry** (forget the title's remembered base releases and backoff), Prowlarr search, Deny, Delete. | `POST /api/requests/<id>/search-now`, `POST /api/requests/<id>/retry` |
 
 ## Files
 
@@ -66,5 +78,5 @@ Max 500 entries, pruned on load and lookup. Exposed as `get_downloads_state()["r
 ## Tests
 
 ```bash
-python -m unittest tests.test_download_release_rejections tests.test_download_request_bases
+python -m unittest tests.test_download_release_rejections tests.test_download_request_bases tests.test_catalog tests.test_request_lifecycle
 ```
