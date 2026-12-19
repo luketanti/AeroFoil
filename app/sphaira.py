@@ -4,7 +4,6 @@ import logging
 import hashlib
 import io
 import os
-import uuid
 from urllib.parse import urlsplit
 
 from PIL import Image, ImageOps
@@ -13,7 +12,7 @@ import requests
 from graphql import GraphQLError, build_schema, parse, validate, execute_sync
 from sqlalchemy.orm import selectinload
 
-from app import titles
+from app import media_cache, titles
 from app.db import Apps, Titles
 
 logger = logging.getLogger('main')
@@ -41,6 +40,23 @@ def cached_screenshot(cache_dir, title_id, position, source, size):
     path = os.path.join(cache_dir, filename)
     if os.path.isfile(path):
         return path
+    def render():
+        if os.path.isfile(path):
+            return path
+        data = media_cache.coalesce(('screenshot-source', source), lambda: _download_screenshot(source))
+        with media_cache.atomic_path(path) as temporary:
+            with Image.open(io.BytesIO(data)) as image:
+                if image.width * image.height > 20_000_000:
+                    raise ValueError('Screenshot exceeds pixel limit.')
+                image = ImageOps.exif_transpose(image)
+                image.thumbnail(SCREENSHOT_SIZES[size], Image.Resampling.LANCZOS)
+                image.convert('RGB').save(temporary, format='JPEG', quality=85, optimize=True)
+        return path
+
+    return media_cache.coalesce(('screenshot', path), render)
+
+
+def _download_screenshot(source):
     with requests.get(source, stream=True, timeout=(5, 20)) as response:
         response.raise_for_status()
         data = bytearray()
@@ -48,20 +64,8 @@ def cached_screenshot(cache_dir, title_id, position, source, size):
             data.extend(chunk)
             if len(data) > MAX_SCREENSHOT_BYTES:
                 raise ValueError('Screenshot exceeds download size limit.')
-    os.makedirs(cache_dir, exist_ok=True)
-    temporary = path + '.' + uuid.uuid4().hex + '.tmp'
-    try:
-        with Image.open(io.BytesIO(data)) as image:
-            if image.width * image.height > 20_000_000:
-                raise ValueError('Screenshot exceeds pixel limit.')
-            image = ImageOps.exif_transpose(image)
-            image.thumbnail(SCREENSHOT_SIZES[size], Image.Resampling.LANCZOS)
-            image.convert('RGB').save(temporary, format='JPEG', quality=85, optimize=True)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
-    return path
+    return data
+
 
 SCHEMA = build_schema('''
 scalar BigInt

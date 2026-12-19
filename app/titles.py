@@ -12,6 +12,7 @@ import shutil
 from contextlib import contextmanager
 
 from app import titledb
+from app import media_cache
 from app import metadata_sources
 from app.constants import *
 from app.utils import *
@@ -1481,8 +1482,9 @@ def _cache_local_media(title_key, icon_bytes):
         icon_dir = os.path.join(CACHE_DIR, "icons")
         os.makedirs(icon_dir, exist_ok=True)
         icon_path = os.path.join(icon_dir, f"{safe_key}.jpg")
-        with open(icon_path, "wb") as handle:
-            handle.write(icon_bytes)
+        with media_cache.atomic_path(icon_path) as temporary:
+            with open(temporary, "wb") as handle:
+                handle.write(icon_bytes)
         icon_cached = True
     except Exception:
         icon_cached = False
@@ -1527,7 +1529,8 @@ def _alias_cached_media(source_key, target_key):
         try:
             os.makedirs(cache_dir, exist_ok=True)
             if os.path.abspath(source_path) != os.path.abspath(target_path):
-                shutil.copy2(source_path, target_path)
+                with media_cache.atomic_path(target_path) as temporary:
+                    shutil.copy2(source_path, temporary)
             if media_kind == "icons":
                 icon_ok = True
             else:

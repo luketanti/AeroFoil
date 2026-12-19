@@ -57,6 +57,7 @@ from urllib.parse import quote
 from app import discovery
 from app import compressed_stream
 from app import notifications
+from app import media_cache
 
 from app.db import add_access_event, get_access_events
 
@@ -79,8 +80,6 @@ _media_cache_index = {
     'banner': {}, # title_id -> filename
 }
 _media_cache_last_reset = 0
-
-_media_resize_lock = threading.Lock()
 
 _ICON_SIZE = (300, 300)
 _BANNER_SIZE = (920, 520)
@@ -166,15 +165,11 @@ def _resize_image_to_path(src_path, dest_path, size, quality=85):
             im = ImageOps.exif_transpose(im)
             fitted = ImageOps.fit(im, size, method=Image.Resampling.LANCZOS)
 
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-
-            if _is_jpeg_name(dest_path):
-                if fitted.mode not in ('RGB',):
-                    fitted = fitted.convert('RGB')
-                fitted.save(dest_path, format='JPEG', quality=quality, optimize=True, progressive=True)
-            else:
-                # PNG etc.
-                fitted.save(dest_path, optimize=True)
+            with media_cache.atomic_path(dest_path) as temporary:
+                if _is_jpeg_name(dest_path):
+                    fitted.convert('RGB').save(temporary, format='JPEG', quality=quality, optimize=True, progressive=True)
+                else:
+                    fitted.save(temporary, optimize=True)
         return True
     except Exception as e:
         logger.error(f"Failed to resize image from {src_path} to {dest_path}: {e}")
@@ -223,14 +218,14 @@ def _get_cached_media_filename(cache_dir, title_id, media_kind='icon'):
             cached_name = _media_cache_index.get(media_kind, {}).get(title_id)
         if cached_name:
             path = os.path.join(cache_dir, cached_name)
-            if os.path.exists(path):
+            if _has_media_file(path):
                 return cached_name
             with _media_cache_lock:
                 _media_cache_index.get(media_kind, {}).pop(title_id, None)
 
     try:
         for name in os.listdir(cache_dir):
-            if name.startswith(f"{title_id}."):
+            if name.startswith(f"{title_id}.") and _has_media_file(os.path.join(cache_dir, name)):
                 if cache_enabled:
                     with _media_cache_lock:
                         _media_cache_index.setdefault(media_kind, {})[title_id] = name
@@ -249,20 +244,63 @@ def _remember_cached_media_filename(title_id, filename, media_kind='icon'):
     with _media_cache_lock:
         _media_cache_index.setdefault(media_kind, {})[title_id] = filename
 
-def _ensure_cached_media_file(cache_dir, title_id, remote_url):
-    """Compute local cache name/path from remote_url."""
-    if not remote_url:
-        return None, None
-    url = remote_url
+def _has_media_file(path):
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _cached_artwork(cache_dir, title_id, kind, url):
+    """Share the original between shop requests, prefetch and all size variants."""
     if url.startswith('//'):
         url = 'https:' + url
-    clean_url = url.split('?', 1)[0]
-    _, ext = os.path.splitext(clean_url)
-    if not ext:
-        ext = '.jpg'
-    cache_name = f"{title_id.upper()}{ext}"
-    cache_path = os.path.join(cache_dir, cache_name)
-    return cache_name, cache_path
+    extension = os.path.splitext(url.split('?', 1)[0].split('#', 1)[0])[1] or '.jpg'
+    name = f"{title_id}{extension}"
+    path = os.path.join(cache_dir, name)
+    fetched = False
+
+    def download():
+        nonlocal fetched
+        # A previous request may have finished between the initial miss and here.
+        if _has_media_file(path):
+            return name, None
+        response = requests.get(url, timeout=10, headers={'User-Agent': 'AeroFoil/1.0'})
+        if response.status_code != 200:
+            return None, response.status_code
+        with media_cache.atomic_path(path) as temporary:
+            with open(temporary, 'wb') as handle:
+                handle.write(response.content)
+            # Do not let an empty, truncated or non-image response poison the cache.
+            with Image.open(temporary) as image:
+                image.load()
+        _remember_cached_media_filename(title_id, name, media_kind=kind)
+        fetched = True
+        return name, None
+
+    cached, status = media_cache.coalesce(('artwork', cache_dir, title_id), download)
+    return cached, fetched, status
+
+
+def _media_directory(cache_dir, name, kind, size_override=None):
+    """Use the original if a current rendition cannot be produced."""
+    src = os.path.join(cache_dir, name)
+    size, directory, path = _get_variant_path(cache_dir, name, kind, size_override)
+
+    def fresh():
+        try:
+            return _has_media_file(path) and os.stat(path).st_mtime_ns >= os.stat(src).st_mtime_ns
+        except OSError:
+            return False
+
+    def resize():
+        return fresh() or _resize_image_to_path(src, path, size)
+
+    if fresh() or media_cache.coalesce(('resize', path), resize):
+        return directory
+    return cache_dir
+
+
 import json
 
 def init():
@@ -5328,6 +5366,8 @@ def refresh_media_cache_api():
             return 0
         removed = 0
         for filename in os.listdir(cache_dir):
+            if filename.startswith('.media-'):
+                continue
             path = os.path.join(cache_dir, filename)
             if os.path.isfile(path):
                 try:
@@ -5369,155 +5409,47 @@ def _get_media_prefetch_ids():
 @app.post('/api/settings/media-cache/prefetch-icons')
 @access_required('admin')
 def prefetch_media_icons_api():
-    prefetch_ids = _get_media_prefetch_ids()
-    cache_dir = os.path.join(CACHE_DIR, 'icons')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    fetched = 0
-    skipped = 0
-    missing = 0
-    failed = 0
-    failures = []
-    headers = {'User-Agent': 'AeroFoil/1.0'}
-
-    titles.load_titledb()
-    try:
-        for title_id in prefetch_ids:
-            if not title_id:
-                missing += 1
-                continue
-            info = titles.get_game_info(title_id)
-            icon_url = (info or {}).get('iconUrl') or ''
-            if not icon_url:
-                missing += 1
-                continue
-            if icon_url.startswith('//'):
-                icon_url = 'https:' + icon_url
-            clean_url = icon_url.split('?', 1)[0]
-            _, ext = os.path.splitext(clean_url)
-            if not ext:
-                ext = '.jpg'
-            cache_name = f"{title_id}{ext}"
-            cache_path = os.path.join(cache_dir, cache_name)
-            if os.path.exists(cache_path):
-                skipped += 1
-                continue
-            try:
-                response = requests.get(icon_url, timeout=10, headers=headers)
-                if response.status_code == 200:
-                    with open(cache_path, 'wb') as handle:
-                        handle.write(response.content)
-                    # Generate a smaller variant for faster web UI loads.
-                    size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='icon')
-                    if variant_path:
-                        with _media_resize_lock:
-                            _resize_image_to_path(cache_path, variant_path, size=size)
-                    fetched += 1
-                else:
-                    failed += 1
-                    if len(failures) < 5:
-                        failures.append({
-                            'title_id': title_id,
-                            'status': response.status_code,
-                            'url': icon_url
-                        })
-            except Exception as e:
-                failed += 1
-                if len(failures) < 5:
-                    failures.append({
-                        'title_id': title_id,
-                        'status': 'error',
-                        'url': icon_url,
-                        'message': str(e)
-                    })
-    finally:
-        titles.release_titledb()
-
-    return jsonify({
-        'success': True,
-        'fetched': fetched,
-        'skipped': skipped,
-        'missing': missing,
-        'failed': failed,
-        'failures': failures
-    })
+    return _prefetch_media('icon')
 
 
 @app.post('/api/settings/media-cache/prefetch-banners')
 @access_required('admin')
 def prefetch_media_banners_api():
+    return _prefetch_media('banner')
+
+
+def _prefetch_media(kind):
     prefetch_ids = _get_media_prefetch_ids()
-    cache_dir = os.path.join(CACHE_DIR, 'banners')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    fetched = 0
-    skipped = 0
-    missing = 0
-    failed = 0
+    cache_dir = os.path.join(CACHE_DIR, kind + 's')
+    counts = dict(fetched=0, skipped=0, missing=0, failed=0)
     failures = []
-    headers = {'User-Agent': 'AeroFoil/1.0'}
-
     titles.load_titledb()
     try:
         for title_id in prefetch_ids:
-            if not title_id:
-                missing += 1
+            info = titles.get_game_info(title_id) if title_id else None
+            url = (info or {}).get(kind + 'Url') or ''
+            if not url:
+                counts['missing'] += 1
                 continue
-            info = titles.get_game_info(title_id)
-            banner_url = (info or {}).get('bannerUrl') or ''
-            if not banner_url:
-                missing += 1
-                continue
-            if banner_url.startswith('//'):
-                banner_url = 'https:' + banner_url
-            clean_url = banner_url.split('?', 1)[0]
-            _, ext = os.path.splitext(clean_url)
-            if not ext:
-                ext = '.jpg'
-            cache_name = f"{title_id}{ext}"
-            cache_path = os.path.join(cache_dir, cache_name)
-            if os.path.exists(cache_path):
-                skipped += 1
-                continue
+            if url.startswith('//'):
+                url = 'https:' + url
             try:
-                response = requests.get(banner_url, timeout=10, headers=headers)
-                if response.status_code == 200:
-                    with open(cache_path, 'wb') as handle:
-                        handle.write(response.content)
-                    # Generate a smaller variant for faster web UI loads.
-                    size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='banner')
-                    if variant_path:
-                        with _media_resize_lock:
-                            _resize_image_to_path(cache_path, variant_path, size=size)
-                    fetched += 1
-                else:
-                    failed += 1
-                    if len(failures) < 5:
-                        failures.append({
-                            'title_id': title_id,
-                            'status': response.status_code,
-                            'url': banner_url
-                        })
-            except Exception as e:
-                failed += 1
-                if len(failures) < 5:
-                    failures.append({
-                        'title_id': title_id,
-                        'status': 'error',
-                        'url': banner_url,
-                        'message': str(e)
-                    })
+                name, fetched, status = _cached_artwork(cache_dir, title_id, kind, url)
+                if name:
+                    if fetched:
+                        _media_directory(cache_dir, name, kind)
+                    counts['fetched' if fetched else 'skipped'] += 1
+                    continue
+                failure = {'title_id': title_id, 'status': status, 'url': url}
+            except Exception as exc:
+                failure = {'title_id': title_id, 'status': 'error', 'url': url, 'message': str(exc)}
+            counts['failed'] += 1
+            if len(failures) < 5:
+                failures.append(failure)
     finally:
         titles.release_titledb()
+    return jsonify(success=True, failures=failures, **counts)
 
-    return jsonify({
-        'success': True,
-        'fetched': fetched,
-        'skipped': skipped,
-        'missing': missing,
-        'failed': failed,
-        'failures': failures
-    })
 
 @app.post('/api/settings/downloads/test-prowlarr')
 @access_required('admin')
@@ -8223,312 +8155,57 @@ def set_cheats_settings_api():
 @app.get('/api/shop/icon/<title_id>')
 @tinfoil_access
 def shop_icon_api(title_id):
-    start_ts = time.time()
-    title_id = (title_id or '').upper()
-    if not title_id:
-        return Response(status=404)
-
-    cache_dir = os.path.join(CACHE_DIR, 'icons')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    # Fast path: serve cached file without TitleDB lookup.
-    size_override = _get_web_media_size('icon')
-    cached_name = _get_cached_media_filename(cache_dir, title_id, media_kind='icon')
-    if cached_name:
-        src_path = os.path.join(cache_dir, cached_name)
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cached_name, media_kind='icon', size_override=size_override)
-        if variant_path and os.path.exists(variant_path) and os.path.getmtime(variant_path) >= os.path.getmtime(src_path):
-            response = send_from_directory(variant_dir, cached_name)
-            response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-            if _is_cyberfoil_request():
-                _log_access(
-                    kind='shop_media',
-                    title_id=title_id,
-                    filename=f"icon:{cached_name}",
-                    ok=True,
-                    status_code=getattr(response, 'status_code', 200),
-                    duration_ms=int((time.time() - start_ts) * 1000),
-                )
-            return response
-        if variant_path and os.path.exists(src_path):
-            with _media_resize_lock:
-                if os.path.exists(src_path) and (not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(src_path)):
-                    _resize_image_to_path(src_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cached_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"icon:{cached_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-        response = send_from_directory(cache_dir, cached_name)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"icon:{cached_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    titles.load_titledb()
-    try:
-        info = titles.get_game_info(title_id)
-        if (not (info or {}).get('iconUrl')) and hasattr(titles, '_build_local_fallback_info'):
-            try:
-                titles._build_local_fallback_info(title_id)
-            except Exception:
-                pass
-            info = titles.get_game_info(title_id)
-    finally:
-        titles.release_titledb()
-    icon_url = info.get('iconUrl') if info else ''
-    if not icon_url:
-        response = send_from_directory(app.static_folder, 'placeholder-icon.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='icon:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    cache_name, cache_path = _ensure_cached_media_file(cache_dir, title_id, icon_url)
-    if not cache_path:
-        response = send_from_directory(app.static_folder, 'placeholder-icon.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='icon:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    if not os.path.exists(cache_path):
-        try:
-            resp = requests.get(icon_url, timeout=10)
-            if resp.status_code == 200:
-                with open(cache_path, 'wb') as handle:
-                    handle.write(resp.content)
-        except Exception:
-            cache_path = None
-
-    if cache_path and os.path.exists(cache_path):
-        _remember_cached_media_filename(title_id, cache_name, media_kind='icon')
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='icon', size_override=size_override)
-        if variant_path:
-            with _media_resize_lock:
-                if not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(cache_path):
-                    _resize_image_to_path(cache_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cache_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"icon:{cache_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-
-        response = send_from_directory(cache_dir, cache_name)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"icon:{cache_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    response = send_from_directory(app.static_folder, 'placeholder-icon.svg')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-    if _is_cyberfoil_request():
-        _log_access(
-            kind='shop_media',
-            title_id=title_id,
-            filename='icon:placeholder',
-            ok=True,
-            status_code=getattr(response, 'status_code', 200),
-            duration_ms=int((time.time() - start_ts) * 1000),
-        )
-    return response
+    return _shop_media(title_id, 'icon')
 
 
 @app.get('/api/shop/banner/<title_id>')
 @tinfoil_access
 def shop_banner_api(title_id):
+    return _shop_media(title_id, 'banner')
+
+
+def _shop_media(title_id, kind):
     start_ts = time.time()
     title_id = (title_id or '').upper()
     if not title_id:
         return Response(status=404)
 
-    cache_dir = os.path.join(CACHE_DIR, 'banners')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    # Fast path: serve cached file without TitleDB lookup.
-    size_override = _get_web_media_size('banner')
-    cached_name = _get_cached_media_filename(cache_dir, title_id, media_kind='banner')
-    if cached_name:
-        src_path = os.path.join(cache_dir, cached_name)
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cached_name, media_kind='banner', size_override=size_override)
-        if variant_path and os.path.exists(variant_path) and os.path.getmtime(variant_path) >= os.path.getmtime(src_path):
-            response = send_from_directory(variant_dir, cached_name)
-            response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-            if _is_cyberfoil_request():
-                _log_access(
-                    kind='shop_media',
-                    title_id=title_id,
-                    filename=f"banner:{cached_name}",
-                    ok=True,
-                    status_code=getattr(response, 'status_code', 200),
-                    duration_ms=int((time.time() - start_ts) * 1000),
-                )
-            return response
-        if variant_path and os.path.exists(src_path):
-            with _media_resize_lock:
-                if os.path.exists(src_path) and (not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(src_path)):
-                    _resize_image_to_path(src_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cached_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"banner:{cached_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-        response = send_from_directory(cache_dir, cached_name)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"banner:{cached_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    titles.load_titledb()
-    try:
-        info = titles.get_game_info(title_id)
-        if (not (info or {}).get('bannerUrl')) and hasattr(titles, '_build_local_fallback_info'):
-            try:
-                titles._build_local_fallback_info(title_id)
-            except Exception:
-                pass
-            info = titles.get_game_info(title_id)
-    finally:
-        titles.release_titledb()
-    banner_url = info.get('bannerUrl') if info else ''
-    if not banner_url:
-        response = send_from_directory(app.static_folder, 'placeholder-banner.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='banner:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    cache_name, cache_path = _ensure_cached_media_file(cache_dir, title_id, banner_url)
-    if not cache_path:
-        response = send_from_directory(app.static_folder, 'placeholder-banner.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='banner:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    if not os.path.exists(cache_path):
+    cache_dir = os.path.join(CACHE_DIR, kind + 's')
+    name = _get_cached_media_filename(cache_dir, title_id, kind)
+    if not name:
+        url_key = kind + 'Url'
+        titles.load_titledb()
         try:
-            resp = requests.get(banner_url, timeout=10)
-            if resp.status_code == 200:
-                with open(cache_path, 'wb') as handle:
-                    handle.write(resp.content)
-        except Exception:
-            cache_path = None
+            info = titles.get_game_info(title_id)
+            if not (info or {}).get(url_key) and hasattr(titles, '_build_local_fallback_info'):
+                try:
+                    titles._build_local_fallback_info(title_id)
+                except Exception:
+                    logger.debug('Local artwork unavailable for %s', title_id, exc_info=True)
+                info = titles.get_game_info(title_id)
+        finally:
+            titles.release_titledb()
+        # Metadata fallback can itself populate the local icon cache.
+        name = _get_cached_media_filename(cache_dir, title_id, kind)
+        url = (info or {}).get(url_key)
+        if not name and url:
+            try:
+                name, _, _ = _cached_artwork(cache_dir, title_id, kind, url)
+            except Exception:
+                logger.debug('Failed to cache %s for %s', kind, title_id, exc_info=True)
 
-    if cache_path and os.path.exists(cache_path):
-        _remember_cached_media_filename(title_id, cache_name, media_kind='banner')
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='banner', size_override=size_override)
-        if variant_path:
-            with _media_resize_lock:
-                if not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(cache_path):
-                    _resize_image_to_path(cache_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cache_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"banner:{cache_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-
-        response = send_from_directory(cache_dir, cache_name)
+    if name:
+        directory = _media_directory(cache_dir, name, kind, _get_web_media_size(kind))
+        response = send_from_directory(directory, name)
         response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"banner:{cache_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    response = send_from_directory(app.static_folder, 'placeholder-banner.svg')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
+    else:
+        response = send_from_directory(app.static_folder, f'placeholder-{kind}.svg')
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
     if _is_cyberfoil_request():
         _log_access(
             kind='shop_media',
             title_id=title_id,
-            filename='banner:placeholder',
+            filename=f"{kind}:{name or 'placeholder'}",
             ok=True,
             status_code=getattr(response, 'status_code', 200),
             duration_ms=int((time.time() - start_ts) * 1000),
