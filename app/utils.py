@@ -152,6 +152,21 @@ def get_supported_content_extension(path):
         suffix = f".{extension}"
         if lowered.endswith(suffix) or lowered.endswith(f"{suffix}.hdf"):
             return extension
+    if lowered.endswith(".hdf"):
+        return _sniff_container_extension(path)
+    return None
+
+
+def _sniff_container_extension(path):
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(0x104)
+    except OSError:
+        return None
+    if header[:4] == b"PFS0":
+        return "nsp"
+    if header[0x100:0x104] == b"HEAD":
+        return "xci"
     return None
 
 
@@ -159,7 +174,7 @@ def is_wrapped_content_path(path):
     extension = get_supported_content_extension(path)
     if not extension:
         return False
-    return str(path or "").lower().endswith(f".{extension}.hdf")
+    return str(path or "").lower().endswith(".hdf")
 
 
 def is_supported_content_path(path):

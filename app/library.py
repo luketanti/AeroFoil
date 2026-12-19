@@ -1823,6 +1823,10 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         old_size = None
                         dest_size = None
 
+                    if signature_match and dry_run:
+                        results['skipped'] += 1
+                        add_detail(f"Plan remove duplicate: {old_path} (kept {dest_path}).")
+                        continue
                     if signature_match:
                         existing_entry = Files.query.filter_by(filepath=dest_path).first()
                         if existing_entry:
@@ -2080,6 +2084,17 @@ def organize_pending_downloads():
             _pending_organize_paths.clear()
         cleanup_roots = list(_pending_cleanup_roots)
         _pending_cleanup_roots.clear()
+    if pending:
+        identified = {
+            file.filepath for file in
+            Files.query.filter(Files.filepath.in_(pending), Files.identified.is_(True)).all()
+        }
+        # Files imported during this rebuild are identified by the next one.
+        waiting = [path for path in pending if path not in identified and os.path.isfile(path)]
+        if waiting:
+            with _organize_lock:
+                _pending_organize_paths.update(waiting)
+        pending = [path for path in pending if path in identified]
     if pending:
         results = organize_files(pending, dry_run=False, verbose=False)
         if not results.get('success'):

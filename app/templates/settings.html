@@ -982,6 +982,42 @@
                         </div>
                         <div class="row g-3 mb-3">
                             <div class="col-md-4">
+                                <div class="form-check form-switch mt-md-4">
+                                    <input class="form-check-input" type="checkbox" id="requestDownloadsEnabledCheck">
+                                    <label class="form-check-label" for="requestDownloadsEnabledCheck">Download base games for approved requests</label>
+                                </div>
+                                <div class="form-check form-switch">
+                                    <input class="form-check-input" type="checkbox" id="requestDownloadsDeclineLiveServiceCheck">
+                                    <label class="form-check-label" for="requestDownloadsDeclineLiveServiceCheck">Decline live-service (online-only) games</label>
+                                </div>
+                                <div class="form-text">A request is approved when an admin created or approved it.</div>
+                            </div>
+                            <div class="col-md-4">
+                                <label for="requestDownloadsPerRunInput" class="form-label">Base games per run</label>
+                                <input type="number" min="0" max="50" class="form-control" id="requestDownloadsPerRunInput">
+                            </div>
+                            <div class="col-md-4">
+                                <label for="requestDownloadsSearchesPerRunInput" class="form-label">Request searches per run (0 = all due)</label>
+                                <input type="number" min="0" max="5000" class="form-control" id="requestDownloadsSearchesPerRunInput">
+                                <div class="form-text">New requests first. Requests with no release found back off to daily, every 3 days, then weekly, spread evenly across runs.</div>
+                            </div>
+                            <div class="col-md-4">
+                                <label for="requestDownloadsMaxSizeInput" class="form-label">Max release size (GB, 0 = no limit)</label>
+                                <input type="number" min="0" step="0.5" class="form-control" id="requestDownloadsMaxSizeInput">
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label d-block">Allowed base game release tags</label>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagMulti" value="multi"><label class="form-check-label" for="requestReleaseTagMulti">MULTI</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagHr" value="hr"><label class="form-check-label" for="requestReleaseTagHr">HR group</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagJpn" value="jpn"><label class="form-check-label" for="requestReleaseTagJpn">JPN / JP</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagCht" value="cht"><label class="form-check-label" for="requestReleaseTagCht">CHT / CHS / CHN</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagKor" value="kor"><label class="form-check-label" for="requestReleaseTagKor">KOR / KR</label></div>
+                                <div class="form-check form-check-inline"><input class="form-check-input request-release-tag" type="checkbox" id="requestReleaseTagAsia" value="asia"><label class="form-check-label" for="requestReleaseTagAsia">ASIA</label></div>
+                                <div class="form-text">Ticked tags are used only when no untagged release matches. Releases with an unticked tag are never downloaded.</div>
+                            </div>
+                        </div>
+                        <div class="row g-3 mb-3">
+                            <div class="col-md-4">
                                 <label for="downloadsRequiredTermsInput" class="form-label">Required terms (comma separated)</label>
                                 <input type="text" class="form-control" id="downloadsRequiredTermsInput">
                             </div>
@@ -2724,6 +2760,14 @@
             search_prefix: getInputVal("downloadsSearchPrefixInput"),
             search_suffix: getInputVal("downloadsSearchSuffixInput"),
             search_char_replacements: parseSearchCharReplacements(getInputVal("downloadsSearchCharReplacementsInput")),
+            request_downloads: {
+                enabled: getCheckboxStatus("requestDownloadsEnabledCheck"),
+                per_run: parseInt(getInputVal("requestDownloadsPerRunInput"), 10) || 0,
+                searches_per_run: parseInt(getInputVal("requestDownloadsSearchesPerRunInput"), 10) || 0,
+                max_size_gb: parseFloat(getInputVal("requestDownloadsMaxSizeInput")) || 0,
+                allowed_tags: $(".request-release-tag:checked").map((_, el) => el.value).get(),
+                decline_live_service: getCheckboxStatus("requestDownloadsDeclineLiveServiceCheck")
+            },
             prowlarr: {
                 url: getInputVal("prowlarrUrlInput"),
                 api_key: getInputVal("prowlarrApiKeyInput"),
@@ -3180,6 +3224,14 @@
                 formatSearchCharReplacements(downloadsSettings['search_char_replacements'] || [])
             );
             $("#downloadsEnabledCheck").prop("checked", !!downloadsSettings['enabled']);
+            const requestDownloads = downloadsSettings['request_downloads'] || {};
+            $("#requestDownloadsEnabledCheck").prop("checked", !!requestDownloads['enabled']);
+            $("#requestDownloadsDeclineLiveServiceCheck").prop("checked", requestDownloads['decline_live_service'] !== false);
+            setInputVal("requestDownloadsPerRunInput", requestDownloads['per_run'] ?? 5);
+            setInputVal("requestDownloadsSearchesPerRunInput", requestDownloads['searches_per_run'] ?? 100);
+            setInputVal("requestDownloadsMaxSizeInput", requestDownloads['max_size_gb'] ?? 0);
+            const allowedReleaseTags = requestDownloads['allowed_tags'] || ['multi', 'hr'];
+            $(".request-release-tag").each((_, el) => $(el).prop("checked", allowedReleaseTags.includes(el.value)));
             setInputVal("downloadsCategoryInput", downloadsSettings['category'] || downloadsSettings['torrent_client']?.['category'] || downloadsSettings['usenet_client']?.['category'] || 'aerofoil');
 
             prowlarrSettings = downloadsSettings['prowlarr'] || {};

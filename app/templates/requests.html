@@ -2,145 +2,271 @@
 
 {% block content %}
 {% include 'nav.html' %}
+{% set is_admin_view = current_user.is_admin or admin_account_created == false %}
+<style>
+  .req-card .req-banner { width: 100%; aspect-ratio: 920 / 520; object-fit: cover; display: block; cursor: pointer; }
+  .req-card .req-name { font-weight: 600; line-height: 1.25; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .req-meta { font-size: 0.8rem; color: rgba(220, 229, 247, 0.75); }
+  .req-genre { cursor: pointer; }
+  .req-genre-list { max-height: 50vh; overflow-y: auto; }
+  .req-icon { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex: 0 0 auto; }
+  .req-status-line { font-size: 0.8rem; max-width: 36rem; }
+  .req-chip .btn-close { font-size: 0.55rem; }
+  #browseToolbar .form-select { width: auto; }
+  #titleDetailModal .modal-content { background-color: rgba(30, 35, 47, 0.94) !important; backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+</style>
 <div class="container-fluid setting-body">
-  <div class="row">
-    <div class="col">
-      <div class="settings-container container mt-3">
+  <div class="container mt-3 mb-5">
+    <h2 class="pb-1 mb-0">Requests</h2>
+    <p class="text-muted mb-3">Browse TitleDB and request games for the library.</p>
 
-        <div class="d-flex align-items-center justify-content-between gap-3 flex-wrap">
-          <div>
-            {% if current_user.is_admin or admin_account_created == false %}
-            <h2 class="pb-2">Requests</h2>
-            <p class="text-muted">User title requests and download search.</p>
-            {% else %}
-            <h2 class="pb-2">Request a Title</h2>
-            <p class="text-muted">Search TitleDB and request content that is not yet in your library.</p>
-            {% endif %}
+    <ul class="nav nav-tabs mb-3" role="tablist">
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" id="browseTabBtn" data-bs-toggle="tab" data-bs-target="#browsePane" data-tab="browse" type="button" role="tab" aria-controls="browsePane">
+          <i class="bi bi-grid-3x3-gap"></i> Browse
+        </button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" id="requestsTabBtn" data-bs-toggle="tab" data-bs-target="#requestsPane" data-tab="requests" type="button" role="tab" aria-controls="requestsPane">
+          <i class="bi bi-inbox"></i> {% if is_admin_view %}Requests{% else %}My requests{% endif %}
+          <span class="badge rounded-pill text-bg-warning ms-1 d-none" id="requestsTabCount"></span>
+        </button>
+      </li>
+    </ul>
+
+    <div class="tab-content">
+      <div class="tab-pane fade" id="browsePane" role="tabpanel" aria-labelledby="browseTabBtn">
+        <div class="d-flex flex-wrap gap-2 align-items-center mb-2" id="browseToolbar">
+          <div class="input-group" style="max-width: 24rem;">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input type="search" class="form-control" id="browseSearch" placeholder="Name, publisher or title ID" autocomplete="off">
           </div>
-          <div class="d-flex align-items-center gap-2">
-            {% if current_user.is_admin or admin_account_created == false %}
-            <button class="btn btn-outline-light btn-sm text-nowrap" id="refreshRequestsBtn"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
-            {% endif %}
+
+          <div class="dropdown">
+            <button class="btn btn-outline-light dropdown-toggle" type="button" id="genreDropdownBtn" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">
+              <i class="bi bi-tags"></i> Genre <span class="badge text-bg-warning ms-1 d-none" id="genreSelectedCount"></span>
+            </button>
+            <div class="dropdown-menu p-2" aria-labelledby="genreDropdownBtn" style="min-width: 17rem;">
+              <div class="d-flex align-items-center justify-content-between gap-2 mb-2 px-1">
+                <div class="btn-group btn-group-sm" role="group" aria-label="Genre match">
+                  <input type="radio" class="btn-check" name="genreMode" id="genreModeAny" value="any" checked>
+                  <label class="btn btn-outline-light" for="genreModeAny" title="Games in any selected genre">Any</label>
+                  <input type="radio" class="btn-check" name="genreMode" id="genreModeAll" value="all">
+                  <label class="btn btn-outline-light" for="genreModeAll" title="Games in every selected genre">All</label>
+                </div>
+                <button type="button" class="btn btn-sm btn-link text-decoration-none" id="genreClearBtn">Clear</button>
+              </div>
+              <div class="req-genre-list" id="genreList"><div class="text-muted small px-1">Loading...</div></div>
+            </div>
           </div>
+
+          <select class="form-select" id="browseSort" aria-label="Sort">
+            <option value="name_asc">Name A–Z</option>
+            <option value="name_desc">Name Z–A</option>
+            <option value="release_desc">Newest</option>
+            <option value="release_asc">Oldest</option>
+            <option value="size_asc">Smallest</option>
+            <option value="size_desc">Largest</option>
+            <option value="publisher">Publisher</option>
+            <option value="shuffle">Shuffle</option>
+          </select>
+          <button class="btn btn-outline-light d-none" type="button" id="reshuffleBtn" title="Reshuffle"><i class="bi bi-shuffle"></i></button>
+
+          <select class="form-select" id="browseRegion" aria-label="Region">
+            <option value="us">US editions</option>
+            <option value="en">English regions</option>
+            <option value="all">All regions</option>
+          </select>
+
+          <div class="dropdown">
+            <button class="btn btn-outline-light dropdown-toggle" type="button" id="filtersDropdownBtn" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">
+              <i class="bi bi-funnel"></i> Filters <span class="badge text-bg-warning ms-1 d-none" id="filtersActiveCount"></span>
+            </button>
+            <div class="dropdown-menu dropdown-menu-end p-3" aria-labelledby="filtersDropdownBtn" style="min-width: 20rem;">
+              <div class="row g-2">
+                <div class="col-6">
+                  <label class="form-label small mb-1" for="fltPlayers">Players</label>
+                  <select class="form-select form-select-sm browse-filter" id="fltPlayers" data-key="players">
+                    <option value="">Any</option>
+                    <option value="2">2+</option>
+                    <option value="4">4+</option>
+                    <option value="8">8+</option>
+                  </select>
+                </div>
+                <div class="col-6">
+                  <label class="form-label small mb-1" for="fltRating">Age rating</label>
+                  <select class="form-select form-select-sm browse-filter" id="fltRating" data-key="rating">
+                    <option value="">Any</option>
+                    <option value="6">Up to 6 (E)</option>
+                    <option value="10">Up to 10 (E10+)</option>
+                    <option value="13">Up to 13 (T)</option>
+                    <option value="17">Up to 17 (M)</option>
+                  </select>
+                </div>
+                <div class="col-6">
+                  <label class="form-label small mb-1" for="fltYearFrom">Released from</label>
+                  <input type="number" class="form-control form-control-sm browse-filter" id="fltYearFrom" data-key="year_from" min="2017" max="2100" placeholder="2017">
+                </div>
+                <div class="col-6">
+                  <label class="form-label small mb-1" for="fltYearTo">to</label>
+                  <input type="number" class="form-control form-control-sm browse-filter" id="fltYearTo" data-key="year_to" min="2017" max="2100" placeholder="Now">
+                </div>
+                <div class="col-12">
+                  <label class="form-label small mb-1" for="fltPublisher">Publisher</label>
+                  <input type="text" class="form-control form-control-sm browse-filter" id="fltPublisher" data-key="publisher" placeholder="Contains..." autocomplete="off">
+                </div>
+                <div class="col-12">
+                  <label class="form-label small mb-1" for="fltMaxSize">Max size (GB)</label>
+                  <input type="number" class="form-control form-control-sm browse-filter" id="fltMaxSize" data-key="max_size_gb" min="0" step="0.5" placeholder="Any">
+                </div>
+                <div class="col-12 mt-2">
+                  <div class="form-check">
+                    <input class="form-check-input browse-filter" type="checkbox" id="fltEnglish" data-key="english">
+                    <label class="form-check-label" for="fltEnglish">English language</label>
+                  </div>
+                  <div class="form-check">
+                    <input class="form-check-input browse-filter" type="checkbox" id="fltHideOwned" data-key="hide_owned">
+                    <label class="form-check-label" for="fltHideOwned">Hide games in the library</label>
+                  </div>
+                  <div class="form-check">
+                    <input class="form-check-input browse-filter" type="checkbox" id="fltHideRequested" data-key="hide_requested">
+                    <label class="form-check-label" for="fltHideRequested">Hide requested games</label>
+                  </div>
+                  <div class="form-check">
+                    <input class="form-check-input browse-filter" type="checkbox" id="fltHideApps" data-key="hide_apps">
+                    <label class="form-check-label" for="fltHideApps">Hide apps (video, utilities)</label>
+                  </div>
+                  <div class="form-check">
+                    <input class="form-check-input browse-filter" type="checkbox" id="fltHideOnline" data-key="hide_online">
+                    <label class="form-check-label" for="fltHideOnline">Hide online-only games</label>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="ms-auto text-muted small text-nowrap" id="browseCount"></div>
         </div>
 
-        <div class="card bg-dark text-light mb-3">
-          <div class="card-body">
-            <div class="row g-3 mb-3">
-              <div class="col-12">
-                <div class="input-group">
-                  <input type="text" class="form-control" id="requestSearchBox" placeholder="Search by name or title id (e.g. Mario, 0100...)" autocomplete="off">
-                  <button class="btn btn-warning text-nowrap" id="submitRequestBtn" disabled>
-                    <i class="bi bi-send"></i> Submit request
-                  </button>
-                </div>
-                <div class="list-group mt-2" id="requestSearchResults"></div>
-              </div>
-              <div class="col-12">
-                <div class="border rounded p-3 h-100">
-                  <div class="fw-semibold mb-2">Selected</div>
-                  <div class="text-muted small text-truncate text-nowrap" id="selectedTitleText" title="None">None</div>
-                  <div class="form-text mt-2 mb-0">Choose a search result, then submit the request below.</div>
-                </div>
-              </div>
-            </div>
-            <div class="text-muted small border-top pt-3 mb-0" id="requestSubmitStatus"></div>
-
-            {% if current_user.is_admin or admin_account_created == false %}
-            <div class="border-top mt-3 pt-3">
-              <div class="d-flex flex-column flex-lg-row gap-2 align-items-lg-center">
-                <div class="flex-grow-1">
-                  <input type="text" class="form-control" id="adminSearchBox" placeholder="Filter by title id, name, user...">
-                </div>
-              </div>
-              <div class="table-responsive mt-3">
-                <table class="table table-dark table-sm align-middle mb-0">
-                  <thead>
-                    <tr>
-                      <th>Requested</th>
-                      <th>Title</th>
-                      <th>User</th>
-                      <th>Status</th>
-                      <th class="text-end">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="requestsTableBody"></tbody>
-                </table>
-              </div>
-              <div class="text-muted small mt-3" id="requestsStatus"></div>
-            </div>
-            {% else %}
-            <div class="border-top mt-3 pt-3">
-              <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
-                <div class="fw-semibold">My requests</div>
-                <button class="btn btn-outline-light btn-sm text-nowrap" id="refreshMyRequestsBtn"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
-              </div>
-              <div class="table-responsive mt-3">
-                <table class="table table-dark table-sm align-middle mb-0">
-                  <thead>
-                    <tr>
-                      <th>Requested</th>
-                      <th>Title</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody id="myRequestsTableBody"></tbody>
-                </table>
-              </div>
-              <div class="text-muted small mt-3" id="myRequestsStatus"></div>
-            </div>
-            {% endif %}
-          </div>
+        <div class="d-flex flex-wrap gap-1 align-items-center mb-3" id="browseChips"></div>
+        <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 row-cols-xxl-4 g-3" id="browseGrid"></div>
+        <div id="browseSentinel" style="height: 1px;"></div>
+        <div class="text-center my-3">
+          <div class="text-muted small mb-2" id="browseStatus"></div>
+          <button class="btn btn-outline-light d-none" type="button" id="browseMoreBtn">Load more</button>
         </div>
       </div>
+
+      <div class="tab-pane fade" id="requestsPane" role="tabpanel" aria-labelledby="requestsTabBtn">
+        <div class="d-flex flex-wrap gap-1 mb-2" id="requestBuckets"></div>
+        <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+          <div class="input-group" style="max-width: 22rem;">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input type="search" class="form-control" id="requestsSearch" placeholder="Title, ID{% if is_admin_view %} or user{% endif %}" autocomplete="off">
+          </div>
+          <select class="form-select w-auto" id="requestsSort" aria-label="Sort requests">
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+            <option value="name">Name</option>
+            <option value="last_searched">Last searched</option>
+          </select>
+          <button class="btn btn-outline-light btn-sm text-nowrap" type="button" id="refreshRequestsBtn"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
+        </div>
+        <div class="table-responsive">
+          <table class="table table-dark table-sm align-middle mb-0">
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Requested</th>
+                <th>Status</th>
+                {% if is_admin_view %}<th class="text-end">Actions</th>{% endif %}
+              </tr>
+            </thead>
+            <tbody id="requestsTableBody"></tbody>
+          </table>
+        </div>
+        <div class="d-flex align-items-center justify-content-between gap-2 mt-3 flex-wrap">
+          <div class="text-muted small" id="requestsStatus"></div>
+          <div class="btn-group btn-group-sm" role="group" aria-label="Pages">
+            <button class="btn btn-outline-light" type="button" id="requestsPrev"><i class="bi bi-chevron-left"></i></button>
+            <span class="btn btn-outline-light disabled" id="requestsPageLabel">1 / 1</span>
+            <button class="btn btn-outline-light" type="button" id="requestsNext"><i class="bi bi-chevron-right"></i></button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
-
-  <!-- Download Search Modal (admin) -->
-  {% if current_user.is_admin or admin_account_created == false %}
-  <div class="modal fade" id="requestTorrentSearchModal" tabindex="-1" aria-labelledby="requestTorrentSearchModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-xl modal-dialog-centered">
-      <div class="modal-content">
-        <div class="modal-header">
-          <h1 class="modal-title fs-5" id="requestTorrentSearchModalLabel">Download search results</h1>
-          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-        </div>
-        <div class="modal-body">
-          <div id="requestTorrentSearchStatus" class="text-muted mb-2"></div>
-          <div class="table-responsive">
-            <table class="table table-sm table-striped align-middle">
-              <thead>
-                <tr>
-                  <th scope="col">Title</th>
-                  <th scope="col">Indexer</th>
-                  {% if download_ui_visibility.show_protocol_column %}
-                  <th scope="col">Protocol</th>
-                  {% endif %}
-                  {% if download_ui_visibility.show_usenet_columns %}
-                  <th scope="col">Age</th>
-                  {% endif %}
-                  <th scope="col">Size</th>
-                  {% if download_ui_visibility.show_torrent_columns %}
-                  <th scope="col">Seeders</th>
-                  <th scope="col">Leechers</th>
-                  {% endif %}
-                  <th scope="col">Action</th>
-                </tr>
-              </thead>
-              <tbody id="requestTorrentSearchResults"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-  {% endif %}
+  <div class="toast-container position-fixed bottom-0 end-0 p-3" id="requestsToasts"></div>
 </div>
 
+<div class="modal fade" id="titleDetailModal" tabindex="-1" aria-labelledby="titleDetailName" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h1 class="modal-title fs-5" id="titleDetailName"></h1>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <img id="titleDetailBanner" class="w-100 rounded mb-3" style="aspect-ratio: 920 / 520; object-fit: cover;" alt="">
+        <div class="small text-muted mb-2" id="titleDetailFacts"></div>
+        <div class="d-flex flex-wrap gap-1 mb-3" id="titleDetailGenres"></div>
+        <div class="mb-3" id="titleDetailDescription" style="white-space: pre-line;"></div>
+        <div class="game-info-image-grid" id="titleDetailShots"></div>
+      </div>
+      <div class="modal-footer">
+        <span class="me-auto small text-muted" id="titleDetailId"></span>
+        <div class="req-action" id="titleDetailAction"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Download Search Modal (admin) -->
+{% if is_admin_view %}
+<div class="modal fade" id="requestTorrentSearchModal" tabindex="-1" aria-labelledby="requestTorrentSearchModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h1 class="modal-title fs-5" id="requestTorrentSearchModalLabel">Download search results</h1>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div id="requestTorrentSearchStatus" class="text-muted mb-2"></div>
+        <div class="table-responsive">
+          <table class="table table-sm table-striped align-middle">
+            <thead>
+              <tr>
+                <th scope="col">Title</th>
+                <th scope="col">Indexer</th>
+                {% if download_ui_visibility.show_protocol_column %}
+                <th scope="col">Protocol</th>
+                {% endif %}
+                {% if download_ui_visibility.show_usenet_columns %}
+                <th scope="col">Age</th>
+                {% endif %}
+                <th scope="col">Size</th>
+                {% if download_ui_visibility.show_torrent_columns %}
+                <th scope="col">Seeders</th>
+                <th scope="col">Leechers</th>
+                {% endif %}
+                <th scope="col">Action</th>
+              </tr>
+            </thead>
+            <tbody id="requestTorrentSearchResults"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+<script src="{{ url_for('static', filename='library-images.js', v=static_asset_version) if static_asset_version is defined else url_for('static', filename='library-images.js') }}"></script>
 <script>
-  const isAdmin = {{ 'true' if current_user.is_admin or admin_account_created == false else 'false' }};
+  const isAdmin = {{ 'true' if is_admin_view else 'false' }};
   const downloadUiVisibility = {{ download_ui_visibility|tojson }};
+  const BANNER_FALLBACK = '/static/placeholder-banner.svg';
+  const ICON_FALLBACK = '/static/placeholder-icon.svg';
 
   function escapeHtml(text) {
     const div = document.createElement('div');
@@ -158,6 +284,15 @@
       unitIndex += 1;
     }
     return `${size.toFixed(size >= 10 ? 0 : 1)} ${units[unitIndex]}`;
+  }
+
+  function formatAgo(seconds) {
+    if (!seconds) return '';
+    const diff = Math.max(0, Date.now() / 1000 - Number(seconds));
+    if (diff < 90) return 'just now';
+    if (diff < 3600) return `${Math.round(diff / 60)} min ago`;
+    if (diff < 172800) return `${Math.round(diff / 3600)} h ago`;
+    return `${Math.round(diff / 86400)} days ago`;
   }
 
   function getProtocolLabel(protocol) {
@@ -219,13 +354,17 @@
     return tr;
   }
 
-  let selectedTitle = null;
-  let adminRequests = [];
-  let myRequests = [];
+  async function readJson(resp) {
+    try {
+      return await resp.json();
+    } catch (e) {
+      return { success: false, message: `Request failed (HTTP ${resp.status}).` };
+    }
+  }
 
-  async function apiGet(url) {
-    const resp = await fetch(url, { credentials: 'same-origin' });
-    return await resp.json();
+  async function apiGet(url, options = {}) {
+    const resp = await fetch(url, { credentials: 'same-origin', signal: options.signal });
+    return await readJson(resp);
   }
 
   async function apiPost(url, payload) {
@@ -235,184 +374,643 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
     });
-    return await resp.json();
+    return await readJson(resp);
   }
 
-  async function fetchSearchResults(query) {
-    const data = await apiGet(`/api/titledb/search?q=${encodeURIComponent(query)}&limit=25`);
-    if (!data || data.success !== true) {
-      return [];
+  function showToast(message, variant = 'dark') {
+    const el = document.createElement('div');
+    el.className = `toast align-items-center text-bg-${variant} border-0`;
+    el.setAttribute('role', 'status');
+    el.innerHTML = '<div class="d-flex"><div class="toast-body"></div><button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button></div>';
+    el.querySelector('.toast-body').textContent = message;
+    document.getElementById('requestsToasts').appendChild(el);
+    el.addEventListener('hidden.bs.toast', () => el.remove());
+    new bootstrap.Toast(el, { delay: 5000 }).show();
+  }
+
+  function debounce(fn, wait) {
+    let timer = null;
+    return (...args) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), wait);
+    };
+  }
+
+  function bannerUrl(titleId) {
+    return `/api/shop/banner/${encodeURIComponent(titleId)}?size=web`;
+  }
+
+  function useFallbackOnError(img, fallback) {
+    img.addEventListener('error', () => {
+      if (img.dataset.triedFallback) return;
+      img.dataset.triedFallback = '1';
+      img.src = fallback;
+    });
+  }
+
+  // ---- Browse ----
+
+  const BROWSE_DEFAULTS = Object.freeze({
+    q: '', genres: [], genre_mode: 'any', sort: 'name_asc', seed: 0, region: 'us',
+    players: '', rating: '', year_from: '', year_to: '', publisher: '', max_size_gb: '',
+    english: false, hide_owned: true, hide_requested: false, hide_apps: true, hide_online: true,
+  });
+  const BROWSE_TEXT_KEYS = ['players', 'rating', 'year_from', 'year_to', 'publisher', 'max_size_gb'];
+  const BROWSE_FLAG_KEYS = ['english', 'hide_owned', 'hide_requested', 'hide_apps', 'hide_online'];
+  const SORT_VALUES = Array.from(document.querySelectorAll('#browseSort option')).map(option => option.value);
+
+  let browse = { ...BROWSE_DEFAULTS, genres: [] };
+  let browsePage = 0;
+  let browsePages = 1;
+  let browseTotal = 0;
+  let browseLoading = false;
+  let browseController = null;
+  let browseGeneration = 0;
+  let browseStarted = false;
+  let genreController = null;
+  let genreCounts = [];
+  let declinesOnline = true;
+  let detailItem = null;
+  const browseItems = new Map();
+
+  function newSeed() {
+    return Math.floor(Math.random() * 1000000000) + 1;
+  }
+
+  function browseParams() {
+    const params = new URLSearchParams();
+    if (browse.q) params.set('q', browse.q);
+    if (browse.genres.length) {
+      params.set('genre', browse.genres.join(','));
+      if (browse.genre_mode === 'all') params.set('genre_mode', 'all');
     }
-    const results = Array.isArray(data.results) ? data.results : [];
-    return results.filter(r => r && r.in_library !== true);
+    if (browse.sort !== 'name_asc') params.set('sort', browse.sort);
+    if (browse.sort === 'shuffle') params.set('seed', String(browse.seed));
+    if (browse.region !== 'us') params.set('region', browse.region);
+    BROWSE_TEXT_KEYS.forEach(key => {
+      const value = String(browse[key] ?? '').trim();
+      if (value) params.set(key, value);
+    });
+    BROWSE_FLAG_KEYS.forEach(key => {
+      if (browse[key] !== BROWSE_DEFAULTS[key]) params.set(key, browse[key] ? '1' : '0');
+    });
+    return params;
   }
 
-  function renderTitleSearchResults(boxId, results, onSelect) {
-    const box = document.getElementById(boxId);
-    box.innerHTML = '';
-    if (!results || !results.length) return;
-    results.forEach(item => {
-      const disabled = item.in_library === true;
-      const a = document.createElement('button');
-      a.type = 'button';
-      a.className = `list-group-item list-group-item-action ${disabled ? 'disabled' : ''}`;
-      a.innerHTML = `
-        <div class="d-flex justify-content-between align-items-start gap-2">
-          <div>
-            <div class="fw-semibold">${escapeHtml(item.name || 'Unrecognized')}</div>
-            <div class="text-muted small">${escapeHtml(item.id || '')} ${item.category ? `| ${escapeHtml(item.category)}` : ''}</div>
-          </div>
-          ${disabled ? '<span class="badge text-bg-secondary">In library</span>' : ''}
+  function readBrowseState(params) {
+    browse.q = params.get('q') || '';
+    browse.genres = (params.get('genre') || '').split(',').map(value => value.trim()).filter(Boolean);
+    browse.genre_mode = params.get('genre_mode') === 'all' ? 'all' : 'any';
+    browse.sort = SORT_VALUES.includes(params.get('sort')) ? params.get('sort') : 'name_asc';
+    browse.seed = Number(params.get('seed')) || 0;
+    if (browse.sort === 'shuffle' && !browse.seed) browse.seed = newSeed();
+    browse.region = ['us', 'en', 'all'].includes(params.get('region')) ? params.get('region') : 'us';
+    BROWSE_TEXT_KEYS.forEach(key => { browse[key] = params.get(key) || ''; });
+    BROWSE_FLAG_KEYS.forEach(key => {
+      browse[key] = params.has(key) ? params.get(key) === '1' : BROWSE_DEFAULTS[key];
+    });
+  }
+
+  function applyBrowseControls() {
+    document.getElementById('browseSearch').value = browse.q;
+    document.getElementById('browseSort').value = browse.sort;
+    document.getElementById('browseRegion').value = browse.region;
+    document.getElementById('reshuffleBtn').classList.toggle('d-none', browse.sort !== 'shuffle');
+    document.getElementById(browse.genre_mode === 'all' ? 'genreModeAll' : 'genreModeAny').checked = true;
+    document.querySelectorAll('.browse-filter').forEach(input => {
+      const key = input.dataset.key;
+      if (input.type === 'checkbox') input.checked = !!browse[key];
+      else input.value = browse[key] ?? '';
+    });
+  }
+
+  function browseChips() {
+    const chips = [];
+    if (browse.q) chips.push({ key: 'q', label: `"${browse.q}"` });
+    browse.genres.forEach(genre => chips.push({ key: 'genre', value: genre, label: genre, genre: true }));
+    if (browse.region !== 'us') chips.push({ key: 'region', label: browse.region === 'en' ? 'English regions' : 'All regions' });
+    if (browse.players) chips.push({ key: 'players', label: `${browse.players}+ players`, filter: true });
+    if (browse.rating) chips.push({ key: 'rating', label: `Ages up to ${browse.rating}`, filter: true });
+    if (browse.year_from || browse.year_to) chips.push({ key: 'years', label: `Released ${browse.year_from || '...'}–${browse.year_to || 'now'}`, filter: true });
+    if (browse.publisher) chips.push({ key: 'publisher', label: `Publisher: ${browse.publisher}`, filter: true });
+    if (browse.max_size_gb) chips.push({ key: 'max_size_gb', label: `Up to ${browse.max_size_gb} GB`, filter: true });
+    if (browse.english) chips.push({ key: 'english', label: 'English', filter: true });
+    if (!browse.hide_owned) chips.push({ key: 'hide_owned', label: 'Showing owned', filter: true });
+    if (browse.hide_requested) chips.push({ key: 'hide_requested', label: 'Hiding requested', filter: true });
+    if (!browse.hide_apps) chips.push({ key: 'hide_apps', label: 'Showing apps', filter: true });
+    if (!browse.hide_online) chips.push({ key: 'hide_online', label: 'Showing online-only', filter: true });
+    return chips;
+  }
+
+  function renderBrowseChips() {
+    const chips = browseChips();
+    const container = document.getElementById('browseChips');
+    container.innerHTML = chips.map(chip => `
+      <span class="badge rounded-pill text-bg-dark border fw-normal d-inline-flex align-items-center gap-2 req-chip">
+        ${chip.genre && browse.genre_mode === 'all' ? '<i class="bi bi-plus-lg"></i>' : ''}${escapeHtml(chip.label)}
+        <button type="button" class="btn-close btn-close-white browse-chip-remove" data-key="${escapeHtml(chip.key)}" data-value="${escapeHtml(chip.value || '')}" aria-label="Remove"></button>
+      </span>`).join('') + (chips.length ? '<button type="button" class="btn btn-sm btn-link text-decoration-none" id="browseClearAll">Clear all</button>' : '');
+    const filterCount = chips.filter(chip => chip.filter).length;
+    const filterBadge = document.getElementById('filtersActiveCount');
+    filterBadge.textContent = String(filterCount);
+    filterBadge.classList.toggle('d-none', !filterCount);
+    const genreBadge = document.getElementById('genreSelectedCount');
+    genreBadge.textContent = String(browse.genres.length);
+    genreBadge.classList.toggle('d-none', !browse.genres.length);
+  }
+
+  function renderGenreList() {
+    const list = document.getElementById('genreList');
+    const counts = new Map(genreCounts.map(entry => [entry.genre, entry.count]));
+    const names = genreCounts.map(entry => entry.genre);
+    browse.genres.forEach(genre => { if (!counts.has(genre)) names.push(genre); });
+    if (!names.length) {
+      list.innerHTML = '<div class="text-muted small px-1">No genres for these filters.</div>';
+      return;
+    }
+    list.innerHTML = names.map(genre => `
+      <label class="dropdown-item d-flex align-items-center gap-2 rounded px-2 py-1">
+        <input class="form-check-input m-0 genre-option" type="checkbox" value="${escapeHtml(genre)}" ${browse.genres.includes(genre) ? 'checked' : ''}>
+        <span class="flex-grow-1">${escapeHtml(genre)}</span>
+        <span class="badge text-bg-secondary fw-normal">${(counts.get(genre) || 0).toLocaleString()}</span>
+      </label>`).join('');
+  }
+
+  async function loadGenreCounts() {
+    if (genreController) genreController.abort();
+    const controller = new AbortController();
+    genreController = controller;
+    let data;
+    try {
+      data = await apiGet(`/api/requests/catalog/genres?${browseParams()}`, { signal: controller.signal });
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      data = null;
+    }
+    if (genreController !== controller) return;
+    genreCounts = (data && data.success === true && Array.isArray(data.genres)) ? data.genres : [];
+    renderGenreList();
+  }
+
+  function ratingLabel(rating) {
+    const value = Number(rating || 0);
+    return value ? `${value}+` : '';
+  }
+
+  function requestButtonState(item) {
+    const request = item.request || null;
+    const status = request ? String(request.status || 'open') : '';
+    if (item.in_library) return { label: 'In library', icon: 'bi-check2-all', cls: 'btn-outline-success', disabled: true };
+    if (item.downloading) return { label: 'Downloading', icon: 'bi-cloud-arrow-down', cls: 'btn-outline-info', disabled: true };
+    if (status === 'open') {
+      if (request.approved) return { label: 'Requested', icon: 'bi-check2', cls: 'btn-success', disabled: true };
+      if (isAdmin) return { label: 'Approve', icon: 'bi-check2-circle', cls: 'btn-outline-success', title: 'Approve for automatic download' };
+      return { label: 'Awaiting approval', icon: 'bi-hourglass-split', cls: 'btn-outline-secondary', disabled: true };
+    }
+    if (item.online_only && declinesOnline) {
+      return { label: 'Online-only', icon: 'bi-wifi-off', cls: 'btn-outline-secondary', disabled: true, title: 'Live-service games are declined (Settings > Downloads).' };
+    }
+    if (status === 'denied' && !isAdmin) return { label: 'Declined', icon: 'bi-x-octagon', cls: 'btn-outline-secondary', disabled: true };
+    if (status === 'closed' || status === 'denied') return { label: 'Request again', icon: 'bi-arrow-repeat', cls: 'btn-outline-warning' };
+    return { label: 'Request', icon: 'bi-plus-lg', cls: 'btn-warning' };
+  }
+
+  function buildRequestButton(item, extraClass = '') {
+    const state = requestButtonState(item);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `btn btn-sm ${state.cls} browse-request-btn ${extraClass}`.trim();
+    button.dataset.titleId = item.title_id;
+    button.disabled = !!state.disabled;
+    if (state.title) button.title = state.title;
+    button.innerHTML = `<i class="bi ${state.icon}"></i> ${escapeHtml(state.label)}`;
+    return button;
+  }
+
+  function refreshRequestButtons(titleId) {
+    const item = browseItems.get(titleId) || (detailItem && detailItem.title_id === titleId ? detailItem : null);
+    if (!item) return;
+    document.querySelectorAll('.req-action').forEach(container => {
+      if (container.dataset.titleId !== titleId) return;
+      container.innerHTML = '';
+      container.appendChild(buildRequestButton(item, container.dataset.full ? 'w-100' : ''));
+    });
+  }
+
+  function setBrowseRequestState(titleId, request) {
+    const item = browseItems.get(titleId) || (detailItem && detailItem.title_id === titleId ? detailItem : null);
+    if (!item) return;
+    item.request = request;
+    refreshRequestButtons(titleId);
+  }
+
+  function buildBrowseCard(item) {
+    const col = document.createElement('div');
+    col.className = 'col';
+    const metaLine = [item.publisher, item.year].filter(Boolean).join(' · ');
+    const facts = [];
+    if (item.size) facts.push(`<span title="Size"><i class="bi bi-hdd"></i> ${escapeHtml(formatBytes(item.size))}</span>`);
+    if (item.players) facts.push(`<span title="Players"><i class="bi bi-people"></i> ${escapeHtml(String(item.players))}</span>`);
+    if (item.rating) facts.push(`<span title="Age rating"><i class="bi bi-person-badge"></i> ${escapeHtml(ratingLabel(item.rating))}</span>`);
+    if (item.region && item.region !== 'US') facts.push(`<span title="Region"><i class="bi bi-globe2"></i> ${escapeHtml(item.region)}</span>`);
+    if (item.online_only) facts.push('<span class="text-warning" title="Online-only (live-service) game"><i class="bi bi-wifi"></i> Online</span>');
+    const genres = (item.genres || []).slice(0, 3).map(genre => (
+      `<span class="badge rounded-pill text-bg-secondary fw-normal req-genre" data-genre="${escapeHtml(genre)}" title="Filter by ${escapeHtml(genre)}">${escapeHtml(genre)}</span>`
+    )).join('');
+    col.innerHTML = `
+      <div class="card text-bg-dark game-card req-card h-100">
+        <img class="req-banner card-img-top" alt="" loading="lazy" decoding="async" data-open-detail="${escapeHtml(item.title_id)}">
+        <div class="card-body d-flex flex-column gap-1 p-2">
+          <div class="req-name" data-open-detail="${escapeHtml(item.title_id)}" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
+          <div class="req-meta text-truncate">${escapeHtml(metaLine)}</div>
+          <div class="d-flex flex-wrap gap-1">${genres}</div>
+          <div class="req-meta mt-auto d-flex flex-wrap gap-2 pt-1">${facts.join('')}</div>
+          <div class="req-action pt-1" data-title-id="${escapeHtml(item.title_id)}" data-full="1"></div>
         </div>
-      `;
-      a.addEventListener('click', () => {
-        if (disabled) return;
-        onSelect(item);
-        box.innerHTML = '';
-      });
-      box.appendChild(a);
-    });
+      </div>`;
+    const img = col.querySelector('img');
+    img.src = BANNER_FALLBACK;
+    img.dataset.librarySrc = bannerUrl(item.title_id);
+    useFallbackOnError(img, BANNER_FALLBACK);
+    col.querySelector('.req-action').appendChild(buildRequestButton(item, 'w-100'));
+    return col;
   }
 
-  let searchTimer = null;
-  async function handleUserSearchInput() {
-    const q = (document.getElementById('requestSearchBox').value || '').trim();
-    if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(async () => {
-      if (!q) {
-        renderTitleSearchResults('requestSearchResults', [], () => {});
-        return;
-      }
-      const results = await fetchSearchResults(q);
-      renderTitleSearchResults('requestSearchResults', results, item => {
-        selectedTitle = item;
-        const selectedText = `${item.name || 'Unrecognized'} (${item.id})`;
-        const selectedTitleText = document.getElementById('selectedTitleText');
-        selectedTitleText.textContent = selectedText;
-        selectedTitleText.title = selectedText;
-        document.getElementById('submitRequestBtn').disabled = false;
-        document.getElementById('requestSubmitStatus').textContent = '';
-        document.getElementById('requestSearchBox').value = `${item.name || ''}`.trim();
-      });
-    }, 250);
+  function updateBrowseFooter() {
+    const status = document.getElementById('browseStatus');
+    const more = document.getElementById('browseMoreBtn');
+    document.getElementById('browseCount').textContent = `${browseTotal.toLocaleString()} ${browseTotal === 1 ? 'game' : 'games'}`;
+    const hasMore = browsePage < browsePages;
+    more.classList.toggle('d-none', !hasMore);
+    more.disabled = browseLoading;
+    if (browseLoading) status.textContent = 'Loading...';
+    else if (!browseTotal) status.textContent = 'No games match these filters.';
+    else if (!hasMore) status.textContent = 'End of results.';
+    else status.textContent = '';
   }
 
-  async function submitRequest() {
-    const status = document.getElementById('requestSubmitStatus');
-    if (!selectedTitle) return;
-    status.textContent = 'Submitting...';
-    const data = await apiPost('/api/requests', {
-      title_id: selectedTitle.id,
-      title_name: selectedTitle.name,
-    });
-    if (data && data.success) {
-      status.textContent = data.message || 'Request created.';
-      document.getElementById('submitRequestBtn').disabled = true;
-      selectedTitle = null;
-      const selectedTitleText = document.getElementById('selectedTitleText');
-      selectedTitleText.textContent = 'None';
-      selectedTitleText.title = 'None';
-    } else {
-      status.textContent = (data && data.message) ? data.message : 'Request failed.';
+  async function loadBrowsePage(reset = false) {
+    if (!reset && (browseLoading || browsePage >= browsePages)) return;
+    if (reset && browseController) browseController.abort();
+    if (reset) browseGeneration += 1;
+    const generation = browseGeneration;
+    const page = reset ? 1 : browsePage + 1;
+    const controller = new AbortController();
+    browseController = controller;
+    browseLoading = true;
+    const grid = document.getElementById('browseGrid');
+    if (reset) grid.classList.add('opacity-50');
+    updateBrowseFooter();
+
+    const params = browseParams();
+    params.set('page', String(page));
+    let data;
+    try {
+      data = await apiGet(`/api/requests/catalog?${params}`, { signal: controller.signal });
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      data = { success: false, message: 'Failed to load the catalog.' };
     }
+    if (generation !== browseGeneration) return;
+    browseLoading = false;
+    grid.classList.remove('opacity-50');
+    if (!data || data.success !== true) {
+      if (reset) {
+        grid.innerHTML = '';
+        browseItems.clear();
+        browseTotal = 0;
+        browsePage = 0;
+        browsePages = 0;
+      }
+      updateBrowseFooter();
+      document.getElementById('browseStatus').textContent = (data && data.message) || 'Failed to load the catalog.';
+      return;
+    }
+    if (reset) {
+      if (window.libraryImages) window.libraryImages.reset();
+      grid.innerHTML = '';
+      browseItems.clear();
+    }
+    declinesOnline = data.declines_online !== false;
+    browsePage = Number(data.page) || page;
+    browsePages = Number(data.pages) || 0;
+    browseTotal = Number(data.total) || 0;
+    const fragment = document.createDocumentFragment();
+    (data.items || []).forEach(item => {
+      if (!item || !item.title_id || browseItems.has(item.title_id)) return;
+      browseItems.set(item.title_id, item);
+      fragment.appendChild(buildBrowseCard(item));
+    });
+    grid.appendChild(fragment);
+    if (window.libraryImages) window.libraryImages.observe(grid);
+    else grid.querySelectorAll('img[data-library-src]').forEach(img => { img.src = img.dataset.librarySrc; });
+    updateBrowseFooter();
+    requestAnimationFrame(maybeLoadMore);
   }
 
-  function renderAdminRequestsTable() {
-    const tbody = document.getElementById('requestsTableBody');
-    const filter = (document.getElementById('adminSearchBox').value || '').toLowerCase().trim();
-    tbody.innerHTML = '';
+  function maybeLoadMore() {
+    if (activeTab !== 'browse' || browseLoading || browsePage >= browsePages) return;
+    const rect = document.getElementById('browseSentinel').getBoundingClientRect();
+    if (rect.top < window.innerHeight + 600) loadBrowsePage();
+  }
 
-    const rows = (adminRequests || []).filter(r => {
-      if (!filter) return true;
-      const u = r.user && r.user.user ? r.user.user : '';
-      const hay = `${r.title_id || ''} ${r.title_name || ''} ${u} ${r.status || ''}`.toLowerCase();
-      return hay.includes(filter);
+  function reloadBrowse(options = {}) {
+    browseStarted = true;
+    renderBrowseChips();
+    syncUrl();
+    loadBrowsePage(true);
+    if (options.genres !== false) loadGenreCounts();
+    else renderGenreList();
+  }
+
+  function clearBrowseChip(key, value) {
+    if (key === 'genre') {
+      browse.genres = browse.genres.filter(genre => genre !== value);
+    } else if (key === 'years') {
+      browse.year_from = '';
+      browse.year_to = '';
+    } else if (key in BROWSE_DEFAULTS) {
+      browse[key] = BROWSE_DEFAULTS[key];
+    }
+    applyBrowseControls();
+    reloadBrowse({ genres: key !== 'genre' });
+  }
+
+  async function requestTitle(titleId) {
+    const item = browseItems.get(titleId) || (detailItem && detailItem.title_id === titleId ? detailItem : null);
+    if (!item) return;
+    document.querySelectorAll(`.browse-request-btn[data-title-id="${CSS.escape(titleId)}"]`).forEach(button => { button.disabled = true; });
+    let data;
+    try {
+      data = await apiPost('/api/requests', { title_id: item.title_id, title_name: item.name });
+    } catch (e) {
+      data = null;
+    }
+    if (data && data.success) {
+      const approved = data.approved === true || (data.approved == null && isAdmin);
+      item.request = { id: data.request_id, status: 'open', approved };
+      requestsDirty = true;
+      showToast(`${item.name}: ${data.message || 'Requested.'}`, 'success');
+    } else {
+      showToast(`${item.name}: ${(data && data.message) || 'Request failed.'}`, 'danger');
+    }
+    refreshRequestButtons(titleId);
+  }
+
+  async function openDetail(titleId) {
+    const item = browseItems.get(titleId);
+    if (!item) return;
+    detailItem = item;
+    document.getElementById('titleDetailName').textContent = item.name || item.title_id;
+    const banner = document.getElementById('titleDetailBanner');
+    delete banner.dataset.triedFallback;
+    banner.src = bannerUrl(item.title_id);
+    const facts = [
+      item.publisher,
+      item.release_date ? `Released ${item.release_date}` : '',
+      item.region ? `Region ${item.region}` : '',
+      item.size ? formatBytes(item.size) : '',
+      item.players ? `Up to ${item.players} ${item.players === 1 ? 'player' : 'players'}` : '',
+      item.rating ? `Ages ${ratingLabel(item.rating)}` : '',
+      (item.languages || []).length ? `Languages: ${(item.languages || []).join(', ').toUpperCase()}` : '',
+    ].filter(Boolean);
+    document.getElementById('titleDetailFacts').textContent = facts.join(' · ');
+    document.getElementById('titleDetailGenres').innerHTML = (item.genres || []).map(genre => (
+      `<span class="badge rounded-pill text-bg-secondary fw-normal">${escapeHtml(genre)}</span>`
+    )).join('');
+    document.getElementById('titleDetailId').textContent = item.title_id;
+    const action = document.getElementById('titleDetailAction');
+    action.dataset.titleId = item.title_id;
+    action.innerHTML = '';
+    action.appendChild(buildRequestButton(item));
+    const description = document.getElementById('titleDetailDescription');
+    const shots = document.getElementById('titleDetailShots');
+    description.textContent = 'Loading...';
+    description.classList.add('text-muted');
+    shots.innerHTML = '';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('titleDetailModal')).show();
+
+    let info;
+    try {
+      info = await apiGet(`/api/title-info/${encodeURIComponent(item.title_id)}`);
+    } catch (e) {
+      info = null;
+    }
+    if (detailItem !== item) return;
+    const text = info && info.success === true ? String(info.description || '').trim() : '';
+    description.textContent = text || 'No description in TitleDB.';
+    description.classList.toggle('text-muted', !text);
+    const urls = info && Array.isArray(info.screenshots) ? info.screenshots : [];
+    urls.slice(0, 8).forEach(url => {
+      const link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      const img = document.createElement('img');
+      img.className = 'game-info-image';
+      img.loading = 'lazy';
+      img.alt = '';
+      img.src = url;
+      img.addEventListener('error', () => link.remove());
+      link.appendChild(img);
+      shots.appendChild(link);
     });
+  }
 
-    rows.forEach(r => {
+  // ---- Requests ----
+
+  const BUCKETS = ['all', 'awaiting', 'searching', 'downloading', 'fulfilled', 'declined'];
+  const BUCKET_LABELS = {
+    all: 'All', awaiting: 'Awaiting approval', searching: 'Searching',
+    downloading: 'Downloading', fulfilled: 'Fulfilled', declined: 'Declined',
+  };
+  const BUCKET_BADGES = {
+    awaiting: 'text-bg-secondary', searching: 'text-bg-warning', downloading: 'text-bg-info',
+    fulfilled: 'text-bg-success', declined: 'text-bg-dark border',
+  };
+  const REQUEST_SORTS = ['newest', 'oldest', 'name', 'last_searched'];
+  const REQUEST_PAGE_SIZE = 50;
+
+  let req = { status: 'all', q: '', sort: 'newest', page: 1 };
+  let requestsLoaded = false;
+  let requestsDirty = false;
+  let requestsController = null;
+  let requestsGeneration = 0;
+  let requestsPages = 1;
+  const requestRows = new Map();
+
+  function readRequestState(params) {
+    req.status = BUCKETS.includes(params.get('rstatus')) ? params.get('rstatus') : 'all';
+    req.q = params.get('rq') || '';
+    req.sort = REQUEST_SORTS.includes(params.get('rsort')) ? params.get('rsort') : 'newest';
+    req.page = Math.max(1, Number(params.get('rpage')) || 1);
+  }
+
+  function pipelineLine(row) {
+    const pipeline = row.pipeline || {};
+    if (row.bucket === 'fulfilled') return { text: 'In library', tone: 'text-success' };
+    if (row.bucket === 'declined') {
+      return { text: row.declined_reason === 'online-only' ? 'Declined: online-only game' : 'Declined by an admin', tone: 'text-muted' };
+    }
+    if (row.bucket === 'downloading') {
+      const download = pipeline.downloading || {};
+      const state = String(download.state || '');
+      let text = `Downloading${download.release ? `: ${download.release}` : ''}`;
+      if (state === 'stuck') text += ` (stuck: ${download.reason || 'waiting for action'})`;
+      else if (state && state !== 'downloading') text += ` (${state})`;
+      if (download.queued_at) text += ` · queued ${formatAgo(download.queued_at)}`;
+      return { text, tone: state === 'stuck' ? 'text-warning' : 'text-info' };
+    }
+    const search = pipeline.last_search;
+    let text;
+    if (search && search.at) {
+      const misses = Number(search.misses || 0);
+      text = `Searched ${formatAgo(search.at)}${misses ? ` (${misses} ${misses === 1 ? 'miss' : 'misses'})` : ''}: ${search.message || 'no result'}`;
+    } else {
+      text = row.bucket === 'awaiting' ? 'Waiting for an admin to approve.' : 'Not searched yet; the next download run picks it up.';
+    }
+    const remembered = [];
+    if (pipeline.rejected) remembered.push(`${pipeline.rejected} rejected`);
+    if (pipeline.failed) remembered.push(`${pipeline.failed} failed`);
+    if (remembered.length) text += ` · ${remembered.join(', ')} release(s) remembered`;
+    return { text, tone: 'text-muted' };
+  }
+
+  function requestActions(row) {
+    const id = escapeHtml(String(row.id || ''));
+    const titleId = escapeHtml(row.title_id || '');
+    const titleName = escapeHtml(row.title_name || '');
+    const pipeline = row.pipeline || {};
+    const isOpen = (row.status || 'open') === 'open';
+    const remembered = Number(pipeline.rejected || 0) + Number(pipeline.failed || 0);
+    const buttons = [];
+    if (row.bucket === 'awaiting') {
+      buttons.push(`<button class="btn btn-outline-success approve-request-btn" data-title-id="${titleId}" data-title-name="${titleName}" title="Approve for automatic download"><i class="bi bi-check2-circle"></i> Approve</button>`);
+    }
+    if (row.bucket === 'declined') {
+      buttons.push(`<button class="btn btn-outline-warning approve-request-btn" data-title-id="${titleId}" data-title-name="${titleName}" title="Reopen and approve"><i class="bi bi-arrow-repeat"></i> Reopen</button>`);
+    }
+    if (isOpen && row.bucket !== 'downloading') {
+      buttons.push(`<button class="btn btn-outline-light search-now-btn" data-request-id="${id}" title="Search Prowlarr for this request now"><i class="bi bi-lightning-charge"></i> Search now</button>`);
+    }
+    if (isOpen && (remembered || pipeline.last_search)) {
+      buttons.push(`<button class="btn btn-outline-light retry-request-btn" data-request-id="${id}" title="Forget ${remembered} remembered release(s) and reset the search backoff"><i class="bi bi-arrow-counterclockwise"></i>${remembered ? ` ${remembered}` : ''}</button>`);
+    }
+    buttons.push(`<button class="btn btn-outline-light search-request-btn" data-title-id="${titleId}" data-title-name="${titleName}" title="Browse Prowlarr results"><i class="bi bi-search"></i></button>`);
+    if (isOpen) {
+      buttons.push(`<button class="btn btn-outline-secondary deny-request-btn" data-request-id="${id}" title="Deny request"><i class="bi bi-x-octagon"></i></button>`);
+    }
+    buttons.push(`<button class="btn btn-outline-danger delete-request-btn" data-request-id="${id}" title="Delete request"><i class="bi bi-trash"></i></button>`);
+    return `<div class="btn-group btn-group-sm" role="group">${buttons.join('')}</div>`;
+  }
+
+  function renderRequestRows(rows) {
+    const tbody = document.getElementById('requestsTableBody');
+    tbody.innerHTML = '';
+    requestRows.clear();
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="${isAdmin ? 4 : 3}" class="text-muted small py-3">No requests here.</td></tr>`;
+      return;
+    }
+    rows.forEach(row => {
+      requestRows.set(String(row.id), row);
       const tr = document.createElement('tr');
-      const when = r.created_at ? new Date(r.created_at * 1000).toLocaleString() : '-';
-      const userText = r.user && r.user.user ? r.user.user : '-';
-      const requesterCount = Number(r.requester_count || 0);
+      const when = row.created_at ? new Date(row.created_at * 1000).toLocaleString() : '-';
+      const userText = row.user && row.user.user ? row.user.user : '-';
+      const requesterCount = Number(row.requester_count || 0);
       const userLabel = requesterCount > 1 ? `${userText} (+${requesterCount - 1})` : userText;
+      const line = pipelineLine(row);
       tr.innerHTML = `
-        <td class="small text-muted">${escapeHtml(when)}</td>
         <td>
-          <div class="fw-semibold">${escapeHtml(r.title_name || 'Unrecognized')}</div>
-          <div class="text-muted small">${escapeHtml(r.title_id || '')}</div>
-        </td>
-        <td>${escapeHtml(userLabel)}</td>
-        <td><span class="badge text-bg-secondary">${escapeHtml(r.status || 'open')}</span></td>
-        <td class="text-end">
-          <div class="btn-group btn-group-sm" role="group">
-            <button class="btn btn-warning search-request-btn" data-title-id="${escapeHtml(r.title_id || '')}" data-title-name="${escapeHtml(r.title_name || '')}">
-              <i class="bi bi-search"></i> Search downloads
-            </button>
-            <button class="btn btn-outline-danger delete-request-btn" data-request-id="${escapeHtml(String(r.id || ''))}" title="Delete request">
-              <i class="bi bi-trash"></i>
-            </button>
-            <button class="btn btn-outline-secondary deny-request-btn" data-request-id="${escapeHtml(String(r.id || ''))}" title="Deny request">
-              <i class="bi bi-x-octagon"></i>
-            </button>
+          <div class="d-flex align-items-center gap-2">
+            <img class="req-icon" alt="" loading="lazy">
+            <div>
+              <div class="fw-semibold">${escapeHtml(row.title_name || 'Unrecognized')}</div>
+              <div class="text-muted small">${escapeHtml(row.title_id || '')}</div>
+            </div>
           </div>
         </td>
-      `;
-      tbody.appendChild(tr);
-    });
-  }
-
-  function renderMyRequestsTable() {
-    const tbody = document.getElementById('myRequestsTableBody');
-    const status = document.getElementById('myRequestsStatus');
-    if (!tbody || !status) return;
-    tbody.innerHTML = '';
-    (myRequests || []).forEach(r => {
-      const tr = document.createElement('tr');
-      const when = r.created_at ? new Date(r.created_at * 1000).toLocaleString() : '-';
-      tr.innerHTML = `
-        <td class="small text-muted">${escapeHtml(when)}</td>
-        <td>
-          <div class="fw-semibold">${escapeHtml(r.title_name || 'Unrecognized')}</div>
-          <div class="text-muted small">${escapeHtml(r.title_id || '')}</div>
+        <td class="small">
+          ${isAdmin ? `<div>${escapeHtml(userLabel)}</div>` : ''}
+          <div class="text-muted">${escapeHtml(when)}</div>
         </td>
-        <td><span class="badge text-bg-secondary">${escapeHtml(r.user_status || r.status || 'open')}</span></td>
+        <td>
+          <span class="badge ${BUCKET_BADGES[row.bucket] || 'text-bg-secondary'}">${escapeHtml(BUCKET_LABELS[row.bucket] || row.status || 'open')}</span>
+          <div class="req-status-line ${line.tone} mt-1">${escapeHtml(line.text)}</div>
+        </td>
+        ${isAdmin ? `<td class="text-end text-nowrap">${requestActions(row)}</td>` : ''}
       `;
+      const img = tr.querySelector('img');
+      useFallbackOnError(img, ICON_FALLBACK);
+      img.src = row.title_id ? `/api/shop/icon/${encodeURIComponent(row.title_id)}` : ICON_FALLBACK;
       tbody.appendChild(tr);
     });
-    status.textContent = `Showing ${myRequests.length} request(s).`;
   }
 
-  async function refreshAdminRequests() {
+  function renderBuckets(counts) {
+    document.getElementById('requestBuckets').innerHTML = BUCKETS.map(bucket => `
+      <button type="button" class="btn btn-sm ${req.status === bucket ? 'btn-light' : 'btn-outline-light'} request-bucket-btn" data-bucket="${bucket}">
+        ${escapeHtml(BUCKET_LABELS[bucket])}
+        <span class="badge ${req.status === bucket ? 'text-bg-dark' : 'text-bg-secondary'} ms-1">${Number(counts[bucket] || 0).toLocaleString()}</span>
+      </button>`).join('');
+    const openCount = Number(counts.awaiting || 0) + Number(counts.searching || 0) + Number(counts.downloading || 0);
+    const tabBadge = document.getElementById('requestsTabCount');
+    tabBadge.textContent = openCount.toLocaleString();
+    tabBadge.classList.toggle('d-none', !openCount || !!req.q);
+  }
+
+  async function loadRequests() {
+    if (requestsController) requestsController.abort();
+    const controller = new AbortController();
+    requestsController = controller;
+    const generation = ++requestsGeneration;
     const status = document.getElementById('requestsStatus');
     status.textContent = 'Loading...';
-    const data = await apiGet('/api/requests?all=1');
-    if (!data || data.success !== true) {
-      status.textContent = (data && data.message) ? data.message : 'Failed to load.';
-      return;
-    }
-    adminRequests = data.requests || [];
-    renderAdminRequestsTable();
-    status.textContent = `Showing ${adminRequests.length} request(s).`;
-
-    // Mark currently-open requests as seen for this admin.
+    const params = new URLSearchParams();
+    if (isAdmin) params.set('all', '1');
+    params.set('page', String(req.page));
+    params.set('page_size', String(REQUEST_PAGE_SIZE));
+    params.set('status', req.status);
+    params.set('sort', req.sort);
+    if (req.q) params.set('q', req.q);
+    let data;
     try {
-      await apiPost('/api/requests/mark-seen', {});
+      data = await apiGet(`/api/requests?${params}`, { signal: controller.signal });
     } catch (e) {
-      // ignore
+      if (e.name === 'AbortError') return;
+      data = null;
     }
-  }
-
-  async function refreshMyRequests() {
-    const status = document.getElementById('myRequestsStatus');
-    if (!status) return;
-    status.textContent = 'Loading...';
-    const data = await apiGet('/api/requests');
+    if (generation !== requestsGeneration) return;
     if (!data || data.success !== true) {
-      status.textContent = (data && data.message) ? data.message : 'Failed to load.';
+      status.textContent = (data && data.message) || 'Failed to load requests.';
       return;
     }
-    myRequests = data.requests || [];
-    renderMyRequestsTable();
+    const total = Number(data.total || 0);
+    requestsPages = Math.max(1, Math.ceil(total / (Number(data.page_size) || REQUEST_PAGE_SIZE)));
+    if (req.page > requestsPages) {
+      req.page = requestsPages;
+      syncUrl();
+      return loadRequests();
+    }
+    requestsLoaded = true;
+    requestsDirty = false;
+    renderBuckets(data.counts || {});
+    renderRequestRows(Array.isArray(data.requests) ? data.requests : []);
+    const start = total ? (req.page - 1) * REQUEST_PAGE_SIZE + 1 : 0;
+    const end = Math.min(total, req.page * REQUEST_PAGE_SIZE);
+    status.textContent = total ? `Showing ${start}–${end} of ${total.toLocaleString()}.` : '';
+    document.getElementById('requestsPageLabel').textContent = `${req.page} / ${requestsPages}`;
+    document.getElementById('requestsPrev').disabled = req.page <= 1;
+    document.getElementById('requestsNext').disabled = req.page >= requestsPages;
+
+    if (isAdmin) {
+      // Mark currently-open requests as seen for this admin.
+      try {
+        await apiPost('/api/requests/mark-seen', {});
+      } catch (e) {
+        // ignore
+      }
+    }
   }
 
   async function searchDownloadsForRequest(titleId, titleName) {
@@ -421,10 +1019,8 @@
     const bodyEl = document.getElementById('requestTorrentSearchResults');
     bodyEl.innerHTML = '';
     statusEl.textContent = 'Searching Prowlarr...';
-    const modal = new bootstrap.Modal(modalEl);
-    modal.show();
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
 
-    // API to be added (next step)
     const data = await apiGet(`/api/requests/search?title_id=${encodeURIComponent(titleId)}&title_name=${encodeURIComponent(titleName || '')}`);
     if (!data || data.success !== true) {
       statusEl.textContent = (data && data.message) ? data.message : 'Search failed.';
@@ -441,55 +1037,290 @@
     });
   }
 
-  document.addEventListener('click', async (e) => {
-    if (!isAdmin) return;
-    const btn = e.target.closest('.search-request-btn');
-    if (!btn) return;
-    const titleId = btn.getAttribute('data-title-id');
-    const titleName = btn.getAttribute('data-title-name');
-    if (!titleId) return;
-    await searchDownloadsForRequest(titleId, titleName);
-  });
-
-  document.addEventListener('click', async (e) => {
-    if (!isAdmin) return;
-    const btn = e.target.closest('.deny-request-btn');
-    if (!btn) return;
-    const requestId = btn.getAttribute('data-request-id');
-    if (!requestId) return;
-    if (!confirm('Deny this request?')) return;
+  async function withButton(btn, fn) {
     btn.setAttribute('disabled', 'true');
     try {
-      const data = await apiPost('/api/requests/deny', { request_id: requestId });
-      if (!data || data.success !== true) {
-        alert((data && data.message) ? data.message : 'Deny failed.');
-        return;
-      }
-      await refreshAdminRequests();
+      return await fn();
     } finally {
       btn.removeAttribute('disabled');
     }
+  }
+
+  // ---- Tabs and URL ----
+
+  let activeTab = 'browse';
+
+  function syncUrl() {
+    const params = browseParams();
+    if (activeTab === 'requests') params.set('tab', 'requests');
+    if (req.status !== 'all') params.set('rstatus', req.status);
+    if (req.q) params.set('rq', req.q);
+    if (req.sort !== 'newest') params.set('rsort', req.sort);
+    if (req.page > 1) params.set('rpage', String(req.page));
+    const query = params.toString();
+    history.replaceState(null, '', query ? `${location.pathname}?${query}` : location.pathname);
+  }
+
+  function ensureTabLoaded() {
+    if (activeTab === 'browse' && !browseStarted) reloadBrowse();
+    if (activeTab === 'browse') requestAnimationFrame(maybeLoadMore);
+    if (activeTab === 'requests' && (!requestsLoaded || requestsDirty)) loadRequests();
+  }
+
+  // ---- Events ----
+
+  document.querySelectorAll('[data-bs-toggle="tab"][data-tab]').forEach(button => {
+    button.addEventListener('shown.bs.tab', () => {
+      activeTab = button.dataset.tab;
+      syncUrl();
+      ensureTabLoaded();
+    });
   });
 
-  document.addEventListener('click', async (e) => {
-    if (!isAdmin) return;
-    const btn = e.target.closest('.delete-request-btn');
-    if (!btn) return;
-    const requestId = btn.getAttribute('data-request-id');
-    if (!requestId) return;
+  const onBrowseSearch = debounce(() => {
+    browse.q = document.getElementById('browseSearch').value.trim();
+    reloadBrowse();
+  }, 300);
+  document.getElementById('browseSearch').addEventListener('input', onBrowseSearch);
 
-    if (!confirm('Delete this request?')) return;
+  document.getElementById('browseSort').addEventListener('change', e => {
+    browse.sort = e.target.value;
+    if (browse.sort === 'shuffle' && !browse.seed) browse.seed = newSeed();
+    document.getElementById('reshuffleBtn').classList.toggle('d-none', browse.sort !== 'shuffle');
+    reloadBrowse({ genres: false });
+  });
 
-    btn.setAttribute('disabled', 'true');
-    try {
-      const data = await apiPost('/api/requests/delete', { request_id: requestId });
-      if (!data || data.success !== true) {
-        alert((data && data.message) ? data.message : 'Delete failed.');
-        return;
+  document.getElementById('reshuffleBtn').addEventListener('click', () => {
+    browse.seed = newSeed();
+    reloadBrowse({ genres: false });
+  });
+
+  document.getElementById('browseRegion').addEventListener('change', e => {
+    browse.region = e.target.value;
+    reloadBrowse();
+  });
+
+  const onBrowseFilterText = debounce(() => reloadBrowse(), 400);
+  document.querySelectorAll('.browse-filter').forEach(input => {
+    const key = input.dataset.key;
+    if (input.type === 'checkbox') {
+      input.addEventListener('change', () => {
+        browse[key] = input.checked;
+        reloadBrowse();
+      });
+    } else if (input.tagName === 'SELECT') {
+      input.addEventListener('change', () => {
+        browse[key] = input.value;
+        reloadBrowse();
+      });
+    } else {
+      input.addEventListener('input', () => {
+        browse[key] = input.value.trim();
+        onBrowseFilterText();
+      });
+    }
+  });
+
+  document.getElementById('genreList').addEventListener('change', e => {
+    const input = e.target.closest('.genre-option');
+    if (!input) return;
+    const genre = input.value;
+    browse.genres = input.checked
+      ? Array.from(new Set([...browse.genres, genre]))
+      : browse.genres.filter(value => value !== genre);
+    reloadBrowse({ genres: false });
+  });
+
+  document.querySelectorAll('input[name="genreMode"]').forEach(input => {
+    input.addEventListener('change', () => {
+      browse.genre_mode = input.value === 'all' ? 'all' : 'any';
+      if (browse.genres.length > 1) {
+        reloadBrowse({ genres: false });
+      } else {
+        renderBrowseChips();
+        syncUrl();
       }
-      await refreshAdminRequests();
-    } finally {
-      btn.removeAttribute('disabled');
+    });
+  });
+
+  document.getElementById('genreClearBtn').addEventListener('click', () => {
+    if (!browse.genres.length) return;
+    browse.genres = [];
+    reloadBrowse({ genres: false });
+  });
+
+  document.getElementById('browseChips').addEventListener('click', e => {
+    const remove = e.target.closest('.browse-chip-remove');
+    if (remove) {
+      clearBrowseChip(remove.dataset.key, remove.dataset.value);
+      return;
+    }
+    if (e.target.closest('#browseClearAll')) {
+      const sort = browse.sort;
+      const seed = browse.seed;
+      browse = { ...BROWSE_DEFAULTS, genres: [], sort, seed };
+      applyBrowseControls();
+      reloadBrowse();
+    }
+  });
+
+  document.getElementById('browseGrid').addEventListener('click', e => {
+    const requestBtn = e.target.closest('.browse-request-btn');
+    if (requestBtn) {
+      requestTitle(requestBtn.dataset.titleId);
+      return;
+    }
+    const genre = e.target.closest('.req-genre');
+    if (genre) {
+      const value = genre.dataset.genre;
+      if (value && !browse.genres.includes(value)) {
+        browse.genres = [...browse.genres, value];
+        reloadBrowse({ genres: false });
+      }
+      return;
+    }
+    const detail = e.target.closest('[data-open-detail]');
+    if (detail) openDetail(detail.dataset.openDetail);
+  });
+
+  document.getElementById('titleDetailAction').addEventListener('click', e => {
+    const requestBtn = e.target.closest('.browse-request-btn');
+    if (requestBtn) requestTitle(requestBtn.dataset.titleId);
+  });
+
+  document.getElementById('titleDetailBanner').addEventListener('error', e => {
+    const img = e.target;
+    if (img.dataset.triedFallback) return;
+    img.dataset.triedFallback = '1';
+    img.src = BANNER_FALLBACK;
+  });
+
+  document.getElementById('browseMoreBtn').addEventListener('click', () => loadBrowsePage());
+
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) maybeLoadMore();
+    }, { rootMargin: '600px 0px' }).observe(document.getElementById('browseSentinel'));
+  }
+
+  const onRequestsSearch = debounce(() => {
+    req.q = document.getElementById('requestsSearch').value.trim();
+    req.page = 1;
+    syncUrl();
+    loadRequests();
+  }, 300);
+  document.getElementById('requestsSearch').addEventListener('input', onRequestsSearch);
+
+  document.getElementById('requestsSort').addEventListener('change', e => {
+    req.sort = e.target.value;
+    req.page = 1;
+    syncUrl();
+    loadRequests();
+  });
+
+  document.getElementById('requestBuckets').addEventListener('click', e => {
+    const button = e.target.closest('.request-bucket-btn');
+    if (!button) return;
+    req.status = button.dataset.bucket;
+    req.page = 1;
+    syncUrl();
+    loadRequests();
+  });
+
+  document.getElementById('requestsPrev').addEventListener('click', () => {
+    if (req.page <= 1) return;
+    req.page -= 1;
+    syncUrl();
+    loadRequests();
+  });
+
+  document.getElementById('requestsNext').addEventListener('click', () => {
+    if (req.page >= requestsPages) return;
+    req.page += 1;
+    syncUrl();
+    loadRequests();
+  });
+
+  document.getElementById('refreshRequestsBtn').addEventListener('click', loadRequests);
+
+  document.getElementById('requestsTableBody').addEventListener('click', async (e) => {
+    if (!isAdmin) return;
+    const btn = e.target.closest('button');
+    if (!btn) return;
+
+    if (btn.classList.contains('search-request-btn')) {
+      const titleId = btn.getAttribute('data-title-id');
+      if (titleId) await searchDownloadsForRequest(titleId, btn.getAttribute('data-title-name'));
+      return;
+    }
+
+    if (btn.classList.contains('approve-request-btn')) {
+      const titleId = btn.getAttribute('data-title-id');
+      if (!titleId) return;
+      await withButton(btn, async () => {
+        // Approving = the admin joins the request as a requester.
+        const data = await apiPost('/api/requests', { title_id: titleId, title_name: btn.getAttribute('data-title-name') || '' });
+        if (!data || data.success !== true) {
+          showToast((data && data.message) ? data.message : 'Approve failed.', 'danger');
+          return;
+        }
+        setBrowseRequestState(titleId, { id: data.request_id, status: 'open', approved: true });
+        await loadRequests();
+      });
+      return;
+    }
+
+    const requestId = btn.getAttribute('data-request-id');
+    const row = requestRows.get(String(requestId || ''));
+    if (!requestId || !row) return;
+
+    if (btn.classList.contains('search-now-btn')) {
+      await withButton(btn, async () => {
+        const data = await apiPost(`/api/requests/${encodeURIComponent(requestId)}/search-now`, {});
+        const ok = !!(data && data.success);
+        showToast(`${row.title_name || row.title_id}: ${(data && data.message) || 'Search failed.'}`, ok ? 'success' : 'warning');
+        if (ok) {
+          setTimeout(loadRequests, 8000);
+          setTimeout(loadRequests, 25000);
+        }
+      });
+      return;
+    }
+
+    if (btn.classList.contains('retry-request-btn')) {
+      await withButton(btn, async () => {
+        const data = await apiPost(`/api/requests/${encodeURIComponent(requestId)}/retry`, {});
+        showToast(`${row.title_name || row.title_id}: ${(data && data.message) || 'Retry failed.'}`, data && data.success ? 'success' : 'danger');
+        await loadRequests();
+      });
+      return;
+    }
+
+    if (btn.classList.contains('deny-request-btn')) {
+      if (!confirm('Deny this request?')) return;
+      await withButton(btn, async () => {
+        const data = await apiPost('/api/requests/deny', { request_id: requestId });
+        if (!data || data.success !== true) {
+          showToast((data && data.message) ? data.message : 'Deny failed.', 'danger');
+          return;
+        }
+        setBrowseRequestState(row.title_id, { id: row.id, status: 'denied', approved: false });
+        await loadRequests();
+      });
+      return;
+    }
+
+    if (btn.classList.contains('delete-request-btn')) {
+      if (!confirm('Delete this request?')) return;
+      await withButton(btn, async () => {
+        const data = await apiPost('/api/requests/delete', { request_id: requestId });
+        if (!data || data.success !== true) {
+          showToast((data && data.message) ? data.message : 'Delete failed.', 'danger');
+          return;
+        }
+        setBrowseRequestState(row.title_id, null);
+        await loadRequests();
+      });
     }
   });
 
@@ -517,16 +1348,18 @@
     }
   });
 
-  document.getElementById('requestSearchBox')?.addEventListener('input', handleUserSearchInput);
-  document.getElementById('submitRequestBtn')?.addEventListener('click', submitRequest);
+  // ---- Init ----
 
-  if (isAdmin) {
-    document.getElementById('refreshRequestsBtn')?.addEventListener('click', refreshAdminRequests);
-    document.getElementById('adminSearchBox')?.addEventListener('input', renderAdminRequestsTable);
-    refreshAdminRequests();
-  } else {
-    document.getElementById('refreshMyRequestsBtn')?.addEventListener('click', refreshMyRequests);
-    refreshMyRequests();
-  }
+  (() => {
+    const params = new URLSearchParams(location.search);
+    readBrowseState(params);
+    readRequestState(params);
+    activeTab = params.get('tab') === 'requests' ? 'requests' : 'browse';
+    applyBrowseControls();
+    renderBrowseChips();
+    document.getElementById('requestsSearch').value = req.q;
+    document.getElementById('requestsSort').value = req.sort;
+    bootstrap.Tab.getOrCreateInstance(document.querySelector(`[data-tab="${activeTab}"]`)).show();
+  })();
 </script>
 {% endblock %}

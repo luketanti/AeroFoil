@@ -698,6 +698,8 @@ auth_blueprint = Blueprint('auth', __name__)
 
 login_manager = LoginManager()
 login_manager.login_view = 'auth.login'
+# Flashes are never displayed; each unauthorized request would grow the session cookie.
+login_manager.login_message = None
 
 def normalize_max_rating(value):
     """Coerce an incoming max_rating to a valid ESRB age int, or None.

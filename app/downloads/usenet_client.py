@@ -14,9 +14,11 @@ from app.downloads.update_selection import (
     get_matching_update_indices,
     poll_update_file_names,
 )
+from app.downloads.versioning import file_names_identify_content
 
 logger = logging.getLogger("downloads.sabnzbd")
 
+SAB_HISTORY_LIMIT = 200
 NZBGET_GROUP_STATUS_DOWNLOADING = ("DOWNLOADING", "PAUSED", "QUEUED", "LOADING")
 NZBGET_GROUP_STATUS_COMPLETED = ("SUCCESS", "WARNING")
 NZBGET_GROUP_STATUS_FAILED = ("FAILURE", "DELETED")
@@ -51,6 +53,7 @@ def add_nzb(
     exclude_russian=False,
     expected_update_number=None,
     expected_version=None,
+    accept_obfuscated=False,
 ):
     if not download_url:
         return False, "Download URL is required.", None
@@ -87,6 +90,7 @@ def add_nzb(
                     exclude_russian=exclude_russian,
                     expected_update_number=expected_update_number,
                     expected_version=expected_version,
+                    accept_obfuscated=accept_obfuscated,
                 )
                 no_match_error = NZB_UPDATE_SELECTION_ERROR
             else:
@@ -99,10 +103,10 @@ def add_nzb(
                 )
                 no_match_error = NZB_DLC_SELECTION_ERROR
             if not ok:
-                _delete_job(url, api_key, nzo_id, timeout_seconds=timeout_seconds)
+                _delete_job(url, api_key, nzo_id, timeout_seconds=timeout_seconds, delete_files=True)
                 return False, message or no_match_error, None
             if not _resume_job(url, api_key, nzo_id, timeout_seconds=timeout_seconds):
-                _delete_job(url, api_key, nzo_id, timeout_seconds=timeout_seconds)
+                _delete_job(url, api_key, nzo_id, timeout_seconds=timeout_seconds, delete_files=True)
                 return False, "SABnzbd accepted NZB but failed to resume the paused job.", None
         return True, "SABnzbd accepted NZB.", nzo_id
     message = payload.get("error") or payload.get("message") or "SABnzbd rejected NZB."
@@ -164,6 +168,7 @@ def list_active(url, api_key, category=None, timeout_seconds=15):
             "downloaded": max(size_bytes - left_bytes, 0),
             "path": item.get("storage") or item.get("path") or "",
             "queue_down_speed": queue_speed,
+            "labels": [str(label).strip().upper() for label in (item.get("labels") or []) if str(label).strip()],
         })
     return active
 
@@ -177,6 +182,8 @@ def list_history(url, api_key, category=None, timeout_seconds=15):
             api_key,
             mode="history",
             timeout_seconds=timeout_seconds,
+            limit=SAB_HISTORY_LIMIT,
+            **({"category": category} if category else {}),
         )
     except Exception:
         return []
@@ -403,6 +410,7 @@ def _restrict_job_to_matching_update_files(
     exclude_russian=False,
     expected_update_number=None,
     expected_version=None,
+    accept_obfuscated=False,
 ):
     files = poll_update_file_names(
         lambda: _get_job_files(url, api_key, nzo_id, timeout_seconds=timeout_seconds),
@@ -419,12 +427,19 @@ def _restrict_job_to_matching_update_files(
         exclude_russian=exclude_russian,
     )
     if not keep_indices:
+        if accept_obfuscated and not file_names_identify_content(file_names):
+            logger.info(
+                "SABnzbd job %s has obfuscated file names (%s files); keeping the whole job.",
+                nzo_id,
+                len(files),
+            )
+            return True, None
         return False, NZB_UPDATE_SELECTION_ERROR
 
     keep_set = set(keep_indices)
     remove_ids = []
     for idx, file_info in enumerate(files):
-        if idx in keep_set:
+        if idx in keep_set or str(file_info.get("filename") or "").lower().endswith(".par2"):
             continue
         nzf_id = str(file_info.get("nzf_id") or "").strip()
         if nzf_id:
@@ -459,7 +474,7 @@ def _restrict_job_to_matching_dlc_files(
     keep_set = set(keep_indices)
     remove_ids = []
     for idx, file_info in enumerate(files):
-        if idx in keep_set:
+        if idx in keep_set or str(file_info.get("filename") or "").lower().endswith(".par2"):
             continue
         nzf_id = str(file_info.get("nzf_id") or "").strip()
         if nzf_id:

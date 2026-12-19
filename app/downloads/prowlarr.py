@@ -1,5 +1,6 @@
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urljoin
 
@@ -84,6 +85,7 @@ def _normalize_result(item):
         "leechers": int(item.get("leechers") or 0),
         "download_url": item.get("downloadUrl") or "",
         "info_url": item.get("infoUrl") or "",
+        "guid": str(item.get("guid") or ""),
         "indexer_id": item.get("indexerId"),
         "indexer": item.get("indexer") or item.get("indexerName") or "",
         "protocol": protocol,
@@ -195,6 +197,134 @@ def _has_version(text, version):
 
 def _extract_internal_version_token(text):
     return extract_internal_update_version(text)
+
+
+_UPDATE_MARKER_TOKENS = ("update", "upd")
+_VERSION_PART_TOKEN_RE = re.compile(r"^v?\d+[a-z]?$")
+_TITLE_ID_TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _release_title_tokens(text):
+    text = re.sub("[™®©]", "", str(text or "")).replace("&", " and ")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    return _normalize_text(text).split()
+
+
+def title_tokens(text):
+    return _release_title_tokens(text)
+
+
+def release_title_contains_name(release_title, title_name):
+    name_tokens = _release_title_tokens(title_name)
+    release_tokens = _release_title_tokens(release_title)
+    size = len(name_tokens)
+    return bool(name_tokens) and any(
+        release_tokens[index:index + size] == name_tokens for index in range(len(release_tokens) - size + 1)
+    )
+
+
+_NOT_BASE_TOKENS = {"update", "upd", "dlc", "unlocker", "demo", "trainer", "cheat", "cheats", "ost", "soundtrack", "artbook"}
+RELEASE_TAG_TOKENS = {
+    "multi": {"multi"},
+    "jpn": {"jpn", "jap", "jp"},
+    "cht": {"cht", "chs", "chn"},
+    "kor": {"kor", "kr"},
+    "asia": {"asia", "asian"},
+}
+_REGIONAL_TOKENS = set().union(*RELEASE_TAG_TOKENS.values())
+_REGIONAL_GROUPS = {"hr"}
+_PLATFORM_TOKENS = {"nsw", "switch", "nsp", "xci", "nsz", "xcz"}
+_BASE_TAG_TOKENS = _REGIONAL_TOKENS | {
+    "us", "usa", "eu", "eur", "uk", "global", "ww", "en", "eng", "english", "intl",
+    "proper", "repack", "rerip", "rf", "internal", "eshop", "read", "nfo", "fixed",
+    "edition", "deluxe", "complete", "definitive", "goty", "game", "of", "the", "year",
+    "ultimate", "gold", "digital", "standard", "special", "collectors", "anniversary",
+    "remastered", "hd", "and",
+}
+_EDITION_NAME_WORDS = 3
+_RELEASE_GROUP_RE = re.compile(r"-([A-Za-z0-9]+)\s*$")
+
+
+def _base_release_tag_tokens(tokens):
+    for index, token in enumerate(tokens):
+        if token in _PLATFORM_TOKENS:
+            return tokens[:index]
+    return tokens[:-1]
+
+
+def _is_base_tag_noise(tokens):
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _BASE_TAG_TOKENS or _TITLE_ID_TOKEN_RE.match(token):
+            index += 1
+            continue
+        if re.match(r"^v\d+$", token):
+            index += 1
+            while index < len(tokens) and tokens[index].isdigit():
+                index += 1
+            continue
+        end = next((pos for pos in range(index, min(index + _EDITION_NAME_WORDS, len(tokens))) if tokens[pos] == "edition"), None)
+        if end is None or any(tokens[pos].isdigit() for pos in range(index, end)):
+            return False
+        index = end + 1
+    return True
+
+
+def release_title_names_base(release_title, title_name):
+    name_tokens = _release_title_tokens(title_name)
+    release_tokens = _release_title_tokens(release_title)
+    if not name_tokens or release_tokens[:len(name_tokens)] != name_tokens:
+        return False
+    if _extract_internal_version_token(release_title):
+        return False
+    rest = release_tokens[len(name_tokens):]
+    if set(rest) & _NOT_BASE_TOKENS:
+        return False
+    return _is_base_tag_noise(_base_release_tag_tokens(rest))
+
+
+def release_group(release_title):
+    match = _RELEASE_GROUP_RE.search(str(release_title or ""))
+    return match.group(1).lower() if match else ""
+
+
+def release_tags(release_title):
+    tokens = set(_release_title_tokens(release_title))
+    tags = {tag for tag, words in RELEASE_TAG_TOKENS.items() if tokens & words}
+    group = release_group(release_title)
+    if group in _REGIONAL_GROUPS:
+        tags.add(group)
+    return tags
+
+
+def is_regional_release(release_title):
+    return bool(release_tags(release_title))
+
+
+def release_title_names_update(release_title, title_name, version=None):
+    expected_version = None
+    if version is not None:
+        try:
+            expected_version = int(version)
+        except (TypeError, ValueError):
+            expected_version = None
+    advertised_version = _extract_internal_version_token(release_title)
+    if expected_version is not None and advertised_version not in (None, expected_version):
+        return False
+    name_tokens = _release_title_tokens(title_name)
+    release_tokens = _release_title_tokens(release_title)
+    if not name_tokens or release_tokens[:len(name_tokens)] != name_tokens:
+        return False
+    if expected_version is not None and advertised_version == expected_version:
+        return True
+    for token in release_tokens[len(name_tokens):]:
+        if token in _UPDATE_MARKER_TOKENS:
+            return True
+        if _VERSION_PART_TOKEN_RE.match(token) or _TITLE_ID_TOKEN_RE.match(token):
+            continue
+        return False
+    return False
 
 
 def filter_results(results, min_seeders=0, min_age_minutes=0, required_terms=None, required_terms_match="all", blacklist_terms=None):

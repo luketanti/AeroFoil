@@ -27,6 +27,7 @@ flask.cli.show_server_banner = lambda *args: None
 from app.constants import *
 from app.settings import *
 from app.downloads import ProwlarrClient, filter_results, test_download_client, get_supported_download_clients, get_download_client_capabilities, get_download_client_diagnostics, run_downloads_job, manual_search_update, queue_download_url, search_update_options, check_completed_downloads, get_downloads_state, get_active_downloads, get_download_ui_visibility, filter_download_search_results, sort_download_search_results, remove_pending_download, remove_duplicate_download, dismiss_duplicate_download
+from app.downloads import search_request_now, retry_request, reset_request_search, get_request_statuses, get_pending_base_title_ids
 from app.library import organize_library, delete_older_updates, delete_duplicates, delete_library_content, delete_orphaned_addons
 from app.db import *
 from app.shop import *
@@ -39,7 +40,8 @@ from app.library import _get_nsz_runner, _ensure_unique_path
 from app import titledb
 from app import metadata_sources
 from app import cheats
-from app.title_requests import create_title_request, list_requests
+from app.title_requests import create_title_request, declines_live_service, is_request_approved, list_requests, request_states
+from app import catalog as request_catalog
 import requests
 import re
 import unicodedata
@@ -378,6 +380,10 @@ def init():
         logger.info("Running update job (TitleDB update and library scan)...")
         update_titledb_job() # This will set/reset the flag
         scan_library_job() # This will check the flag and run if update_titledb_job is done
+        try:
+            request_catalog.ensure_catalog()
+        except Exception as e:
+            logger.warning(f"Failed to build the request catalog: {e}")
         logger.info("Update job completed.")
 
     # Schedule the update job to run immediately and only once
@@ -4215,8 +4221,63 @@ def create_title_request_api():
     title_id = title_id_result
     ok, message, req = create_title_request(current_user.id, title_id, title_name=title_name)
     if ok:
-        return jsonify({'success': True, 'message': message, 'request_id': req.id if req else None})
+        if message == 'Request reopened.':
+            reset_request_search(title_id)
+        return jsonify({
+            'success': True,
+            'message': message,
+            'request_id': req.id if req else None,
+            'approved': bool(is_request_approved(req)) if req is not None and hasattr(req, 'request_users') else None,
+        })
     return jsonify({'success': False, 'message': message})
+
+
+_REQUEST_BUCKETS = ('awaiting', 'searching', 'downloading', 'fulfilled', 'declined')
+_REQUEST_SORTS = ('newest', 'oldest', 'name', 'last_searched')
+
+
+def _request_bucket(status, approved, downloading):
+    status = (status or 'open').strip().lower()
+    if status == 'closed':
+        return 'fulfilled'
+    if status == 'denied':
+        return 'declined'
+    if downloading:
+        return 'downloading'
+    return 'searching' if approved else 'awaiting'
+
+
+def _page_requests(rows, args):
+    bucket = (args.get('status') or 'all').strip().lower()
+    query = (args.get('q') or '').strip().lower()
+    sort = args.get('sort') if args.get('sort') in _REQUEST_SORTS else 'newest'
+    try:
+        page = max(int(args.get('page') or 1), 1)
+        page_size = min(max(int(args.get('page_size') or 50), 1), 500)
+    except (TypeError, ValueError):
+        page, page_size = 1, 50
+    if query:
+        def haystack(row):
+            users = ' '.join((u or {}).get('user') or '' for u in (row.get('requesters') or [])) + ' ' + ((row.get('user') or {}).get('user') or '')
+            return f"{row.get('title_id') or ''} {row.get('title_name') or ''} {users}".lower()
+        rows = [row for row in rows if query in haystack(row)]
+    counts = {name: 0 for name in _REQUEST_BUCKETS}
+    for row in rows:
+        counts[row['bucket']] = counts.get(row['bucket'], 0) + 1
+    counts['all'] = len(rows)
+    if bucket in _REQUEST_BUCKETS:
+        rows = [row for row in rows if row['bucket'] == bucket]
+    if sort == 'oldest':
+        rows.sort(key=lambda row: row.get('created_at') or 0)
+    elif sort == 'name':
+        rows.sort(key=lambda row: (row.get('title_name') or row.get('title_id') or '').lower())
+    elif sort == 'last_searched':
+        rows.sort(key=lambda row: -(((row.get('pipeline') or {}).get('last_search') or {}).get('at') or 0))
+    else:
+        rows.sort(key=lambda row: -(row.get('created_at') or 0))
+    total = len(rows)
+    start = (page - 1) * page_size
+    return rows[start:start + page_size], {'total': total, 'page': page, 'page_size': page_size, 'counts': counts}
 
 
 @app.get('/api/requests')
@@ -4226,10 +4287,10 @@ def list_requests_api():
     if include_all:
         if not current_user.is_admin:
             return jsonify({'success': False, 'message': 'Forbidden'}), 403
+    paged = 'page' in request.args
 
-    items = list_requests(user_id=current_user.id, include_all=include_all, limit=500)
+    items = list_requests(user_id=current_user.id, include_all=include_all, limit=None if paged else 500)
 
-    # Auto-close open requests whose titles are now in the library.
     # This keeps the requests list actionable without requiring manual admin cleanup.
     try:
         open_requests = [
@@ -4249,6 +4310,7 @@ def list_requests_api():
                     for row in (
                         db.session.query(Titles.title_id)
                         .filter(Titles.title_id.in_(open_title_ids))
+                        .filter(Titles.have_base.is_(True))
                         .all()
                     )
                     if row.title_id
@@ -4272,6 +4334,12 @@ def list_requests_api():
         except Exception:
             pass
 
+    try:
+        pipelines = get_request_statuses([getattr(r, 'title_id', None) for r in items or []])
+    except Exception as e:
+        logger.warning(f"Failed to read request download statuses: {e}")
+        pipelines = {}
+
     relation_table_available = _has_title_request_users_table()
     out = []
     for r in items:
@@ -4287,6 +4355,9 @@ def list_requests_api():
         primary_user = getattr(r, 'user', None)
         if primary_user is None and request_users:
             primary_user = getattr(request_users[0], 'user', None)
+        title_id = str(r.title_id or '').strip().upper()
+        pipeline = pipelines.get(title_id) or {}
+        approved = is_request_approved(r)
         out.append({
             'id': r.id,
             'created_at': int(r.created_at.timestamp()) if r.created_at else None,
@@ -4294,6 +4365,10 @@ def list_requests_api():
             'user_status': r.status,
             'title_id': r.title_id,
             'title_name': r.title_name,
+            'approved': approved if include_all else None,
+            'bucket': _request_bucket(r.status, approved, bool(pipeline.get('downloading'))),
+            'declined_reason': ('online-only' if title_id in LIVE_SERVICE_TITLES else 'admin') if r.status == 'denied' else None,
+            'pipeline': pipeline or None,
             'user': {
                 'id': primary_user.id if primary_user else None,
                 'user': primary_user.user if primary_user else None,
@@ -4308,7 +4383,95 @@ def list_requests_api():
             ] if include_all else None,
             'requester_count': int(requester_count) if include_all else None,
         })
-    return jsonify({'success': True, 'requests': out})
+    if not paged:
+        return jsonify({'success': True, 'requests': out})
+    rows, meta = _page_requests(out, request.args)
+    return jsonify({'success': True, 'requests': rows, **meta})
+
+
+def _find_title_request(request_id):
+    try:
+        return TitleRequests.query.filter_by(id=int(request_id)).first()
+    except (TypeError, ValueError):
+        return None
+
+
+@app.post('/api/requests/<int:request_id>/search-now')
+@access_required('admin')
+def admin_search_request_now_api(request_id):
+    req = _find_title_request(request_id)
+    if req is None:
+        return api_error('Request not found.', 404)
+    if (req.status or 'open') != 'open':
+        return jsonify({'success': False, 'message': 'Only open requests can be searched.'})
+    ok, message = search_request_now(req.title_id, app=app)
+    return jsonify({'success': ok, 'message': message})
+
+
+@app.post('/api/requests/<int:request_id>/retry')
+@access_required('admin')
+def admin_retry_request_api(request_id):
+    req = _find_title_request(request_id)
+    if req is None:
+        return api_error('Request not found.', 404)
+    removed = retry_request(req.title_id)
+    return jsonify({'success': True, 'message': f'Forgot {removed} remembered release(s); the next search starts fresh.', 'forgotten': removed})
+
+
+def _catalog_context():
+    index_file = request_catalog.ensure_catalog()
+    if not index_file:
+        return None, None, None
+    filters = request_catalog.parse_filters(request.args)
+    states = request_states()
+    owned = {
+        (row.title_id or '').upper()
+        for row in db.session.query(Titles.title_id).filter(Titles.have_base.is_(True)).all()
+        if row.title_id
+    }
+    excluded = set(owned) if filters['hide_owned'] else set()
+    if filters['hide_requested']:
+        excluded.update(title_id for title_id, state in states.items() if state.get('status') == 'open')
+    return index_file, filters, (states, owned, excluded)
+
+
+@app.get('/api/requests/catalog')
+@access_required('shop')
+def requests_catalog_api():
+    index_file, filters, context = _catalog_context()
+    if not index_file:
+        return jsonify({'success': False, 'message': 'TitleDB is not available yet.'}), 503
+    states, owned, excluded = context
+    cap, block_unrated = _user_rating_cap()
+    items, total = request_catalog.query_catalog(index_file, filters, exclude_ids=excluded, cap=cap, block_unrated=block_unrated)
+    downloading = get_pending_base_title_ids()
+    for item in items:
+        title_id = item['title_id']
+        state = states.get(title_id)
+        item['in_library'] = title_id in owned
+        item['online_only'] = title_id in LIVE_SERVICE_TITLES
+        item['downloading'] = title_id in downloading
+        item['request'] = dict(state) if state else None
+    pages = (total + request_catalog.PAGE_SIZE - 1) // request_catalog.PAGE_SIZE
+    return jsonify({
+        'success': True,
+        'items': items,
+        'total': total,
+        'page': filters['page'],
+        'pages': pages,
+        'declines_online': declines_live_service(),
+    })
+
+
+@app.get('/api/requests/catalog/genres')
+@access_required('shop')
+def requests_catalog_genres_api():
+    index_file, filters, context = _catalog_context()
+    if not index_file:
+        return jsonify({'success': False, 'message': 'TitleDB is not available yet.'}), 503
+    cap, block_unrated = _user_rating_cap()
+    genres = request_catalog.genre_counts(index_file, filters, exclude_ids=context[2], cap=cap, block_unrated=block_unrated)
+    return jsonify({'success': True, 'genres': genres})
 
 
 @app.get('/api/requests/unseen-count')
