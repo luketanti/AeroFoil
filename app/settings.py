@@ -331,6 +331,7 @@ def _normalize_download_settings(downloads):
     merged['request_downloads'] = {
         'enabled': bool(request_downloads.get('enabled')),
         'per_run': max(0, min(_coerce_int(request_downloads.get('per_run'), 5), 50)),
+        'searches_per_run': max(0, min(_coerce_int(request_downloads.get('searches_per_run'), 100), 5000)),
         'max_size_gb': max_size_gb,
         'allowed_tags': _normalize_request_release_tags(request_downloads.get('allowed_tags')),
         'decline_live_service': bool(request_downloads.get('decline_live_service', True)),

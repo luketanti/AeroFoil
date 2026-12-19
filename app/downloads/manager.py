@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import logging
 import os
@@ -9,6 +10,7 @@ import time
 import uuid
 import unicodedata
 import json
+import zlib
 
 from app import titles as titles_lib
 from app.constants import ALLOWED_EXTENSIONS, APP_TYPE_BASE, APP_TYPE_DLC, APP_TYPE_UPD, LIVE_SERVICE_TITLES
@@ -51,6 +53,7 @@ _state = {
     "completed_identities": set(),
     "duplicates": [],
     "rejected_releases": [],
+    "request_searches": {},  # title_id -> {"at", "misses", "message"}
 }
 _state_loaded = False
 _DOWNLOADS_STATE_FILE = os.path.join(DATA_DIR, "downloads_state.json")
@@ -354,6 +357,7 @@ def _serialize_downloads_state_locked():
         ],
         "duplicates": [dict(entry) for entry in duplicates if isinstance(entry, dict)],
         "rejected_releases": [dict(entry) for entry in _get_rejected_releases_locked()],
+        "request_searches": {str(key): dict(entry) for key, entry in _get_request_searches_locked().items()},
     }
 
 
@@ -403,6 +407,11 @@ def _load_downloads_state_locked():
                 if isinstance(entry, dict)
             ]
             _prune_rejected_releases_locked()
+            request_searches = raw.get("request_searches") if isinstance(raw, dict) else {}
+            _state["request_searches"] = {
+                str(key).upper(): dict(entry) for key, entry in (request_searches if isinstance(request_searches, dict) else {}).items()
+                if isinstance(entry, dict)
+            }
             try:
                 _state["last_run"] = float(raw.get("last_run") or 0.0)
             except Exception:
@@ -414,6 +423,7 @@ def _load_downloads_state_locked():
         _state["completed_identities"] = set()
         _state["duplicates"] = []
         _state["rejected_releases"] = []
+        _state["request_searches"] = {}
     _state_loaded = True
     return
 
@@ -1140,24 +1150,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
             )
 
     if requested_bases:
-        _queue_requested_bases(
-            client,
-            requested_bases,
-            downloads,
-            dict(
-                indexer_ids=indexer_ids,
-                categories=categories,
-                search_limit=search_limit,
-                filter_kwargs=dict(
-                    min_seeders=min_seeders,
-                    min_age_minutes=min_age_minutes,
-                    required_terms=required_terms,
-                    required_terms_match=required_terms_match,
-                    blacklist_terms=blacklist_terms,
-                    allowed_protocols=allowed_protocols,
-                ),
-            ),
-        )
+        _queue_requested_bases(client, requested_bases, downloads, _request_search_params(downloads, prowlarr_cfg, allowed_protocols))
 
     _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
 
@@ -1181,27 +1174,258 @@ def _get_requested_bases(downloads):
     ]
 
 
-def _queue_requested_bases(client, requested_bases, downloads, search):
+_REQUEST_BACKOFF_DAYS = (0, 0, 1, 3, 7)  # by consecutive misses; the last entry applies from then on
+_REQUEST_SEARCHES_PER_RUN = 100
+
+
+def _request_search_params(downloads, prowlarr_cfg, allowed_protocols):
+    return dict(
+        indexer_ids=prowlarr_cfg.get("indexer_ids") or [],
+        categories=prowlarr_cfg.get("categories") or [],
+        search_limit=_get_prowlarr_search_limit(prowlarr_cfg),
+        filter_kwargs=dict(
+            min_seeders=_get_torrent_min_seeders(downloads),
+            min_age_minutes=_get_usenet_min_age_minutes(downloads),
+            required_terms=downloads.get("required_terms") or [],
+            required_terms_match=downloads.get("required_terms_match") or "all",
+            blacklist_terms=downloads.get("blacklist_terms") or [],
+            allowed_protocols=allowed_protocols,
+        ),
+    )
+
+
+def _get_request_searches_locked():
+    entries = _state.get("request_searches")
+    if not isinstance(entries, dict):
+        entries = {}
+        _state["request_searches"] = entries
+    return entries
+
+
+def _download_interval_seconds(downloads):
+    try:
+        minutes = int((downloads or {}).get("interval_minutes") or 60)
+    except (TypeError, ValueError):
+        minutes = 60
+    return max(minutes, 5) * 60
+
+
+def _request_searches_per_run(cfg):
+    try:
+        return max(int((cfg or {}).get("searches_per_run", _REQUEST_SEARCHES_PER_RUN)), 0)
+    except (TypeError, ValueError):
+        return _REQUEST_SEARCHES_PER_RUN
+
+
+def _request_search_period(misses, interval_seconds):
+    try:
+        misses = max(int(misses or 0), 0)
+    except (TypeError, ValueError):
+        misses = 0
+    days = _REQUEST_BACKOFF_DAYS[min(misses, len(_REQUEST_BACKOFF_DAYS) - 1)]
+    return max(1, days * max(1, round(86400 / interval_seconds)))
+
+
+def _request_search_due(title_id, entry, now, interval_seconds):
+    # Backed-off requests are searched on a fixed slot of their tier's rotation, so requests that went
+    # stale together are spread evenly over the runs instead of all coming due on the same one.
+    if not entry:
+        return True
+    try:
+        last = float(entry.get("at") or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+    slot = int(now // interval_seconds)
+    if int(last // interval_seconds) == slot:
+        return False
+    period = _request_search_period(entry.get("misses"), interval_seconds)
+    if period <= 1 or now - last >= period * interval_seconds + 86400:
+        return True
+    return slot % period == zlib.crc32(str(title_id).encode("ascii", "ignore")) % period
+
+
+def _select_due_requests(requested_bases, now, interval_seconds, budget):
+    with _state_lock:
+        searches = {key: dict(entry) for key, entry in _get_request_searches_locked().items()}
+    weekly_period = _request_search_period(len(_REQUEST_BACKOFF_DAYS), interval_seconds)
+    fresh, due, waiting, weekly = [], [], 0, 0
+    for title_id, title_name in requested_bases:
+        entry = searches.get(title_id)
+        if not entry:
+            fresh.append((title_id, title_name))
+        elif _request_search_due(title_id, entry, now, interval_seconds):
+            due.append((float(entry.get("at") or 0), title_id, title_name))
+            if weekly_period > 1 and _request_search_period(entry.get("misses"), interval_seconds) >= weekly_period:
+                weekly += 1
+        else:
+            waiting += 1
+    due.sort(key=lambda item: item[0])
+    ordered = fresh + [(title_id, title_name) for _, title_id, title_name in due]
+    selected = ordered[:budget] if budget > 0 else ordered
+    return selected, {"due": len(ordered), "waiting": waiting, "weekly": weekly}
+
+
+def _is_request_search_miss(message):
+    text = str(message or "")
+    return text.startswith("No matching base release found") or text.startswith("Title name has no searchable")
+
+
+def _record_request_search_locked(title_id, ok, message, now):
+    entries = _get_request_searches_locked()
+    if ok:
+        entries.pop(title_id, None)
+        return
+    previous = entries.get(title_id) or {}
+    misses = int(previous.get("misses") or 0) + (1 if _is_request_search_miss(message) else 0)
+    entries[title_id] = {"at": float(now), "misses": misses, "message": str(message or "")[:500]}
+
+
+def _search_request_base(client, title_id, request_name, downloads, search, max_size, library_titles):
+    titles_lib.load_titledb()
+    try:
+        title_name = (titles_lib.get_game_info(title_id) or {}).get("name") or request_name or title_id
+    finally:
+        titles_lib.release_titledb()
+    base = {"title_id": title_id, "title_name": title_name, "version": 0, "app_type": APP_TYPE_BASE,
+            "library_titles": library_titles}
+    ok, message = _search_and_queue_base(client, base, downloads, search, max_size)
+    return ok, message, title_name
+
+
+def _queue_requested_bases(client, requested_bases, downloads, search, now=None):
     cfg = downloads.get("request_downloads") or {}
     per_run = int(cfg.get("per_run") or 0)
     max_size = float(cfg.get("max_size_gb") or 0) * 1e9
-    library_titles = _get_library_title_tokens()
-    queued = 0
-    for title_id, request_name in requested_bases:
+    now = time.time() if now is None else now
+    selected, counts = _select_due_requests(requested_bases, now, _download_interval_seconds(downloads), _request_searches_per_run(cfg))
+    library_titles = _get_library_title_tokens() if selected else []
+    queued = searched = 0
+    for title_id, request_name in selected:
         if queued >= per_run:
             break
-        titles_lib.load_titledb()
-        try:
-            title_name = (titles_lib.get_game_info(title_id) or {}).get("name") or request_name or title_id
-        finally:
-            titles_lib.release_titledb()
-        base = {"title_id": title_id, "title_name": title_name, "version": 0, "app_type": APP_TYPE_BASE,
-                "library_titles": library_titles}
-        ok, message = _search_and_queue_base(client, base, downloads, search, max_size)
+        ok, message, title_name = _search_request_base(client, title_id, request_name, downloads, search, max_size, library_titles)
+        searched += 1
+        with _state_lock:
+            _record_request_search_locked(title_id, ok, message, now)
         if ok:
             queued += 1
         else:
             logger.info("No base game queued for request %s (%s): %s", title_id, title_name, message)
+    with _state_lock:
+        _persist_downloads_state_locked()
+    logger.info(
+        "Request downloads: searched %s of %s due request(s), %s waiting for their backoff slot (%s weekly due this run), queued %s.",
+        searched, counts["due"], counts["waiting"], counts["weekly"], queued,
+    )
+
+
+def search_request_now(title_id, app=None):
+    title_id = str(title_id or "").strip().upper()
+    downloads = load_settings().get("downloads", {})
+    prowlarr_cfg = downloads.get("prowlarr", {})
+    if not prowlarr_cfg.get("url") or not prowlarr_cfg.get("api_key"):
+        return False, "Prowlarr is not configured."
+    allowed_protocols = _get_configured_protocols(downloads)
+    if not allowed_protocols:
+        return False, "No download client is configured."
+    _ensure_downloads_state_loaded()
+    key = f"BASE:{title_id}"
+    with _state_lock:
+        if key in _state["pending"]:
+            return False, "Already downloading."
+        if _state["running"]:
+            return False, "A download run is in progress; try again when it finishes."
+        _state["running"] = True
+        _state["completed"].discard(key)
+    threading.Thread(
+        target=_search_request_now_worker,
+        args=(title_id, downloads, prowlarr_cfg, allowed_protocols, app),
+        daemon=True,
+        name="request-search-now",
+    ).start()
+    return True, "Searching Prowlarr..."
+
+
+def _search_request_now_worker(title_id, downloads, prowlarr_cfg, allowed_protocols, app=None):
+    try:
+        with (app.app_context() if app is not None else contextlib.nullcontext()):
+            cfg = downloads.get("request_downloads") or {}
+            client = ProwlarrClient(prowlarr_cfg["url"], prowlarr_cfg["api_key"], timeout_seconds=_get_prowlarr_timeout_seconds(prowlarr_cfg))
+            ok, message, title_name = _search_request_base(
+                client, title_id, None, downloads, _request_search_params(downloads, prowlarr_cfg, allowed_protocols),
+                float(cfg.get("max_size_gb") or 0) * 1e9, _get_library_title_tokens(),
+            )
+            with _state_lock:
+                _record_request_search_locked(title_id, ok, message, time.time())
+                _persist_downloads_state_locked()
+            logger.info("Search now for request %s (%s): %s", title_id, title_name, message)
+    except Exception:
+        logger.exception("Search now failed for request %s", title_id)
+    finally:
+        with _state_lock:
+            _state["running"] = False
+
+
+def reset_request_search(title_id):
+    title_id = str(title_id or "").strip().upper()
+    _ensure_downloads_state_loaded()
+    with _state_lock:
+        _get_request_searches_locked().pop(title_id, None)
+        _state["completed"].discard(f"BASE:{title_id}")
+        _persist_downloads_state_locked()
+
+
+def retry_request(title_id):
+    """Forget a requested base game's remembered releases and backoff; returns how many releases were forgotten."""
+    title_id = str(title_id or "").strip().upper()
+    _ensure_downloads_state_loaded()
+    with _state_lock:
+        entries = _get_rejected_releases_locked()
+        kept = [
+            entry for entry in entries
+            if not (isinstance(entry, dict) and str(entry.get("title_id") or "").upper() == title_id and entry.get("version") in (None, 0))
+        ]
+        removed = len(entries) - len(kept)
+        entries[:] = kept
+        _get_request_searches_locked().pop(title_id, None)
+        _state["completed"].discard(f"BASE:{title_id}")
+        _persist_downloads_state_locked()
+    return removed
+
+
+def get_pending_base_title_ids():
+    _ensure_downloads_state_loaded()
+    with _state_lock:
+        return {str(key)[5:] for key in _state["pending"] if str(key).startswith("BASE:")}
+
+
+def get_request_statuses(title_ids):
+    """Download pipeline state per requested base game: pending download, last search, remembered releases."""
+    wanted = {str(title_id or "").strip().upper() for title_id in title_ids or [] if title_id}
+    _ensure_downloads_state_loaded()
+    out = {}
+    with _state_lock:
+        rejected = {title_id: [0, 0] for title_id in wanted}
+        for entry in _get_rejected_releases_locked():
+            title_id = str((entry or {}).get("title_id") or "").upper()
+            if title_id in rejected and entry.get("version") in (None, 0):
+                rejected[title_id][1 if entry.get("kind") == "failed" else 0] += 1
+        searches = _get_request_searches_locked()
+        for title_id in wanted:
+            pending = _state["pending"].get(f"BASE:{title_id}")
+            search = searches.get(title_id)
+            out[title_id] = {
+                "downloading": {
+                    "release": pending.get("expected_name"),
+                    "state": pending.get("state"),
+                    "reason": pending.get("state_reason"),
+                    "queued_at": pending.get("queued_at"),
+                } if isinstance(pending, dict) else None,
+                "last_search": dict(search) if isinstance(search, dict) else None,
+                "rejected": rejected[title_id][0],
+                "failed": rejected[title_id][1],
+            }
+    return out
 
 
 def _get_library_title_tokens():
@@ -1270,7 +1494,7 @@ def _search_and_queue_base(client, base, downloads, search, max_size=0):
         protocol=protocol,
         client_type=client_cfg.get("type"),
         release=release,
-        extra={"request_base": True},
+        extra={"request_base": True, "queued_at": time.time()},
     )
     logger.info("Queued %s base game %s for request: %s", protocol, base["title_id"], result.get("title"))
     return True, "Queued download."
@@ -2370,6 +2594,8 @@ def _process_tracked_completed_item_locked(key, info, bucket):
     _state["pending"].pop(key, None)
     if not mismatch:
         _state["completed"].add(key)
+    if move_report.get("edition") and info.get("request_base"):
+        _close_request_for_edition(info.get("title_id"), move_report["edition"])
     identity = _get_pending_identity(match) or _get_pending_identity(info)
     if identity:
         _get_completed_identities_locked().add(identity)
@@ -2382,6 +2608,15 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         if not ok:
             logger.warning("Failed to remove completed %s item %s: %s", info.get("protocol"), matched_id, message)
     return moved_match_paths
+
+
+def _close_request_for_edition(title_id, edition):
+    try:
+        from app.title_requests import close_requests
+        if close_requests([title_id]):
+            logger.info("Closed request %s: fulfilled by edition %s.", title_id, edition)
+    except Exception as exc:
+        logger.warning("Failed to close request %s after importing edition %s: %s", title_id, edition, exc)
 
 
 def _process_untracked_completed_bucket_locked(protocol, bucket):
@@ -2742,20 +2977,43 @@ def _identify_update_candidate_mismatch(update_path, title_id):
     return f"contains {app_id}, not an update of {requested}", (f"{app_id[:-3]}000" if app_id.endswith("800") else None)
 
 
+_ENGLISH_EDITION_REGIONS = ("US", "GB")
+
+
+def _english_edition_of(requested, candidates):
+    # Same game under another US/GB title ID, e.g. a later publisher's re-release or the EU edition.
+    from app.catalog import lookup_titles
+    titles = lookup_titles([requested, *candidates])
+    wanted = title_tokens((titles.get(requested) or {}).get("name"))
+    if not wanted:
+        return None
+    for candidate in candidates:
+        info = titles.get(candidate) or {}
+        if info.get("region") in _ENGLISH_EDITION_REGIONS and title_tokens(info.get("name")) == wanted:
+            return candidate
+    return None
+
+
 def _identify_base_mismatch(src_path, title_id):
+    """Return (mismatch reason, accepted edition title ID) for a requested base download."""
     requested = str(title_id or "").strip().upper()
-    found = []
+    found, bases = [], []
     for path in _iter_importable_download_files(src_path):
         for content in _identify_contents(path):
             content_type = str(content.get("type") or "").strip().upper()
             content_title_id = str(content.get("title_id") or "").strip().upper()
             if content_type == APP_TYPE_BASE and content_title_id == requested:
-                return None
+                return None, None
+            if content_type == APP_TYPE_BASE and content_title_id and content_title_id not in bases:
+                bases.append(content_title_id)
             if content_type and content_title_id:
                 found.append(f"{content_type} {content.get('app_id') or content_title_id}")
+    edition = _english_edition_of(requested, bases) if bases else None
+    if edition:
+        return None, edition
     if found:
-        return f"contains {', '.join(sorted(set(found)))}, not the base game {requested}"
-    return None
+        return f"contains {', '.join(sorted(set(found)))}, not the base game {requested}", None
+    return None, None
 
 
 def _download_has_base(src_path, title_id):
@@ -2821,11 +3079,15 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
             import_as_update = False
 
     if update_info and update_info.get("request_base"):
-        mismatch = _identify_base_mismatch(src_path, update_info.get("title_id"))
+        mismatch, edition = _identify_base_mismatch(src_path, update_info.get("title_id"))
         if mismatch:
             _report_mismatch(mismatch)
             logger.warning("Requested base download %s %s; not importing.", src_path, mismatch)
             return None, f"duplicate basegame: {mismatch}"
+        if edition:
+            if isinstance(report, dict):
+                report["edition"] = edition
+            logger.info("Requested base download %s contains %s, an English edition of %s; importing it.", src_path, edition, update_info.get("title_id"))
 
     if import_as_update:
         title_id = update_info.get("title_id")

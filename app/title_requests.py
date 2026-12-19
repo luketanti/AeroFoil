@@ -1,6 +1,8 @@
 import logging
 
-from app.db import db, TitleRequests, TitleRequestUsers, Titles, is_migration_needed, create_db_backup, get_alembic_cfg, command
+from app.constants import LIVE_SERVICE_TITLES
+from app.db import db, TitleRequests, TitleRequestUsers, Titles, User, is_migration_needed, create_db_backup, get_alembic_cfg, command
+from app.settings import load_settings
 from sqlalchemy.orm import joinedload
 from sqlalchemy import inspect
 
@@ -41,6 +43,29 @@ def _has_title_request_users_table():
     return bool(_title_request_users_available)
 
 
+def declines_live_service():
+    try:
+        cfg = (load_settings().get('downloads') or {}).get('request_downloads') or {}
+    except Exception:
+        cfg = {}
+    return bool(cfg.get('decline_live_service', True))
+
+
+def _is_admin_user(user_id):
+    user = db.session.get(User, user_id) if user_id is not None else None
+    return bool(getattr(user, 'admin_access', False))
+
+
+def _reopen_request(req, user_id):
+    if req.status == 'denied' and not _is_admin_user(user_id):
+        return False, 'This title was declined.', req
+    req.status = 'open'
+    if _has_title_request_users_table() and not TitleRequestUsers.query.filter_by(user_id=user_id, request_id=req.id).first():
+        db.session.add(TitleRequestUsers(user_id=user_id, request_id=req.id))
+    db.session.commit()
+    return True, 'Request reopened.', req
+
+
 def create_title_request(user_id, title_id, title_name=None):
     title_id = (title_id or '').strip().upper()
     title_name = (title_name or '').strip() or None
@@ -49,6 +74,9 @@ def create_title_request(user_id, title_id, title_name=None):
 
     if Titles.query.filter_by(title_id=title_id, have_base=True).first() is not None:
         return False, 'Title is already in the library.', None
+
+    if title_id in LIVE_SERVICE_TITLES and declines_live_service():
+        return False, 'Online-only game: live-service titles are declined (Settings > Downloads).', None
 
     if not _has_title_request_users_table():
         existing = TitleRequests.query.filter_by(user_id=user_id, title_id=title_id, status='open').first()
@@ -61,6 +89,8 @@ def create_title_request(user_id, title_id, title_name=None):
 
     existing = TitleRequests.query.filter_by(title_id=title_id).order_by(TitleRequests.created_at.desc()).first()
     if existing is not None:
+        if existing.status in ('closed', 'denied'):
+            return _reopen_request(existing, user_id)
         if not TitleRequestUsers.query.filter_by(user_id=user_id, request_id=existing.id).first():
             db.session.add(TitleRequestUsers(user_id=user_id, request_id=existing.id))
             db.session.commit()
@@ -105,6 +135,31 @@ def decline_open_requests(title_ids):
     return [req.title_id for req in declined]
 
 
+def close_requests(title_ids):
+    title_ids = {str(title_id).strip().upper() for title_id in title_ids or []}
+    if not title_ids:
+        return []
+    closed = TitleRequests.query.filter(TitleRequests.status == 'open', TitleRequests.title_id.in_(title_ids)).all()
+    for req in closed:
+        req.status = 'closed'
+    if closed:
+        db.session.commit()
+    return [req.title_id for req in closed]
+
+
+def request_states():
+    """Latest request per title ID: {title_id: {'id', 'status', 'approved'}}."""
+    query = TitleRequests.query.options(joinedload(TitleRequests.user))
+    if _has_title_request_users_table():
+        query = query.options(joinedload(TitleRequests.request_users).joinedload(TitleRequestUsers.user))
+    out = {}
+    for req in query.order_by(TitleRequests.created_at.asc(), TitleRequests.id.asc()).all():
+        title_id = str(req.title_id or '').strip().upper()
+        if title_id:
+            out[title_id] = {'id': req.id, 'status': req.status, 'approved': is_request_approved(req)}
+    return out
+
+
 def list_requests(user_id=None, include_all=False, limit=500):
     q = TitleRequests.query
     has_relation_table = _has_title_request_users_table()
@@ -120,4 +175,5 @@ def list_requests(user_id=None, include_all=False, limit=500):
         q = q.options(joinedload(TitleRequests.user))
         if has_relation_table:
             q = q.options(joinedload(TitleRequests.request_users).joinedload(TitleRequestUsers.user))
-    return q.order_by(TitleRequests.created_at.desc()).limit(limit).all()
+    q = q.order_by(TitleRequests.created_at.desc())
+    return (q.limit(limit) if limit else q).all()

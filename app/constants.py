@@ -120,6 +120,7 @@ DEFAULT_SETTINGS = {
         "request_downloads": {
             "enabled": False,
             "per_run": 5,
+            "searches_per_run": 100,
             "max_size_gb": 0,
             "allowed_tags": ["multi", "hr"],
             "decline_live_service": True,

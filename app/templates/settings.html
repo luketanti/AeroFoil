@@ -997,6 +997,11 @@
                                 <input type="number" min="0" max="50" class="form-control" id="requestDownloadsPerRunInput">
                             </div>
                             <div class="col-md-4">
+                                <label for="requestDownloadsSearchesPerRunInput" class="form-label">Request searches per run (0 = all due)</label>
+                                <input type="number" min="0" max="5000" class="form-control" id="requestDownloadsSearchesPerRunInput">
+                                <div class="form-text">New requests first. Requests with no release found back off to daily, every 3 days, then weekly, spread evenly across runs.</div>
+                            </div>
+                            <div class="col-md-4">
                                 <label for="requestDownloadsMaxSizeInput" class="form-label">Max release size (GB, 0 = no limit)</label>
                                 <input type="number" min="0" step="0.5" class="form-control" id="requestDownloadsMaxSizeInput">
                             </div>
@@ -2758,6 +2763,7 @@
             request_downloads: {
                 enabled: getCheckboxStatus("requestDownloadsEnabledCheck"),
                 per_run: parseInt(getInputVal("requestDownloadsPerRunInput"), 10) || 0,
+                searches_per_run: parseInt(getInputVal("requestDownloadsSearchesPerRunInput"), 10) || 0,
                 max_size_gb: parseFloat(getInputVal("requestDownloadsMaxSizeInput")) || 0,
                 allowed_tags: $(".request-release-tag:checked").map((_, el) => el.value).get(),
                 decline_live_service: getCheckboxStatus("requestDownloadsDeclineLiveServiceCheck")
@@ -3222,6 +3228,7 @@
             $("#requestDownloadsEnabledCheck").prop("checked", !!requestDownloads['enabled']);
             $("#requestDownloadsDeclineLiveServiceCheck").prop("checked", requestDownloads['decline_live_service'] !== false);
             setInputVal("requestDownloadsPerRunInput", requestDownloads['per_run'] ?? 5);
+            setInputVal("requestDownloadsSearchesPerRunInput", requestDownloads['searches_per_run'] ?? 100);
             setInputVal("requestDownloadsMaxSizeInput", requestDownloads['max_size_gb'] ?? 0);
             const allowedReleaseTags = requestDownloads['allowed_tags'] || ['multi', 'hr'];
             $(".request-release-tag").each((_, el) => $(el).prop("checked", allowedReleaseTags.includes(el.value)));
