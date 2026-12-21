@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from app import titledb
 from app import media_cache
 from app import metadata_sources
+from app.addons import addons
 from app.constants import *
 from app.utils import *
 from app.settings import *
@@ -1293,6 +1294,7 @@ def _get_manual_title_override(title_id):
 
 def _apply_manual_title_override(title_id, info):
     out = dict(info or {})
+    addons.enrich_metadata(title_id, out)
     override = _get_manual_title_override(title_id)
     if not isinstance(override, dict) or not override:
         return out

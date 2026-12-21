@@ -28,6 +28,10 @@
 
 <body>
     <div id="appDefaultBackdrop" aria-hidden="true"></div>
+    {% if addon_ui_token %}
+    <script type="application/json" id="addonControls" data-token="{{ addon_ui_token }}">{{ addon_controls|tojson }}</script>
+    <script src="{{ url_for('static', filename='addon-ui.js', v=static_asset_version) }}"></script>
+    {% endif %}
     {% block content %}
     {% endblock %}
     <script>

@@ -23,6 +23,7 @@ from app.downloads.client import (
     remove_active_download,
     remove_completed_download,
 )
+from app.downloads.search import has_search_provider, search_client
 from app.downloads.prowlarr import ProwlarrClient, filter_results, pick_best_result
 from app.downloads.update_selection import NZB_UPDATE_SELECTION_ERROR, TORRENT_UPDATE_SELECTION_ERROR
 from app.downloads.versioning import extract_internal_update_version
@@ -872,7 +873,7 @@ def dismiss_duplicate_download(duplicate_id, fingerprint=None):
 
 def _process_downloads(downloads, scan_cb=None, post_cb=None):
     prowlarr_cfg = downloads.get("prowlarr", {})
-    if not prowlarr_cfg.get("url") or not prowlarr_cfg.get("api_key"):
+    if not has_search_provider(prowlarr_cfg):
         logger.warning("Downloads enabled, but Prowlarr is not configured.")
         return
     allowed_protocols = _get_configured_protocols(downloads)
@@ -894,7 +895,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
 
     timeout_seconds = _get_prowlarr_timeout_seconds(prowlarr_cfg)
     search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
-    client = ProwlarrClient(prowlarr_cfg["url"], prowlarr_cfg["api_key"], timeout_seconds=timeout_seconds)
+    client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
     indexer_ids = prowlarr_cfg.get("indexer_ids") or []
     categories = prowlarr_cfg.get("categories") or []
     required_terms = downloads.get("required_terms") or []
@@ -928,7 +929,7 @@ def manual_search_update(title_id, version):
     downloads = settings.get("downloads", {})
     prowlarr_cfg = downloads.get("prowlarr", {})
     allowed_protocols = _get_configured_protocols(downloads)
-    if not prowlarr_cfg.get("url") or not prowlarr_cfg.get("api_key"):
+    if not has_search_provider(prowlarr_cfg):
         return False, "Prowlarr is not configured."
     if not allowed_protocols:
         return False, "No download client is configured."
@@ -948,7 +949,7 @@ def manual_search_update(title_id, version):
     }
     timeout_seconds = _get_prowlarr_timeout_seconds(prowlarr_cfg)
     search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
-    client = ProwlarrClient(prowlarr_cfg["url"], prowlarr_cfg["api_key"], timeout_seconds=timeout_seconds)
+    client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
     ok, message = _search_and_queue(
         client=client,
         update=update,
@@ -972,11 +973,11 @@ def search_update_options(title_id, version, limit=20):
     settings = load_settings()
     downloads = settings.get("downloads", {})
     prowlarr_cfg = downloads.get("prowlarr", {})
-    # Listing options only needs Prowlarr; a download client is required to
+    # Listing options only needs a search provider; a download client is required to
     # queue, and queue_download_url reports that clearly at that point. With
     # no client configured the protocol filter simply is not applied.
     allowed_protocols = _get_configured_protocols(downloads)
-    if not prowlarr_cfg.get("url") or not prowlarr_cfg.get("api_key"):
+    if not has_search_provider(prowlarr_cfg):
         return False, "Prowlarr is not configured.", []
 
     title_name = title_id
@@ -995,14 +996,14 @@ def search_update_options(title_id, version, limit=20):
     query_candidates = _build_queries(update)
     timeout_seconds = _get_prowlarr_timeout_seconds(prowlarr_cfg)
     search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
-    client = ProwlarrClient(prowlarr_cfg["url"], prowlarr_cfg["api_key"], timeout_seconds=timeout_seconds)
+    client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
     results = []
     categories = prowlarr_cfg.get("categories") or []
     min_seeders = _get_torrent_min_seeders(downloads)
     min_age_minutes = _get_usenet_min_age_minutes(downloads)
     for query in query_candidates:
         logger.info(
-            'Prowlarr search (options): "%s" (title %s v%s)',
+            'Download search (options): "%s" (title %s v%s)',
             query,
             update.get("title_id"),
             update.get("version"),
@@ -1048,7 +1049,7 @@ def search_update_options(title_id, version, limit=20):
     return True, None, trimmed
 
 
-def queue_download_url(download_url, expected_name=None, update_only=False, dlc_only=False, expected_version=None, title_id=None, protocol=None):
+def queue_download_url(download_url, expected_name=None, update_only=False, dlc_only=False, expected_version=None, title_id=None, protocol=None, download_path=None):
     settings = load_settings()
     downloads = settings.get("downloads", {})
     resolved_protocol = _infer_protocol(download_url=download_url, explicit_protocol=protocol)
@@ -1057,6 +1058,11 @@ def queue_download_url(download_url, expected_name=None, update_only=False, dlc_
     client_cfg = _get_protocol_client_cfg(downloads, resolved_protocol)
     if not _is_protocol_client_configured(downloads, resolved_protocol):
         return False, f"No {resolved_protocol} client is configured."
+    if download_path:
+        caps = get_download_client_capabilities(resolved_protocol, client_cfg) or {}
+        if not caps.get("supports_download_path"):
+            return False, "The configured client cannot override the download path."
+        client_cfg = dict(client_cfg, download_path=download_path)
     if update_only and title_id and expected_version is not None:
         try:
             requested_version = int(expected_version)
@@ -1087,7 +1093,7 @@ def queue_download_url(download_url, expected_name=None, update_only=False, dlc_
             except (TypeError, ValueError):
                 tracked_version = None
             tracked_title_id = str(title_id).strip().upper() or None
-        key = f"manual:{int(time.time())}"
+        key = f"manual:{int(time.time())}:{uuid.uuid4().hex}"
         update = {
             "title_id": tracked_title_id,
             "title_name": expected_name or tracked_title_id or "Manual download",
@@ -1208,7 +1214,7 @@ def _search_and_queue(
     result = None
     for query in query_candidates:
         logger.info(
-            'Prowlarr search (queue): "%s" (title %s v%s)',
+            'Download search (queue): "%s" (title %s v%s)',
             query,
             update.get("title_id"),
             update.get("version"),

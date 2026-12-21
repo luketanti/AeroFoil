@@ -1,0 +1,9 @@
+[
+    {
+        "title": "Example Release NSW-GRP",
+        "protocol": "torrent",
+        "download_url": "https://example.invalid/release.torrent",
+        "size": 1024,
+        "seeders": 2
+    }
+]

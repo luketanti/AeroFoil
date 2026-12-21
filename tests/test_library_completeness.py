@@ -53,6 +53,34 @@ class LibraryCompletenessTests(unittest.TestCase):
             response = routes.set_ignored_library_content_api.__wrapped__()
         self.assertTrue(response.get_json()["success"])
 
+    def test_addon_library_matches_ownership_and_ignored_versions(self):
+        from app.addon_api import Library
+        self.add_app(self.UPDATE, "UPDATE", 65536, owned=True)
+        self.add_app(self.UPDATE, "UPDATE", 196608, ignored=True)
+        self.add_app(self.DLC, "DLC", 0, owned=True)
+        self.add_app(self.DLC, "DLC", 1)
+        self.add_app(self.DLC, "DLC", 2, ignored=True)
+        library.update_titles()
+        self.enterContext(patch("app.titles.load_titledb", return_value=True))
+        self.enterContext(patch("app.titles.release_titledb"))
+        self.enterContext(patch("app.titles.get_game_info", return_value={"name": "Example Title"}))
+        self.enterContext(patch("app.titles.get_all_existing_versions",
+                                return_value=[{"version": 131072}, {"version": 196608}]))
+        api = Library()
+        self.assertEqual(api.get_libraries(), [{"id": self.root_id, "path": "fixture-root"}])
+        self.assertEqual(api.get_titles()[0]["title_id"], self.BASE)
+        self.assertEqual(api.get_title(self.BASE)["metadata"]["name"], "Example Title")
+        self.assertIsNone(api.get_title("0100AAAA00000000"))
+        self.assertEqual(len(api.get_files(self.BASE)), 3)
+        self.assertEqual(len(api.get_installed_versions(self.BASE)), 3)
+        self.assertEqual(api.get_missing_updates()[0]["version"], 131072)
+        self.assertEqual(api.get_missing_dlc(), [{
+            "title_id": self.BASE, "app_id": self.DLC, "name": "Example Title",
+            "version": 1, "owned_version": 0,
+        }])
+        self.toggle(self.DLC, "DLC", True, version=1)
+        self.assertEqual(api.get_missing_dlc(), [])
+
     def test_ignore_and_restore_survive_rebuild_without_changing_ownership(self):
         self.add_app(self.UPDATE, "UPDATE", 65536)
         self.add_app(self.DLC, "DLC", 0)

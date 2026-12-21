@@ -28,6 +28,11 @@ from datetime import timedelta, datetime
 flask.cli.show_server_banner = lambda *args: None
 from app.constants import *
 from app.settings import *
+from app.addons import addons, load_addons
+from app.addon_api import dlc_status
+from app.addon_ui import routes as addon_ui_routes
+from app.addon_admin import installed, routes as addon_routes
+from app.downloads.search import has_search_provider, search_client
 from app.downloads import ProwlarrClient, filter_results, test_download_client, get_supported_download_clients, get_download_client_capabilities, get_download_client_diagnostics, run_downloads_job, manual_search_update, queue_download_url, search_update_options, check_completed_downloads, get_downloads_state, get_active_downloads, get_download_ui_visibility, filter_download_search_results, sort_download_search_results, remove_pending_download, remove_duplicate_download, dismiss_duplicate_download
 from app.library import organize_library, delete_older_updates, delete_duplicates, delete_library_content, delete_orphaned_addons
 from app.db import *
@@ -326,6 +331,7 @@ def init():
     # Initialize job scheduler
     logger.info('Initializing Scheduler...')
     init_scheduler(app)
+    addons.bind_scheduler(app.scheduler)
 
     def downloads_job():
         run_downloads_job(scan_cb=scan_library, post_cb=post_library_change)
@@ -4746,7 +4752,7 @@ def request_prowlarr_search_api():
     settings = load_settings()
     downloads = settings.get('downloads', {})
     prowlarr_cfg = downloads.get('prowlarr', {})
-    if not prowlarr_cfg.get('url') or not prowlarr_cfg.get('api_key'):
+    if not has_search_provider(prowlarr_cfg):
         return jsonify({'success': False, 'message': 'Prowlarr is not configured.', 'results': []})
 
     # Prefer TitleDB name if we can resolve it.
@@ -4772,8 +4778,8 @@ def request_prowlarr_search_api():
             timeout_seconds = 15
         timeout_seconds = max(5, min(timeout_seconds, 180))
         search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
-        client = ProwlarrClient(prowlarr_cfg['url'], prowlarr_cfg['api_key'], timeout_seconds=timeout_seconds)
-        logger.info(f'Prowlarr search (requests page): "{full_query}" (title {title_id or "-"})')
+        client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
+        logger.info(f'Download search (requests page): "{full_query}" (title {title_id or "-"})')
         results = client.search(
             full_query,
             indexer_ids=prowlarr_cfg.get('indexer_ids') or [],
@@ -5633,7 +5639,7 @@ def downloads_search():
     settings = load_settings()
     downloads = settings.get('downloads', {})
     prowlarr_cfg = downloads.get('prowlarr', {})
-    if not prowlarr_cfg.get('url') or not prowlarr_cfg.get('api_key'):
+    if not has_search_provider(prowlarr_cfg):
         return jsonify({'success': False, 'message': 'Prowlarr is not configured.'})
     try:
         try:
@@ -5650,8 +5656,8 @@ def downloads_search():
                 full_query = f"{prefix} {full_query}".strip()
             if suffix and not full_query.lower().endswith(suffix.lower()):
                 full_query = f"{full_query} {suffix}".strip()
-        client = ProwlarrClient(prowlarr_cfg['url'], prowlarr_cfg['api_key'], timeout_seconds=timeout_seconds)
-        logger.info(f'Prowlarr search (manual): "{full_query}"')
+        client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
+        logger.info(f'Download search (manual): "{full_query}"')
         results = client.search(
             full_query,
             indexer_ids=prowlarr_cfg.get('indexer_ids') or [],
@@ -7643,44 +7649,12 @@ def _build_title_details_dlc_items(title_fk, title_id):
         .filter(Apps.title_id == title_fk, Apps.app_type == APP_TYPE_DLC)
         .all()
     )
-    by_id = {}
-    for dlc in dlc_rows:
-        app_id = str(dlc.app_id or '').strip().upper()
-        if app_id:
-            by_id.setdefault(app_id, []).append(dlc)
-
-    if not by_id:
-        for app_id in titles.get_all_existing_dlc(title_id) or []:
-            app_id = str(app_id or '').strip().upper()
-            if app_id:
-                by_id[app_id] = []
-
-    dlc_items = []
+    dlc_items = list(dlc_status(title_id, dlc_rows))
     has_all_dlcs = True
-    for app_id, rows in sorted(by_id.items()):
-        # Match the library filters while keeping ignored versions visible for restore.
-        versions = sorted(rows, key=lambda row: int(row.app_version or 0), reverse=True)
-        required = next((row for row in versions if not row.ignored), None)
-        owned_max = next((int(row.app_version or 0) for row in versions if row.owned), None)
-        if versions:
-            max_version = int(versions[0].app_version or 0)
-            complete = required is None or bool(required.owned)
-            ignored = bool(versions[0].ignored) and complete
-        else:
-            known = titles.get_all_app_existing_versions(app_id) or []
-            max_version = max((_safe_int(v) for v in known), default=None)
-            complete = ignored = False
+    for item in dlc_items:
+        complete = item.pop("complete")
         has_all_dlcs = has_all_dlcs and complete
-        dlc_info = titles.get_game_info(app_id) or {}
-        dlc_items.append({
-            'app_id': app_id,
-            'name': dlc_info.get('name') or app_id,
-            'latest_version': max_version,
-            'owned_version': owned_max,
-            'owned': owned_max is not None,
-            'ignored': ignored,
-        })
-
+        item.pop("required_version")
     dlc_items.sort(key=lambda item: str(item.get('name') or '').lower())
     return dlc_items, has_all_dlcs
 
@@ -8287,6 +8261,7 @@ def _run_post_library_change():
                 now = time.time()
                 payload = _build_shop_sections_payload(50)
                 _store_shop_sections_cache(payload, 50, now, state_token, persist_disk=True)
+            addons.library_changed()
         finally:
             try:
                 titles.release_titledb()
@@ -8347,6 +8322,23 @@ def scan_library():
     libraries = get_libraries()
     for library in libraries:
         scan_library_path(library.path) # Only scan, identification will be done globally
+
+
+def _addon_title_allowed(title_id):
+    cap, block_unrated = _user_rating_cap()
+    if cap is None:
+        return True
+    with titles.titledb_session():
+        info = titles.get_game_info(title_id) or {}
+    return _title_allowed(cap, _coerce_rating_value(info.get('rating')), block_unrated)
+
+
+app.extensions['addon_maintenance'] = run_library_maintenance
+app.extensions['addon_title_allowed'] = _addon_title_allowed
+app.register_blueprint(addon_ui_routes)
+app.register_blueprint(addon_routes)
+load_addons()
+installed.restore()
 
 if __name__ == '__main__':
     logger.info('Starting initialization of AeroFoil...')

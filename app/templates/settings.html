@@ -261,6 +261,7 @@
 </style>
 
 <!-- Keep dialogs outside page stacking contexts and hidden settings sections. -->
+{% include 'addon_manager.html' %}
 <!-- Delete library path modal -->
                 <div class="modal fade" id="deletePathModal" tabindex="-1" aria-labelledby="deletePathModalLabel"
                     aria-hidden="true">
@@ -383,6 +384,9 @@
                                     <path fill-rule="evenodd" d="M2.5 12a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5zm0-4a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5zm0-4a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5z"/>
                                 </svg>
                                 Sections
+                            </button>
+                            <button type="button" class="btn btn-outline-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addonManager">
+                                <i class="bi bi-puzzle me-1"></i>Add-ons
                             </button>
                             <span class="badge text-bg-secondary">Version {{ app_version }}</span>
                         </div>
@@ -3093,10 +3097,10 @@
         let requiredHint = `Required fields for ${clientType}: Client URL`;
         if (clientType === 'nzbget' || clientType === 'downloadstation') {
             requiredHint += ", Username, Password";
-        } else if (clientType === 'nzbvortex' || clientType === 'sabnzbd') {
-            requiredHint += ", API Key";
         } else if (clientType === 'pneumatic') {
             requiredHint += " (watch folder path)";
+        } else {
+            requiredHint += ", API Key";
         }
         $('#usenetClientRequirementsHint').text(requiredHint + '.');
     }
@@ -3443,7 +3447,7 @@
     }
     
     // Handle navigation clicks
-    $('#settingsNav .nav-link').on('click', function(e) {
+    $('#settingsNav').on('click', '.nav-link', function(e) {
         e.preventDefault();
         const section = $(this).data('section');
         showSettingsSection(section);
@@ -3465,9 +3469,10 @@
     // Handle URL hash for direct navigation
     function handleHashNavigation() {
         const hash = window.location.hash.substring(1);
-        if (['library', 'shop', 'downloads', 'metadata-sources', 'notifications'].includes(hash)) {
+        if (/^[a-z0-9_-]+$/.test(hash) && document.getElementById('section-' + hash)) {
             showSettingsSection(hash);
         } else {
+            if (/^addon-[a-z0-9_]+$/.test(hash) && {{ (addon_tabs|default([]))|length }}) return;
             // Default to library if no hash
             showSettingsSection('library');
         }

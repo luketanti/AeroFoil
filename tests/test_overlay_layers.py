@@ -41,6 +41,7 @@ class OverlayLayerTests(unittest.TestCase):
             if '{% endblock %}' not in markup:
                 markup += '{% endblock %}'
             sources[name] = markup
+        sources["addon_manager.html"] = (templates / "addon_manager.html").read_text().split("<script")[0]
         env = Environment(loader=DictLoader(sources), undefined=ChainableUndefined)
         for admin in (False, True):
             for name in sources.keys() - {'base.html', 'nav.html'}:
@@ -49,6 +50,8 @@ class OverlayLayerTests(unittest.TestCase):
                     url_for=lambda *args, **kwargs: '', download_ui_visibility={})
                 parser = ModalLocationParser()
                 parser.feed(markup)
+                if name == "settings.html":
+                    self.assertIn("addonManager", parser.modals)
                 for modal, ancestors in parser.modals.items():
                     with self.subTest(page=name, admin=admin, modal=modal):
                         self.assertEqual(ancestors, [])

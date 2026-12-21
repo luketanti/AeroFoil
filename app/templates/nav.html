@@ -89,6 +89,13 @@
                     <a class="nav-link{% if title == 'Settings' %} active" aria-current="page"{% else %}"{% endif %}" href="/settings">Settings</a>
                 </li>
                 {% endif %}
+                {% for item in addon_nav %}
+                <li class="nav-item" data-addon-nav>
+                    <a class="nav-link{% if request.path == item.url %} active{% endif %}" href="{{ item.url }}">
+                        <i class="bi {{ item.icon }} me-1"></i>{{ item.label }}
+                    </a>
+                </li>
+                {% endfor %}
             </ul>
             <div class="mx-auto d-flex align-items-center gap-3">
                 <div class="text-muted small d-none" id="librarySizeLabel">Library size: ...</div>

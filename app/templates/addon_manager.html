@@ -1,0 +1,341 @@
+<div class="modal fade" id="addonManager" tabindex="-1" aria-labelledby="addonTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title fs-5" id="addonTitle">Add-ons</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p class="small text-body-secondary">New add-ons start disabled. Only enable code you trust. It can access AeroFoil's files, credentials and network.</p>
+                <form id="addonUpload">
+                    <label class="form-label fw-semibold" for="addonZip">Install from ZIP</label>
+                    <div class="input-group">
+                        <input type="file" class="form-control" id="addonZip" name="file" accept=".zip" required>
+                        <button class="btn btn-primary" type="submit">Install</button>
+                    </div>
+                    <div class="form-text">Up to 10 MiB. Include addon.json and __init__.py at the root or inside one folder.</div>
+                </form>
+                <div id="addonFeedback" class="mt-3 small" role="status" aria-live="polite"></div>
+                <h3 class="fs-6 mt-4">Installed add-ons</h3>
+                <div class="list-group" id="addonList"></div>
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+(() => {
+    const modal = document.getElementById('addonManager');
+    const form = document.getElementById('addonUpload');
+    const list = document.getElementById('addonList');
+    const feedback = document.getElementById('addonFeedback');
+    const endpoint = {{ url_for('addon_admin.list_addons')|tojson }};
+    let token = '';
+    let busy = false;
+
+    function addPreferences(row, item, standalone = false) {
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'btn btn-sm btn-outline-secondary';
+        toggle.textContent = 'Settings';
+        toggle.setAttribute('aria-expanded', 'false');
+        const panel = document.createElement('form');
+        panel.className = 'w-100 border-top pt-3';
+        panel.hidden = !standalone;
+        toggle.onclick = () => {
+            panel.hidden = !panel.hidden;
+            toggle.setAttribute('aria-expanded', String(!panel.hidden));
+        };
+        const controls = [];
+        for (const field of item.fields) {
+            const group = document.createElement('div');
+            group.className = 'mb-3';
+            const label = document.createElement('label');
+            label.className = 'form-label';
+            label.textContent = field.label;
+            const input = document.createElement(field.type === 'select' ? 'select' : 'input');
+            input.id = (standalone ? 'section-field-' : 'addon-') + item.id + '-' + field.key;
+            label.htmlFor = input.id;
+            input.className = 'form-control';
+            group.append(label, input);
+            let clear = null;
+            if (field.type === 'boolean') {
+                group.className = 'form-check form-switch mb-3';
+                input.className = 'form-check-input';
+                label.className = 'form-check-label';
+                input.type = 'checkbox';
+                input.checked = field.value;
+                group.prepend(input);
+            } else if (field.type === 'secret') {
+                input.type = 'password';
+                input.autocomplete = 'new-password';
+                input.maxLength = 4096;
+                if (field.configured) {
+                    input.placeholder = 'Saved. Leave blank to keep unchanged.';
+                    clear = document.createElement('input');
+                    clear.type = 'checkbox';
+                    const remove = document.createElement('label');
+                    remove.className = 'form-text';
+                    remove.append(clear, ' Clear saved value');
+                    clear.onchange = () => { input.disabled = clear.checked; };
+                    group.append(remove);
+                }
+            } else {
+                if (field.type === 'select') {
+                    input.className = 'form-select';
+                    for (const choice of field.options) input.add(new Option(field.role === 'library_destination' && !choice ? 'Select a library...' : choice, choice));
+                } else if (field.type === 'integer') {
+                    input.type = 'number';
+                    input.required = true;
+                    input.min = field.min;
+                    input.max = field.max;
+                } else {
+                    input.maxLength = 4096;
+                }
+                input.value = field.value;
+                if (field.type === 'path') {
+                    const hint = document.createElement('div');
+                    hint.className = 'form-text';
+                    hint.textContent = 'Absolute ' + field.role + ' folder path on the server. Leave blank to disable.';
+                    group.append(hint);
+                    if (field.role === 'library') {
+                        const add = document.createElement('button');
+                        add.type = 'button';
+                        add.className = 'btn btn-sm btn-outline-secondary mt-2';
+                        add.textContent = 'Add to AeroFoil library';
+                        add.onclick = async () => {
+                            const path = input.value.trim();
+                            if (!path || !confirm('Add this permanent library folder to AeroFoil?\n' + path)) return;
+                            add.disabled = true;
+                            try {
+                                const res = await fetch('/api/settings/library/paths', {
+                                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                                    body: JSON.stringify({path})
+                                });
+                                if (!res.ok || !(await res.json()).success) throw new Error();
+                                fillLibraryTable();
+                                hint.textContent = 'Library folder added. It remains after uninstall.';
+                            } catch {
+                                hint.textContent = 'Could not add this folder. Check the path and permissions.';
+                            } finally {
+                                add.disabled = false;
+                            }
+                        };
+                        group.append(add);
+                    }
+                }
+
+            }
+            controls.push({field, input, clear});
+            panel.append(group);
+        }
+        const save = document.createElement('button');
+        save.type = 'submit';
+        save.className = 'btn btn-primary btn-sm';
+        save.textContent = 'Save settings';
+        panel.append(save);
+        if (item.status === 'Active') {
+            const hint = document.createElement('small');
+            hint.className = 'ms-2 text-body-secondary';
+            hint.textContent = 'Saving reloads this add-on.';
+            panel.append(hint);
+        }
+        panel.onsubmit = event => {
+            event.preventDefault();
+            const values = {};
+            for (const {field, input, clear} of controls) {
+                if (field.type === 'secret' && clear && !clear.checked && !input.value) continue;
+                values[field.key] = clear?.checked ? '' : field.type === 'boolean' ? input.checked :
+                    field.type === 'integer' ? input.valueAsNumber : input.value;
+            }
+            if (Object.keys(values).length) update('/' + item.id + '/settings', JSON.stringify(values));
+        };
+        if (!standalone) row.insertBefore(toggle, row.children[2]);
+        row.append(panel);
+    }
+
+    function renderTabs(items) {
+        const nav = document.getElementById('settingsNav');
+        const container = document.querySelector('.settings-scroll');
+        if (!nav || !container) return;
+        const hash = location.hash.slice(1);
+        document.querySelectorAll('[data-addon-section]').forEach(node => node.remove());
+        for (const item of items.filter(entry => entry.tab)) {
+            const id = 'addon-' + item.id;
+            const link = document.createElement('a');
+            link.dataset.addonSection = item.id;
+            link.dataset.section = id;
+            link.href = '#' + id;
+            link.className = 'nav-link';
+            const icon = document.createElement('i');
+            icon.className = 'bi bi-puzzle me-2';
+            link.append(icon, item.tab);
+            nav.append(link);
+            const section = document.createElement('section');
+            section.dataset.addonSection = item.id;
+            section.id = 'section-' + id;
+            section.className = 'settings-section d-none';
+            const heading = document.createElement('h2');
+            heading.className = 'h4';
+            heading.textContent = item.tab;
+            section.append(heading);
+            addPreferences(section, item, true);
+            container.append(section);
+        }
+        if (/^addon-[a-z0-9_]+$/.test(hash)) {
+            showSettingsSection(document.getElementById('section-' + hash) ? hash : 'library');
+        }
+    }
+
+    function render(items) {
+        renderTabs(items);
+        list.replaceChildren();
+        if (!items.length) list.textContent = 'No add-ons installed.';
+        for (const item of items) {
+            const row = document.createElement('div');
+            row.className = 'list-group-item d-flex flex-wrap gap-2 align-items-center';
+            const name = document.createElement('strong');
+            name.className = 'me-auto text-break';
+            name.textContent = item.id;
+            const badge = document.createElement('span');
+            const active = item.status === 'Active';
+            const disabled = item.status === 'Disabled';
+            badge.className = 'badge text-bg-' + (active ? 'success' : disabled ? 'secondary' : 'danger');
+            badge.textContent = item.status;
+            row.append(name, badge);
+            if (item.external) {
+                const note = document.createElement('small');
+                note.textContent = 'Server managed';
+                row.append(note);
+            } else {
+                const policy = document.createElement('label');
+                policy.className = 'small';
+                const restrict = document.createElement('input');
+                restrict.type = 'checkbox';
+                restrict.checked = item.admin_only;
+                restrict.onchange = () => {
+                    const action = restrict.checked ? 'restrict' : 'unrestrict';
+                    restrict.checked = item.admin_only;
+                    update('/' + item.id + '/' + action);
+                };
+                policy.append(restrict, ' Admin-only UI');
+                row.append(policy);
+                const picker = document.createElement('input');
+                picker.type = 'file';
+                picker.accept = '.zip';
+                picker.hidden = true;
+                const replace = document.createElement('button');
+                replace.type = 'button';
+                replace.className = 'btn btn-sm btn-outline-primary';
+                replace.textContent = 'Update ZIP';
+                replace.setAttribute('aria-label', 'Update ZIP for ' + item.id);
+                replace.onclick = () => picker.click();
+                picker.onchange = () => {
+                    const file = picker.files[0];
+                    picker.value = '';
+                    if (!file) return;
+                    const warning = disabled ? 'It will remain disabled.' :
+                        'The new code will run immediately with AeroFoil permissions. Finish transfers first.';
+                    if (!confirm('Update ' + item.id + ' from ' + file.name + '?\n' +
+                        'Package files and local edits will be replaced. Saved settings are kept.\n' + warning)) return;
+                    const upload = new FormData();
+                    upload.append('file', file);
+                    update('/' + encodeURIComponent(item.id) + '/update', upload);
+                };
+                row.append(replace, picker);
+                for (const action of disabled ? ['Enable', 'Uninstall'] : ['Disable']) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'btn btn-sm btn-outline-' + (action === 'Uninstall' ? 'danger' : 'primary');
+                    button.textContent = action;
+                    button.onclick = () => {
+                        const warnings = {
+                            Enable: 'Run this code with full AeroFoil permissions?',
+                            Disable: 'Finish any pending downloads first. Already running operations may continue. Disable now?',
+                            Uninstall: 'Permanently delete this add-on and all files in its package?'
+                        };
+                        if (confirm(item.id + '\n' + warnings[action])) {
+                            update('/' + encodeURIComponent(item.id) + '/' + action.toLowerCase());
+                        }
+                    };
+                    row.append(button);
+                }
+            }
+            if (item.fields?.length) addPreferences(row, item);
+            list.append(row);
+        }
+    }
+
+    async function update(path = '', body = null) {
+        if (busy) return;
+        const inTab = !modal.classList.contains('show') && typeof body === 'string';
+        busy = true;
+        feedback.className = 'mt-3 small text-body-secondary';
+        feedback.textContent = path ? 'Applying changes...' : 'Loading...';
+        modal.querySelectorAll('form button, #addonList button').forEach(button => button.disabled = true);
+        try {
+            const headers = {'X-Addon-Token': token};
+            if (typeof body === 'string') headers['Content-Type'] = 'application/json';
+            const response = await fetch(endpoint + path, path ? {
+                method: 'POST', headers, body
+            } : {cache: 'no-store'});
+            if (response.status === 413) throw new Error('ZIP files must be at most 10 MiB.');
+            const data = await response.json();
+            if (!response.ok || !Array.isArray(data.addons)) throw new Error(data.error || 'Unable to load add-ons.');
+            if (data.token) token = data.token;
+            if (inTab) window.AeroFoil?.toast('Settings saved.');
+            render(data.addons);
+            if (data.nav) {
+                const nav = document.querySelector('#navbarNav .navbar-nav');
+                nav?.querySelectorAll('[data-addon-nav]').forEach(node => node.remove());
+                for (const entry of data.nav) {
+                    const li = document.createElement('li');
+                    li.className = 'nav-item';
+                    li.dataset.addonNav = '';
+                    const link = document.createElement('a');
+                    link.className = 'nav-link';
+                    link.href = entry.url;
+                    const icon = document.createElement('i');
+                    icon.className = 'bi me-1 ' + entry.icon;
+                    link.append(icon, entry.label);
+                    li.append(link);
+                    nav?.append(li);
+                }
+            }
+            if (path === '/install') {
+                form.reset();
+                feedback.textContent = data.id + ' installed. Enable it when ready.';
+            } else if (path.endsWith('/update')) {
+                feedback.textContent = data.id + ' updated. Saved settings were kept.';
+            } else {
+                feedback.textContent = path ? 'Changes saved.' : '';
+            }
+            if (data.clients && !path.endsWith('/settings') && typeof downloadClientCapabilities !== 'undefined') {
+                downloadClientCapabilities = data.clients;
+                populateDownloadClientTypeSelects({
+                    torrent_client: {type: getInputVal('torrentClientTypeSelect')},
+                    usenet_client: {type: getInputVal('usenetClientTypeSelect')}
+                });
+                updateTorrentClientFieldState();
+                updateUsenetClientFieldState();
+            }
+        } catch (error) {
+            if (inTab) window.AeroFoil?.toast(error.message, true);
+            feedback.className = 'mt-3 small text-danger';
+            feedback.textContent = error instanceof SyntaxError ? 'Refresh Settings and sign in again.' : error.message;
+        } finally {
+            busy = false;
+            modal.querySelectorAll('form button, #addonList button').forEach(button => button.disabled = !token);
+        }
+    }
+
+    {% if addon_tabs %}
+    document.addEventListener('DOMContentLoaded', () => update());
+    {% endif %}
+    modal.addEventListener('show.bs.modal', () => update());
+    modal.addEventListener('hidden.bs.modal', () => list.replaceChildren());
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        update('/install', new FormData(form));
+    });
+})();
+</script>

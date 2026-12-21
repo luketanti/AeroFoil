@@ -13,6 +13,7 @@ AeroFoil is a Personal library manager that turns your library into a fully cust
  - web interface for browsing the library
  - content identification
  - remote customization
+ - [optional Python add-ons](ADDONS.md) for custom pages, library tools, search providers, download clients, and notifications
 
 The project is still in development, expect things to break or change without notice.
 
@@ -44,6 +45,8 @@ The project is still in development, expect things to break or change without no
 <summary><strong>Installation</strong></summary>
 
 ## Using Docker
+
+Both Docker images include 7-Zip with the [Debian RAR plug-in](https://packages.debian.org/trixie/7zip-rar) for add-ons. Rebuild existing images to pick up the change. Add-ons can use the [download staging and library APIs](ADDONS.md#staging-downloads-and-publishing-completed-files) to keep partial downloads outside watched folders. Installable add-ons still use ZIP files.
 
 ### Docker run
 

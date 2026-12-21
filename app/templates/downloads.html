@@ -219,6 +219,7 @@
                     deleteQueuedDownload(String(item['key'] || ''), deleteButton);
                 });
                 actionCell.append(deleteButton);
+                window.AeroFoil?.actions(actionCell[0], 'download', {key: item.key});
                 row.append(actionCell);
                 body.append(row);
             });

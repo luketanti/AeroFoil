@@ -1171,6 +1171,7 @@
             const cardOverlay = $('<div class="card-img-overlay game-info"></div>');
 
             const fullTitle = getLibraryDisplayTitle(game);
+            window.AeroFoil?.bindTitle(gameCol[0], game.title_id);
             gameCol.attr('data-library-initial', getLibraryTitleInitial(fullTitle));
             const title = $('<h5 class="card-title game-title"></h5>')
                 .text(fullTitle)
@@ -1269,6 +1270,7 @@
             });
             const item = $('<div class="library-icon-item"></div>');
             item.attr('data-library-initial', getLibraryTitleInitial(fullTitle));
+            window.AeroFoil?.bindTitle(item[0], game.title_id);
             item.append(iconBtn);
 
             fragment.appendChild(item[0]);
@@ -1347,6 +1349,7 @@
                     </td>
                 </tr>
             `);
+            window.AeroFoil?.bindTitle(row[0], game.title_id);
             row.attr('data-library-initial', getLibraryTitleInitial(title));
             row.find('td').eq(4).append(statusWrap.children().length ? statusWrap : '-');
             tbody.append(row);
@@ -2658,7 +2661,7 @@
         const dlcTabActive = activeDetailsTab === 'dlc';
         const cheatsTabActive = activeDetailsTab === 'cheats';
 
-        if (dlcList.length > 0 || availableCheats.length > 0) {
+        if (dlcList.length > 0 || availableCheats.length > 0 || window.AeroFoil?.has('tab')) {
             $('#detailsVersions').html(`
                         ${actionRow}
                         ${libraryFilesRow}
@@ -2714,6 +2717,7 @@
                 </div>
             `);
         }
+        window.AeroFoil?.details(game.title_id);
         setDetailsStatus('', 'muted');
     }
 
