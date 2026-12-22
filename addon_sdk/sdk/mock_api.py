@@ -129,6 +129,7 @@ class MockAPI(_host.Registration):
         self.host = host
         self.name = name = _host.read_manifest(folder)
         manifest = json.loads((folder / "addon.json").read_text(encoding="utf-8"))
+        self.version = manifest.get("version")
         fields = _host.schema(manifest)
         values = {key: field["default"] for key, field in fields.items()}
         for key, value in settings.items():

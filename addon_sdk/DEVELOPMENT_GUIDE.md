@@ -6,12 +6,15 @@ Run commands from the extracted kit root in a writable directory. Copy a starter
 python -c "import shutil; shutil.copytree('templates/minimal', 'welcome_note')"
 ```
 
+Use [release versions](ADDONS.md#add-on-versions) in new packages. Increment `version` for each release while keeping the same ID and API level. Both the SDK validator and packager check this field. The mock host exposes `api.version`.
+
 Change `welcome_note/addon.json` to the following.
 
 ```json
 {
     "id": "welcome_note",
     "api": 1,
+    "version": "1.0.0",
     "settings": {
         "message": {"type": "text", "label": "Profile greeting", "default": "Hello!"}
     }

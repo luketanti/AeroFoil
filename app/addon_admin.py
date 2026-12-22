@@ -13,7 +13,7 @@ import zlib
 
 from flask import Blueprint, current_app, jsonify, request, session
 
-from app.addons import IDENTIFIER, addons, read_manifest
+from app.addons import IDENTIFIER, InvalidVersion, addons, read_manifest, version_key
 from app.addon_settings import Preferences
 from app.addon_ui import contributions
 from app.auth import access_required
@@ -113,6 +113,14 @@ class InstalledAddons:
                 self.registry.status[folder.name] = "Failed to load"
                 logger.exception("Could not restore add-on %s", folder.name)
 
+    def release(self, name):
+        package, _ = self.locations(name)
+        try:
+            return read_manifest(package, details=True).get("version")
+        except (OSError, ValueError, RecursionError):
+            # A damaged installation can still be repaired by replacing its ZIP.
+            return None
+
     def inventory(self):
         result = [{"id": name, "status": self.registry.status[name], "external": True}
                   for name in sorted(self.external)]
@@ -125,7 +133,9 @@ class InstalledAddons:
             item["tab"] = registration.ui.settings_tab if registration else None
             if not item["external"]:
                 item["admin_only"] = (self.root / item["id"] / "admin-only").exists()
+            item["version"] = None
             try:
+                item["version"] = self.release(item["id"])
                 item["fields"] = self.preferences(item["id"]).public_fields()
             except (OSError, ValueError, RecursionError, AddonError):
                 item["fields"] = []
@@ -235,19 +245,39 @@ class InstalledAddons:
                 raise AddonError("Recovery failed. Restart AeroFoil and check the server log.") from recovery_error
             raise AddonError("Update failed. The previous package was restored. Check the server log.") from exc
 
-    def install(self, stream, *, update_id=None):
+    def install(self, stream, *, update_id=None, preview=False, confirmation=None):
         self.root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".install-") as staging:
             package = Path(staging) / "content" / "package"
             package.mkdir(parents=True)
             try:
                 name = extract_package(stream, package)
+            except InvalidVersion as exc:
+                raise AddonError(str(exc)) from exc
             except (zipfile.BadZipFile, ValueError, RecursionError, NotImplementedError, EOFError,
                     zlib.error, FileExistsError, NotADirectoryError) as exc:
                 raise AddonError("Invalid ZIP or incompatible add-on manifest.") from exc
             if update_id is not None:
                 if name != update_id:
                     raise AddonError("The ZIP ID must match the add-on you selected.")
+                if name in self.external:
+                    raise AddonError("Server-managed add-ons cannot be updated here.")
+                current = self.release(name)
+                incoming = read_manifest(package, details=True).get("version")
+                change = "update"
+                if current and incoming:
+                    old, new = version_key(current), version_key(incoming)
+                    change = "upgrade" if new > old else "downgrade" if new < old else "reinstall"
+                elif current:
+                    change = "remove_version"
+                enabled = (self.root / name / "enabled").is_file()
+                comparison = dict(current=current, incoming=incoming, change=change, enabled=enabled)
+                if preview:
+                    return comparison
+                if confirmation is not None and confirmation != comparison:
+                    raise AddonError("The add-on changed. Review the ZIP again.")
+                if change in ("downgrade", "remove_version") and confirmation is None:
+                    raise AddonError("Confirm the version change before replacing this add-on.")
                 self._replace_package(name, package)
                 return name
             folder = self.root / name
@@ -316,12 +346,22 @@ def manage_addons(name=None, action=None):
         return jsonify(error="Reopen the add-on manager and try again."), 403
     try:
         with installed.lock:
-            if name is None or action == "update":
+            if name is None or action in ("update", "preview"):
                 request.max_content_length = MAX_ZIP + 65536
                 upload = request.files.get("file")
                 if not upload or not upload.filename.lower().endswith(".zip"):
                     raise AddonError("Choose a ZIP file.")
-                name = installed.install(upload.stream, update_id=name)
+                if action == "preview":
+                    return jsonify(installed.install(upload.stream, update_id=name, preview=True))
+                confirmation = None
+                if name and "confirmation" in request.form:
+                    try:
+                        confirmation = current_app.json.loads(request.form["confirmation"])
+                    except (ValueError, RecursionError) as exc:
+                        raise AddonError("Invalid version confirmation.") from exc
+                    if not isinstance(confirmation, dict):
+                        raise AddonError("Invalid version confirmation.")
+                name = installed.install(upload.stream, update_id=name, confirmation=confirmation)
             elif action == "settings":
                 request.max_content_length = 1024 * 1024
                 installed.save_settings(name, request.get_json(silent=True))

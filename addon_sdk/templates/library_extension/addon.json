@@ -1,5 +1,6 @@
 {
     "id": "library_extension",
+    "version": "1.0.0",
     "api": 1,
     "settings": {}
 }

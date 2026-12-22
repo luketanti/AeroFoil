@@ -42,7 +42,7 @@ def definitions(module):
 def host_code():
     # Keep only standard-library declarations. Never import or start the server.
     exports = {
-        "addons": "API_VERSION IDENTIFIER read_manifest Registration",
+        "addons": "API_VERSION IDENTIFIER InvalidVersion version_key read_manifest Registration",
         "addon_settings": "_validate schema",
         "addon_admin": "MAX_ZIP MAX_EXPANDED AddonError _reserved extract_package",
         "addon_ui": "SLOTS _file UI",
@@ -85,9 +85,9 @@ def reference():
             for field, (_, name) in classes.items():
                 if field:
                     stub.append(f"    {field}: {name}")
-            stub.extend(["    name: str", "    settings: Mapping[str, Any]",
+            stub.extend(["    name: str", "    version: str | None", "    settings: Mapping[str, Any]",
                          "    def current_user(self) -> dict | None: ..."])
-            doc.append("api.name\napi.settings\napi.current_user()")
+            doc.append("api.name\napi.version\napi.settings\napi.current_user()")
         for method in node.body:
             if not isinstance(method, ast.FunctionDef) or method.name.startswith("_"):
                 continue

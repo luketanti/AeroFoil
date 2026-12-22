@@ -201,7 +201,10 @@
             const disabled = item.status === 'Disabled';
             badge.className = 'badge text-bg-' + (active ? 'success' : disabled ? 'secondary' : 'danger');
             badge.textContent = item.status;
-            row.append(name, badge);
+            const version = document.createElement('span');
+            version.className = 'badge text-bg-secondary text-break text-wrap';
+            version.textContent = item.version ? 'v' + item.version : 'Unversioned';
+            row.append(name, version, badge);
             if (item.external) {
                 const note = document.createElement('small');
                 note.textContent = 'Server managed';
@@ -233,13 +236,9 @@
                     const file = picker.files[0];
                     picker.value = '';
                     if (!file) return;
-                    const warning = disabled ? 'It will remain disabled.' :
-                        'The new code will run immediately with AeroFoil permissions. Finish transfers first.';
-                    if (!confirm('Update ' + item.id + ' from ' + file.name + '?\n' +
-                        'Package files and local edits will be replaced. Saved settings are kept.\n' + warning)) return;
                     const upload = new FormData();
                     upload.append('file', file);
-                    update('/' + encodeURIComponent(item.id) + '/update', upload);
+                    update('/' + encodeURIComponent(item.id) + '/update', upload, item.id);
                 };
                 row.append(replace, picker);
                 for (const action of disabled ? ['Enable', 'Uninstall'] : ['Disable']) {
@@ -265,7 +264,7 @@
         }
     }
 
-    async function update(path = '', body = null) {
+    async function update(path = '', body = null, updateId = null) {
         if (busy) return;
         const inTab = !modal.classList.contains('show') && typeof body === 'string';
         busy = true;
@@ -275,6 +274,31 @@
         try {
             const headers = {'X-Addon-Token': token};
             if (typeof body === 'string') headers['Content-Type'] = 'application/json';
+            if (updateId) {
+                feedback.textContent = 'Checking ZIP version...';
+                const preview = await fetch(endpoint + '/' + encodeURIComponent(updateId) + '/preview', {
+                    method: 'POST', headers, body
+                });
+                if (preview.status === 413) throw new Error('ZIP files must be at most 10 MiB.');
+                const info = await preview.json();
+                if (!preview.ok) throw new Error(info.error || 'Unable to inspect ZIP.');
+                const action = {upgrade: 'Upgrade', reinstall: 'Reinstall', downgrade: 'Downgrade',
+                    remove_version: 'Replace with an unversioned package', update: 'Update'}[info.change];
+                const label = version => version ? 'v' + version : 'Unversioned';
+                const warning = info.enabled
+                    ? 'The new code will run immediately with AeroFoil permissions. Finish transfers first.'
+                    : 'It will remain disabled.';
+                const risk = ['downgrade', 'remove_version'].includes(info.change)
+                    ? 'Older code may be incompatible with saved data. Back up your data first.\n' : '';
+                if (!confirm(action + ' ' + updateId + ' using ' + body.get('file').name + '?\n' +
+                    'Installed: ' + label(info.current) + '\nSelected ZIP: ' + label(info.incoming) + '\n' +
+                    risk + 'Package files and local edits will be replaced. Saved settings are kept.\n' + warning)) {
+                    feedback.textContent = 'Update cancelled.';
+                    return;
+                }
+                body.append('confirmation', JSON.stringify(info));
+                feedback.textContent = 'Applying update...';
+            }
             const response = await fetch(endpoint + path, path ? {
                 method: 'POST', headers, body
             } : {cache: 'no-store'});
@@ -301,11 +325,13 @@
                     nav?.append(li);
                 }
             }
+            const version = data.addons.find(item => item.id === data.id)?.version;
+            const release = data.id + (version ? ' v' + version : '');
             if (path === '/install') {
                 form.reset();
-                feedback.textContent = data.id + ' installed. Enable it when ready.';
+                feedback.textContent = release + ' installed. Enable it when ready.';
             } else if (path.endsWith('/update')) {
-                feedback.textContent = data.id + ' updated. Saved settings were kept.';
+                feedback.textContent = release + ' updated. Saved settings were kept.';
             } else {
                 feedback.textContent = path ? 'Changes saved.' : '';
             }

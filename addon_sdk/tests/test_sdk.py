@@ -40,8 +40,15 @@ class ToolkitTests(unittest.TestCase):
             package(self.source, dest, force=True)
         self.assertEqual(dest.read_bytes(), before)
 
+    def test_release_version(self):
+        manifest = {"api": 1, "id": "fixture", "version": "1.2.0-rc.2+local"}
+        (self.source / "addon.json").write_text(json.dumps(manifest))
+        (self.source / "__init__.py").write_text("def register(api): pass")
+        with MockHost() as host:
+            self.assertEqual(host.load(self.source).version, manifest["version"])
+
     def test_invalid_manifests(self):
-        for change in ({"api": True}, {"id": "bad-id"}, {"settings": {"x": {"type": "secret", "default": "fixture"}}},
+        for change in ({"version": "1.02.0"}, {"version": 1}, {"api": True}, {"id": "bad-id"}, {"settings": {"x": {"type": "secret", "default": "fixture"}}},
                        {"settings": {"x": {"type": "integer", "min": 2, "max": 1}}}):
             manifest = {"api": 1, "id": "fixture", **change}
             (self.source / "addon.json").write_text(json.dumps(manifest))

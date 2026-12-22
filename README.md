@@ -46,7 +46,7 @@ The project is still in development, expect things to break or change without no
 
 ## Using Docker
 
-Both Docker images include 7-Zip with the [Debian RAR plug-in](https://packages.debian.org/trixie/7zip-rar) for library uploads and add-ons. Rebuild existing images to pick up the change. Add-ons can use the [download staging and library APIs](ADDONS.md#staging-downloads-and-publishing-completed-files) to keep partial downloads outside watched folders. Installable add-ons still use ZIP files.
+Both Docker images include 7-Zip with the [Debian RAR plug-in](https://packages.debian.org/trixie/7zip-rar) for library uploads and add-ons. Rebuild existing images to pick up the change. Add-ons can use the [download staging and library APIs](ADDONS.md#staging-downloads-and-publishing-completed-files) to keep partial downloads outside watched folders. The add-on manager shows [installed release versions](ADDONS.md#add-on-versions) and previews version changes before applying ZIP updates.
 
 ### Docker run
 

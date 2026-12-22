@@ -1,5 +1,6 @@
 {
     "id": "local_catalog",
+    "version": "1.0.0",
     "api": 1,
     "settings": {
         "on_rebuild": {

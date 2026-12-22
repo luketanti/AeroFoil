@@ -23,10 +23,10 @@ def register(api):
 """
 
 
-def archive(prefix="", source=SOURCE, extra=None, name="fixture", settings=None):
+def archive(prefix="", source=SOURCE, extra=None, name="fixture", settings=None, **metadata):
     stream = BytesIO()
     with ZipFile(stream, "w") as package:
-        package.writestr(prefix + "addon.json", json.dumps({"id": name, "api": 1, "settings": settings or {}}))
+        package.writestr(prefix + "addon.json", json.dumps({"id": name, "api": 1, "settings": settings or {}, **metadata}))
         package.writestr(prefix + "__init__.py", source)
         if extra:
             package.writestr(extra, "example")
@@ -67,6 +67,42 @@ class AddonAdminTests(unittest.TestCase):
     def update_zip(self, stream, headers=None):
         return self.http.post("/api/addons/fixture/update", headers=self.headers if headers is None else headers,
                               data={"file": (stream, "new.zip")})
+
+    def test_release_preview_and_confirmation(self):
+        def preview(version):
+            return self.http.post("/api/addons/fixture/preview", headers=self.headers,
+                                  data={"file": (archive(version=version), "next.zip")}).json
+
+        def confirm(version, comparison):
+            return self.http.post("/api/addons/fixture/update", headers=self.headers, data={
+                "file": (archive(version=version), "next.zip"), "confirmation": json.dumps(comparison)})
+
+        self.assertIsNone(self.upload(archive()).json["addons"][0]["version"])
+        self.assertEqual(self.update_zip(archive(version="1.9")).status_code, 200)
+        self.action("enable")
+        original = self.registry.registrations["fixture"]
+        self.assertEqual(original.version, "1.9")
+        self.assertEqual(preview("1.9.0+build")["change"], "reinstall")
+        upgrade = preview("1.10.0-rc.2")
+        self.assertEqual(upgrade["change"], "upgrade")
+        self.assertIs(original, self.registry.registrations["fixture"])
+        self.assertEqual(confirm("1.10.0-rc.2", upgrade).status_code, 200)
+        self.assertEqual(preview("1.10.0-rc.10")["change"], "upgrade")
+        self.assertEqual(preview("1.10.0")["change"], "upgrade")
+        downgrade = preview("1.8.0")
+        self.assertEqual(downgrade["change"], "downgrade")
+        self.assertEqual(self.update_zip(archive(version="1.8.0")).status_code, 400)
+        self.assertEqual(self.update_zip(archive()).status_code, 400)
+        self.assertEqual(confirm("1.7.0", downgrade).status_code, 400)
+        self.assertEqual(confirm("1.8.0", downgrade).json["addons"][0]["version"], "1.8.0")
+        self.assertEqual(self.update_zip(archive(version="2.0.0", source="raise RuntimeError()")).status_code, 400)
+        self.assertEqual(self.registry.registrations["fixture"].version, "1.8.0")
+
+    def test_invalid_versions(self):
+        for version in (None, 1, "", "1.01.0", "1.2.3-01", "1.0.0+", "1.2.3-" + "x" * 128):
+            response = self.upload(archive(version=version))
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.store.inventory(), [])
 
     def test_addon_data_survives_zip_update_and_disable_until_uninstall(self):
         self.upload(archive())

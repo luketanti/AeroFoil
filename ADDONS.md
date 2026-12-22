@@ -34,6 +34,16 @@ Open the example's **Settings** and enable reports after rebuilds or set an hour
 
 Packages explicitly listed in `AEROFOIL_ADDONS` continue to load from `AEROFOIL_ADDONS_DIR` (default `config/addons` under the application directory). They appear as **Server managed** and have server-controlled activation and removal. Their declared preferences can be edited in Settings. Server-managed IDs take precedence over ZIP packages with the same ID.
 
+## Add-on versions
+
+Set `"version": "1.0.0"` in `addon.json`. This is the add-on release. Keep `"api": 1` for the AeroFoil API level and keep the same `id` across releases. The manager reads the manifest, regardless of ZIP filename. A missing version displays as **Unversioned**. No migration is needed for packages without a version.
+
+Use semantic versions up to 128 characters. Increase the patch for fixes, the minor for compatible features and the major for breaking changes. AeroFoil accepts `1.8` as equivalent to `1.8.0`. Use strings without a leading v. Prereleases sort before the final release, so `1.2.0-rc.2` precedes `1.2.0-rc.10` and both precede `1.2.0`. Build metadata such as `+local` displays but does not affect precedence. Numeric release components and numeric prerelease identifiers cannot have leading zeros.
+
+**Update ZIP** previews the installed and selected releases before replacing files. Equal versions allow reinstalls. Downgrades and replacements that remove a version require explicit confirmation. Back up stored data before downgrading. Package rollback on activation failure does not reverse data changes made by add-on code.
+
+Inside `register(api)`, read `api.version` for the declared string or `None` if omitted. Use `getattr(api, "version", None)` on older hosts. The SDK validator checks the same rules as AeroFoil.
+
 ## Write an add-on for API 1
 
 ### Standalone development kit
@@ -42,7 +52,7 @@ From the repository root, run `python tools/build_addon_sdk.py`. Give the result
 
 Extract the kit and follow its README. Run `python tools/validate_addon.py templates/minimal` and `python tools/package_addon.py templates/minimal` inside the extracted folder. Upload the resulting individual `dist/minimal.zip` through Settings. Keep the SDK itself outside AeroFoil's installed add-ons.
 
-Use a folder named after your ID. IDs and provider and client names start with a lowercase ASCII letter and contain up to 63 lowercase letters, digits or underscores. Include an `addon.json` manifest like `{"id": "my_provider", "api": 1}`. The folder name and ID must match. Define `register(api)` in `__init__.py`. Relative imports work inside the package.
+Use a folder named after your ID. IDs and provider and client names start with a lowercase ASCII letter and contain up to 63 lowercase letters, digits or underscores. Include an `addon.json` manifest like `{"id": "my_provider", "api": 1, "version": "1.0.0"}`. The folder name and ID must match. Define `register(api)` in `__init__.py`. Relative imports work inside the package.
 
 ```python
 import logging
@@ -68,6 +78,7 @@ Declare fields in `addon.json`. The [example manifest](examples/addons/local_cat
 {
   "id": "library_report",
   "api": 1,
+  "version": "1.0.0",
   "settings": {
     "hours": {"type": "integer", "label": "Interval in hours", "min": 1, "max": 168, "default": 6},
     "after_scan": {"type": "boolean", "label": "Report after rebuilds", "default": false},

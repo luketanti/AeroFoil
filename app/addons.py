@@ -19,7 +19,28 @@ _enriching = ContextVar('addon_enriching', default=False)
 IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,62}")
 
 
-def read_manifest(folder):
+class InvalidVersion(ValueError):
+    pass
+
+
+def version_key(value):
+    """SemVer precedence, accepting a short major.minor release as major.minor.0."""
+    match = isinstance(value, str) and len(value) <= 128 and re.fullmatch(
+        r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?"
+        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+        r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", value)
+    if not match:
+        raise InvalidVersion("Invalid add-on version. Use a string such as 1.2.0 or 1.2.0-beta.1.")
+    major, minor, patch, prerelease = match.groups()
+    parts = []
+    for part in prerelease.split(".") if prerelease else ():
+        if part.isdigit() and len(part) > 1 and part.startswith("0"):
+            raise InvalidVersion("Numeric prerelease identifiers cannot have leading zeros.")
+        parts.append((0, int(part)) if part.isdigit() else (1, part))
+    return int(major), int(minor), int(patch or 0), not prerelease, tuple(parts)
+
+
+def read_manifest(folder, *, details=False):
     manifest = json.loads((folder / "addon.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or type(manifest.get("api")) is not int or manifest["api"] != API_VERSION:
         raise ValueError("Incompatible add-on manifest")
@@ -28,7 +49,9 @@ def read_manifest(folder):
         raise ValueError("Invalid add-on ID")
     from app.addon_settings import schema
     schema(manifest)
-    return name
+    if "version" in manifest:
+        version_key(manifest["version"])
+    return manifest if details else name
 
 
 def _forget_package(key):
@@ -45,6 +68,7 @@ class Registration:
         from app.addon_ui import UI
 
         self.name = name
+        self.version = None
         self.events = addon_services.Events(registry, name)
         self.services = addon_services.Services(registry, name)
         self.hooks = addon_services.Hooks(registry, name)
@@ -132,13 +156,15 @@ class Addons:
     def activate(self, name, folder, settings=None, *, admin_only=False, storage_path=None):
         from app.downloads.client import register_addon_clients
 
-        if name in self.registrations or read_manifest(folder) != name:
+        manifest = read_manifest(folder, details=True)
+        if name in self.registrations or manifest["id"] != name:
             raise ValueError("Duplicate or mismatched add-on ID")
 
         key = "_aerofoil_addon_" + name
         spec = importlib.util.spec_from_file_location(key, folder / "__init__.py")
         module = importlib.util.module_from_spec(spec)
         registration = Registration(settings, name=name, folder=folder, registry=self, storage_path=storage_path)
+        registration.version = manifest.get("version")
         sys.modules[key] = module
         try:
             spec.loader.exec_module(module)

@@ -149,7 +149,10 @@ class AddonUITests(unittest.TestCase):
         html = self.client.get("/upload").get_data(as_text=True)
         self.assertIn("library-upload.js", html)
         self.assertIn("AeroFoil.library.upload", html)
-        self.assertIn('accept=".nsp,.nsz,.xci,.xcz,.zip,.rar"', html)
+        picker = html.split('id="uploadFilesInput"', 1)[1].split('>', 1)[0]
+        self.assertIn("multiple", picker)
+        self.assertNotIn("accept=", picker)  # Numbered archive volumes must remain selectable.
+        self.assertIn("AeroFoil.library.groupFiles", html)
         self.assertIn("extracting", html)
         self.assertIn(self.headers["X-Addon-UI-Token"], html)
 
