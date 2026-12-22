@@ -1,5 +1,6 @@
 """UI contributions belong to one registration and never modify Flask's route map."""
 import hmac
+from itertools import islice
 from pathlib import Path
 import re
 import secrets
@@ -19,6 +20,17 @@ def _allowed(permission):
     if permission == "user":
         return not current_user.frozen
     return bool(current_user.has_access(permission))
+
+
+SLOTS = {
+    "library": "shop", "requests": "shop", "profile": "user", "saves": "backup",
+    "activity": "admin", "users": "admin", "manage": "admin", "upload": "admin", "cheats": "admin",
+}
+
+
+def _visible(entry):
+    placement = entry.get("placement")
+    return _allowed(entry["permission"]) and (not placement or _allowed(SLOTS[placement]))
 
 
 def _file(folder, filename, extensions):
@@ -86,8 +98,19 @@ class UI:
     def add_title_tab(self, label, callback, *, id="details", permission="admin"):
         self._add("tab", id, label, callback, permission)
 
-    def add_widget(self, label, callback, *, id="summary", permission="admin"):
-        self._add("widget", id, label, callback, permission)
+    def _place(self, placement, kind, key, label, callback, permission):
+        if placement not in SLOTS:
+            raise ValueError("Unknown add-on placement")
+        self._add(kind, key, label, callback, permission)["placement"] = placement
+
+    def add_widget(self, label, callback, *, id="summary", permission="admin", placement="library"):
+        self._place(placement, "widget", id, label, callback, permission)
+
+    def add_action(self, placement, label, callback, *, id="action", permission="admin"):
+        self._place(placement, "action", id, label, callback, permission)
+
+    def add_library_filter(self, label, callback, *, id="collection", permission="admin"):
+        self._place("library", "filter", id, label, callback, permission)
 
     def add_download_action(self, label, callback, *, id="download"):
         self._add("download", id, label, callback, "admin")
@@ -110,7 +133,7 @@ class UI:
 
 @routes.app_context_processor
 def contributions():
-    nav, controls, settings = [], [], []
+    nav, controls, settings, filters = [], [], [], []
     if current_user.is_authenticated:
         for name, registration in list(addons.registrations.items()):
             ui = registration.ui
@@ -122,13 +145,17 @@ def contributions():
             if ui.settings_tab and _allowed("admin"):
                 settings.append(dict(name=name, label=ui.settings_tab))
             for (kind, key), entry in ui.entries.items():
-                if kind not in ("page", "api", "upload") and _allowed(entry["permission"]):
-                    controls.append(dict(kind=kind, label=entry["label"], url=url_for(
+                if kind in ("page", "api", "upload") or not _visible(entry):
+                    continue
+                if kind == "filter":
+                    filters.append(dict(value=f"{name}.{key}", label=entry["label"]))
+                else:
+                    controls.append(dict(kind=kind, label=entry["label"], placement=entry.get("placement"), url=url_for(
                         "addon_ui.invoke", name=name, kind=kind, key=key)))
     token = ""
     if controls or settings or request.blueprint == routes.name or request.endpoint == 'settings_page':
         token = session.setdefault("addon_ui_token", secrets.token_hex(32))
-    return dict(addon_nav=nav, addon_controls=controls, addon_tabs=settings, addon_ui_token=token)
+    return dict(addon_filters=filters, addon_nav=nav, addon_controls=controls, addon_tabs=settings, addon_ui_token=token)
 
 
 def _entry(name, kind, key):
@@ -138,9 +165,22 @@ def _entry(name, kind, key):
         abort(404)
     if registration.ui.admin_only and not _allowed("admin"):
         abort(403)
-    if not _allowed(entry["permission"]):
+    if not _visible(entry):
         abort(403)
     return entry
+
+
+def library_filter(value):
+    name, _, key = value.partition(".")
+    entry = _entry(name, "filter", key)
+    try:
+        ids = list(islice(entry["callback"](), 10001))
+        if len(ids) > 10000 or any(not isinstance(i, str) or not re.fullmatch("[0-9A-Fa-f]{16}", i) for i in ids):
+            raise ValueError("Expected up to 10000 title IDs")
+        return {i.upper() for i in ids}
+    except (Exception, SystemExit):
+        current_app.logger.exception("Add-on library filter failed for %s", value)
+        abort(500)
 
 
 @routes.after_request
@@ -176,7 +216,7 @@ def asset(name, page_id, filename):
 
 @routes.post("/<name>/<kind>/<key>")
 def invoke(name, kind, key):
-    if kind == "page":
+    if kind in ("page", "filter"):
         abort(404)
     entry = _entry(name, kind, key)
     token = session.get("addon_ui_token", "")

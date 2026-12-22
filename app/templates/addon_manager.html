@@ -251,7 +251,7 @@
                         const warnings = {
                             Enable: 'Run this code with full AeroFoil permissions?',
                             Disable: 'Finish any pending downloads first. Already running operations may continue. Disable now?',
-                            Uninstall: 'Permanently delete this add-on and all files in its package?'
+                            Uninstall: 'Permanently delete this add-on, its settings and its stored data for all users?'
                         };
                         if (confirm(item.id + '\n' + warnings[action])) {
                             update('/' + encodeURIComponent(item.id) + '/' + action.toLowerCase());

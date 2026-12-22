@@ -56,7 +56,11 @@
         spinner.setAttribute('aria-label', 'Loading');
         (target || button).prepend(spinner);
         try {
-            show(target, await call(item.url, payload));
+            const result = await call(item.url, payload);
+            show(target, result);
+            if (button && result?.refresh_library === true) {
+                window.dispatchEvent(new Event('aerofoil:refresh-library'));
+            }
         } catch (error) {
             if (target) target.textContent = error.message;
             else toast(error.message, true);
@@ -66,8 +70,9 @@
         }
     }
 
-    function actions(parent, kind, payload, classes = 'btn btn-sm btn-outline-secondary ms-1') {
+    function actions(parent, kind, payload, classes = 'btn btn-sm btn-outline-secondary ms-1', placement) {
         for (const item of controls(kind)) {
+            if (placement && item.placement !== placement) continue;
             const button = element('button', classes, item.label);
             button.type = 'button';
             button.onclick = event => {
@@ -152,10 +157,15 @@
             actions(group, 'library', {});
             toolbar.append(group);
         }
-        if (toolbar && controls('widget').length) {
+        function renderSlot(host, placement) {
+            const items = controls('widget').filter(item => item.placement === placement);
+            const buttons = element('div', 'd-flex flex-wrap gap-2 mb-3');
+            actions(buttons, 'action', {}, undefined, placement);
+            if (buttons.childElementCount) host.append(buttons);
+            if (!items.length) return;
             const widgets = element('div', 'row g-2 mb-3');
-            toolbar.before(widgets);
-            for (const item of controls('widget')) {
+            host.append(widgets);
+            for (const item of items) {
                 const col = element('div', 'col-sm-6 col-xl-4');
                 const card = element('div', 'card card-body h-100');
                 const body = element('div', 'mt-2');
@@ -165,6 +175,12 @@
                 run(item, {}, null, body);
             }
         }
+        if (toolbar) {
+            const host = element('div', '');
+            toolbar.before(host);
+            renderSlot(host, 'library');
+        }
+        document.querySelectorAll('[data-addon-slot]').forEach(host => renderSlot(host, host.dataset.addonSlot));
         document.querySelectorAll('#addonPage [data-endpoint]').forEach(button => {
             button.onclick = () => run({url: button.dataset.endpoint}, {}, button, button.nextElementSibling);
         });

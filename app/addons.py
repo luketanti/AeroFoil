@@ -11,6 +11,7 @@ import sys
 from types import MappingProxyType
 
 from app.constants import CONFIG_DIR
+from app import addon_services
 
 logger = logging.getLogger(__name__)
 API_VERSION = 1
@@ -37,12 +38,19 @@ def _forget_package(key):
 
 
 class Registration:
-    def __init__(self, settings=None, *, name=None, folder=None):
+    def __init__(self, settings=None, *, name=None, folder=None, registry=None, storage_path=None):
         from app.addon_api import Downloads, Library, Locations, RecurringJobs
         from app.addon_settings import schema
 
         from app.addon_ui import UI
 
+        self.name = name
+        self.events = addon_services.Events(registry, name)
+        self.services = addon_services.Services(registry, name)
+        self.hooks = addon_services.Hooks(registry, name)
+        self.current_user = addon_services.current_viewer
+        self.storage = addon_services.Storage(storage_path or Path(CONFIG_DIR) / "addon_data" / f"{name}.sqlite3")
+        self.cleanup = []
         self.ui = UI(name, folder)
         self.settings = MappingProxyType(dict(settings or {}))
         self.library = Library(name)
@@ -54,6 +62,19 @@ class Registration:
         self.clients = []
         self.metadata = []
         self.listeners = []
+
+    def on_disable(self, callback):
+        if not callable(callback):
+            raise ValueError("Expected a callable")
+        self.cleanup.append(callback)
+
+    def close(self):
+        self.scheduler.stop()
+        while self.cleanup:
+            try:
+                self.cleanup.pop()()
+            except (Exception, SystemExit):
+                logger.exception("Could not release resources for %s", self.name)
 
     def register_search_provider(self, name, search):
         if not IDENTIFIER.fullmatch(name) or name == "prowlarr" or not callable(search):
@@ -107,7 +128,7 @@ class Addons:
             except (Exception, SystemExit):
                 logger.exception("Could not load add-on %r", name)
 
-    def activate(self, name, folder, settings=None, *, admin_only=False):
+    def activate(self, name, folder, settings=None, *, admin_only=False, storage_path=None):
         from app.downloads.client import register_addon_clients
 
         if name in self.registrations or read_manifest(folder) != name:
@@ -116,8 +137,8 @@ class Addons:
         key = "_aerofoil_addon_" + name
         spec = importlib.util.spec_from_file_location(key, folder / "__init__.py")
         module = importlib.util.module_from_spec(spec)
+        registration = Registration(settings, name=name, folder=folder, registry=self, storage_path=storage_path)
         sys.modules[key] = module
-        registration = Registration(settings, name=name, folder=folder)
         try:
             spec.loader.exec_module(module)
             module.register(registration)
@@ -135,7 +156,7 @@ class Addons:
             self.status[name] = "Active"
             logger.info("Loaded add-on %s", name)
         except BaseException:
-            registration.scheduler.stop()
+            registration.close()
             _forget_package(key)
             raise
 
@@ -144,7 +165,7 @@ class Addons:
 
         registration = self.registrations.pop(name, None)
         if registration:
-            registration.scheduler.stop()
+            registration.close()
             unregister_addon_clients(registration.clients)
             self.providers = {k: v for k, v in self.providers.items() if k not in registration.providers}
             self.listeners = [fn for package in self.registrations.values() for fn in package.listeners]
@@ -169,7 +190,14 @@ class Addons:
         finally:
             _enriching.reset(token)
 
+    def emit(self, event, payload):
+        addon_services.dispatch(self, event, payload)
+
+    def filter_text(self, hook, text):
+        return addon_services.filter_text(self, hook, text)
+
     def library_changed(self):
+        self.emit("library.rebuilt", {})
         for callback in self.listeners:
             try:
                 callback()

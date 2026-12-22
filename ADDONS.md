@@ -6,7 +6,7 @@ Admins can manage Python add-ons under **Settings → Add-ons** without editing 
 
 1. Choose a ZIP and click **Install**. Include `addon.json`, `__init__.py` and any supporting files at the archive root or inside one top-level folder. Use a stored or deflated ZIP up to 10 MiB, 512 entries and 32 MiB unpacked. Encrypted files and links are rejected.
 2. Review the installed ID and click **Enable** to run its code. Installation alone leaves it disabled. Enablement persists across restarts in `config/installed_addons` under the application directory. Keep this directory on a writable, persistent volume. The stock Docker Compose config mount covers it.
-3. **Disable** removes the registered callbacks and clients immediately. Already running calls can finish. Finish pending downloads before disabling their client. To remove a package, disable it and click **Uninstall**. This permanently deletes its package files, including edits. Back up any custom data first. Duplicate IDs never overwrite an existing package.
+3. **Disable** removes the registered callbacks and clients immediately. Already running calls can finish. Finish pending downloads before disabling their client. To remove a package, disable it and click **Uninstall**. This permanently deletes its package files, settings and stored data for all accounts. Back up any custom data first. Duplicate IDs never overwrite an existing package.
 
 Disabling cannot reverse arbitrary Python side effects such as threads an add-on started. Restart the server to clear those. Live registration targets AeroFoil's default single-process server. If using multiple worker processes, restart them together after changes.
 
@@ -14,9 +14,15 @@ Disabling cannot reverse arbitrary Python side effects such as threads an add-on
 
 1. Finish any running transfers and back up custom files inside the package, such as a locally edited catalog. The ZIP replaces the entire package directory.
 2. In **Settings → Add-ons**, click **Update ZIP** beside the installed add-on, select its new ZIP and confirm. Use the same manifest ID. **Install** still refuses duplicate IDs. Server-managed packages must be updated on the server.
-3. Check the status and review new settings. Saved values, credentials and the **Admin-only UI** choice are kept. New fields start with their declared defaults. Enabled packages reload immediately. Disabled packages stay disabled and their code runs only on enablement.
+3. Check the status and review new settings. Stored add-on data, saved values, credentials and the **Admin-only UI** choice are kept. New fields start with their declared defaults. Enabled packages reload immediately. Disabled packages stay disabled and their code runs only on enablement.
 
 AeroFoil checks the ZIP, manifest, entry point syntax and saved settings before replacement. If loading an enabled replacement fails, AeroFoil restores the previous package and tries to restart it. Rollback cannot undo external side effects from Python code. Use only trusted updates.
+
+### Try Personal shelf
+
+Zip [personal_shelf](examples/addons/personal_shelf) and enable it. Sign in with shop access. Right-click a title or open its details and choose **Toggle My shelf**. Select **My shelf** on the library toolbar to see your collection. The title tab shows membership and Profile shows your count. A second account starts with a separate shelf. Enable activity tracking in the add-on settings to show aggregate counts on Activity. Only events observed while tracking is enabled count. Switching tracking off retains the totals.
+
+The example works independently of download providers. With both examples enabled, the Local catalog library widget also reads the current viewer's shelf count through an optional service.
 
 ### Try the local catalog
 
@@ -95,6 +101,66 @@ def register(api):
 Register jobs during `register(api)`. Combine `hours` and `minutes` for intervals from one minute through 365 days. The first run occurs after one interval. AeroFoil skips overlapping ticks of the same job. Jobs run inside the Flask application context. Disabling an add-on cancels future ticks. Re-enabling, reloading settings or restarting starts a fresh interval.
 
 `api.on_library_change(callback)` runs after a successful library rebuild. The callback takes no arguments. A failure is logged and the remaining listeners still run. A rebuild and scheduled job can overlap, so protect shared state and avoid slow operations in rebuild listeners.
+
+### Account context and persistent data
+
+`api.name` is the package ID. In a signed-in Flask request, `api.current_user()` returns a snapshot with `id` (string), `username`, `is_admin` and `permissions` (a list drawn from admin, shop, backup and cheats). Anonymous and background calls return `None`. Client sync requests can use separate authentication. Do not assume an event has a signed-in viewer or that the viewer owns the affected record.
+
+Use manifest settings for administrator configuration. Use `api.storage` for JSON data that changes at runtime. Keys are nonempty strings. Shared data is the default. Pass `user=True` on **each** operation for account data. It requires a signed-in account and raises `PermissionError` without one.
+
+```python
+api.storage.set("layout", {"compact": True}, user=True)
+layout = api.storage.get("layout", {}, user=True)
+removed = api.storage.delete("layout", user=True)
+count = api.storage.update("visits", lambda old: old + 1, 0)
+```
+
+`update(key, transform, default=None)` returns the new value. The transform runs inside a SQLite write transaction. Keep it short and avoid nested storage calls. A failed transform or serialization rolls back the write. Storage is plaintext. Keep credentials in secret settings.
+
+ZIP packages have a separate `storage.sqlite3` beside their settings. Disabling, changing settings and updating preserve it. Uninstall deletes it for all accounts. Server-managed packages use `config/addon_data/<id>.sqlite3`. Back up data before upgrades. Package rollback does not revert storage writes. The database migration assigns existing users random storage keys. A recreated account cannot inherit its predecessor's data through a reused numeric ID. Deleting an account leaves its data inaccessible in add-on storage until removed with the package.
+
+### Events and lifecycle
+
+Subscribe during registration. A handler receives one independent dictionary per occurrence. Callbacks run synchronously in registration order in the current process. Exceptions are logged and later listeners still run. Recursive delivery of the same event and chains beyond 16 levels are skipped. There is no replay. Keep slow work out of request handlers.
+
+| Event | Payload and timing |
+| --- | --- |
+| `library.rebuilt` | Empty dictionary at the existing library change notification |
+| `library.uploaded` | `uploaded` and `skipped` counts after a library upload with at least one successful file |
+| `requests.created`, `requests.joined` | `request_id`, `title_id` after a new request or new participant commits |
+| `requests.denied`, `requests.deleted` | `request_id` after the admin change commits |
+| `saves.created`, `saves.deleted` | `title_id`, `save_type`, `save_id` after a save upload or deletion. Creation includes `size` in bytes. |
+| `settings.changed` | `section` is `library`, `download` or `metadata_sources` after the corresponding settings endpoint reloads configuration |
+
+```python
+def register(api):
+    def record(event):
+        api.storage.update("files", lambda n: n + event["uploaded"], 0)
+
+    api.events.on("library.uploaded", record)
+    api.events.on("addon.personal_shelf.changed", lambda event: print(event["count"]))
+```
+
+Publish a custom event from an active callback with `api.events.emit("changed", {"count": 3})`. Subscribers use `addon.<package_id>.changed`. Use lowercase identifiers separated by dots. Share only information other trusted packages need.
+
+Register a zero-argument cleanup function with `api.on_disable(callback)`. Cleanup runs in reverse order when registration fails or AeroFoil deactivates the package, including reloads. It cannot guarantee cleanup after a crash. Save important state as it changes.
+
+### Search hooks and services
+
+Use `api.hooks.add_filter("library.search", callback)` to transform a nonempty library query before normalization. `titledb.search` affects the TitleDB search endpoint. Each callback receives the previous string. Exceptions, blanks and non-string results leave it unchanged. These hooks affect all users. They do not bypass the library's rating or ownership filters.
+
+```python
+def register(api):
+    def alias(query):
+        return "Example Title" if query.casefold() == "et" else query
+
+    api.hooks.add_filter("library.search", alias)
+    api.hooks.add_filter("titledb.search", alias)
+```
+
+An add-on can define its own text hook with `api.hooks.apply("label", text)`. Listeners register for `addon.<package_id>.label`.
+
+For direct collaboration, export a callable with `api.services.provide("count", callback)`. Other active packages can use `api.services.available("personal_shelf", "count")` and `api.services.call("personal_shelf", "count")`. Additional positional and keyword arguments go directly to the provider. Resolve services when needed because activation order can change. A missing provider or service raises `LookupError`. Provider exceptions propagate. Avoid circular calls. These are trusted Python calls with no automatic UI permission checks. Check the caller's account before returning sensitive data.
 
 ### Library queries
 
@@ -218,6 +284,25 @@ All the following methods accept a label, a callable and an optional unique `id=
 | `api.ui.add_title_tab(label, callback)` | Title details tab, receives the base title ID on selection |
 | `api.ui.add_download_action(label, callback)` | Pending queue row, receives the current server-side queue item |
 | `api.ui.add_settings_tab(label)` | One admin sidebar section containing the package's manifest fields. No callback. Requires at least one field. |
+
+### Page widgets, actions and collections
+
+```python
+api.ui.add_widget("Saved titles", summary, placement="profile", permission="shop")
+api.ui.add_action("manage", "Check library", check_library)
+api.ui.add_library_filter("My shelf", shelf, permission="shop")
+```
+
+Widgets and page actions take no arguments. Widgets load automatically. Use actions for changes. Both accept unique IDs per kind and default to admin access. The page permission also applies on direct calls.
+
+| Placement | Additional permission |
+| --- | --- |
+| `library` (default widget), `requests` | Shop |
+| `profile` | Signed-in, unfrozen |
+| `saves` | Backup |
+| `activity`, `manage`, `users`, `upload`, `cheats` | Admin |
+
+An action can return `{"message": "Collection updated", "refresh_library": True}` to refresh the library from page one. A library filter is a read-only, zero-argument callback returning up to 10,000 base title IDs of 16 hexadecimal characters each. Use an empty iterable for an empty collection. AeroFoil applies the IDs alongside normal visibility and search rules before sorting and pagination. Filtered requests skip the shared count and order caches. The browser sends `addon_filter=<package_id>.<filter_id>` and cannot fetch the raw list through the action endpoint.
 
 ### File locations
 

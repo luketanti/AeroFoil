@@ -73,6 +73,16 @@
     </section>
 
     <div class="row gy-2 gx-3 align-items-center mb-3 library-toolbar" id="libraryFiltersRow">
+        {% if addon_filters %}
+        <div class="col-auto">
+            <select id="addonLibraryFilter" class="form-select form-select-sm" aria-label="Collection">
+                <option value="">All collections</option>
+                {% for item in addon_filters %}
+                <option value="{{ item.value }}">{{ item.label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        {% endif %}
 
         <div class="col-auto">
             <div class="btn-group dropdown-center" role="group">
@@ -546,6 +556,8 @@
         params.set('per_page', String(itemsPerPage));
         params.set('lite', '1');
         params.set('sort', currentSort);
+        const collection = $('#addonLibraryFilter').val();
+        if (collection) params.set('addon_filter', collection);
 
         const searchText = ($('#textFilter').val() || '').trim();
         if (searchText) {
@@ -619,6 +631,12 @@
             target.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
     }
+
+    $('#addonLibraryFilter').on('change', () => {
+        renderActiveFilters();
+        refreshGames(true, true);
+    });
+    window.addEventListener('aerofoil:refresh-library', () => refreshGames(true));
 
     function refreshGames(resetPage = false, scrollToGrid = false) {
         if (resetPage) {
@@ -1766,6 +1784,9 @@
         }
 
         const chips = [];
+        if ($('#addonLibraryFilter').val()) {
+            chips.push(escapeHtml($('#addonLibraryFilter option:selected').text()));
+        }
         const searchText = ($('#textFilter').val() || '').trim();
         if (searchText) {
             chips.push(`Search: "${escapeHtml(searchText)}"`);
@@ -1799,6 +1820,7 @@
     }
 
     function clearAllFilters() {
+        $('#addonLibraryFilter').val('');
         $('#textFilter').val('');
         selectedGenre = '';
         updateGenreButtonLabel();

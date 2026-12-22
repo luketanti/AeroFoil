@@ -68,6 +68,18 @@ class AddonAdminTests(unittest.TestCase):
         return self.http.post("/api/addons/fixture/update", headers=self.headers if headers is None else headers,
                               data={"file": (stream, "new.zip")})
 
+    def test_addon_data_survives_zip_update_and_disable_until_uninstall(self):
+        self.upload(archive())
+        self.action("enable")
+        api = self.registry.registrations["fixture"]
+        api.storage.set("state", {"value": 4})
+        self.assertEqual(self.update_zip(archive()).status_code, 200)
+        self.assertEqual(self.registry.registrations["fixture"].storage.get("state"), {"value": 4})
+        self.action("disable")
+        self.assertTrue(api.storage.path.exists())
+        self.action("uninstall")
+        self.assertFalse(api.storage.path.exists())
+
     def test_update_active_package_keeps_settings_and_permissions(self):
         fields = {"token": {"type": "secret"}, "label": {"type": "text"}}
         self.upload(archive(settings=fields, extra="retired.txt"))

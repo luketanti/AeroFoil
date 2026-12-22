@@ -15,6 +15,8 @@ from app.downloads import manager
 
 class Viewer(UserMixin):
     id = "1"
+    user = "example"
+    addon_key = "first"
     frozen = False
     is_admin = False
 
@@ -76,6 +78,49 @@ class AddonUITests(unittest.TestCase):
         ui.admin_only = False
         self.viewer.frozen = True
         self.assertEqual(self.client.get(self.help).status_code, 403)
+
+    def test_personal_shelf_permissions_storage_and_services(self):
+        self.registry.activate("personal_shelf", self.folder.parent / "personal_shelf",
+                               {"track_activity": True}, storage_path=self.root / "shelf.db")
+        self.addCleanup(self.registry.deactivate, "personal_shelf")
+        api = self.registry.registrations["personal_shelf"]
+        self.app.add_url_rule("/filters", view_func=lambda: addon_ui.contributions()["addon_filters"])
+        self.app.add_url_rule("/ids", endpoint="ids",
+                              view_func=lambda: sorted(addon_ui.library_filter("personal_shelf.collection")))
+        self.login()
+        self.assertEqual(self.client.get("/filters").json, [{"label": "My shelf", "value": "personal_shelf.collection"}])
+        self.prefix = "/addons/personal_shelf/"
+        self.assertEqual(self.post("filter/collection").status_code, 404)
+        self.assertEqual(self.post("widget/totals").status_code, 403)
+        self.assertEqual(self.post("widget/summary").json["result"], "example has 0 saved titles.")
+        title = "010000000000000A"
+        self.assertTrue(self.post("title/title", title_id=title.lower()).json["result"]["refresh_library"])
+        self.assertEqual(self.client.get("/ids").json, [title])
+        self.viewer.addon_key = "replacement"
+        self.assertEqual(self.client.get("/ids").json, [])
+        self.viewer.addon_key = "first"
+        api.ui.admin_only = True
+        self.assertEqual(self.client.get("/filters").json, [])
+        self.assertEqual(self.client.get("/ids").status_code, 403)
+        self.registry.emit("library.uploaded", {"uploaded": 3})
+        self.login(admin=True)
+        self.assertIn("3 uploaded files", self.post("widget/totals").json["result"])
+        self.assertIn("Saved on My shelf: 1", self.client.post("/addons/local_catalog/widget/summary",
+                                                       headers=self.headers, json={}).json["result"])
+        self.post("title/title", title_id=title)
+        self.assertEqual(self.client.get("/ids").json, [])
+        self.registry.deactivate("personal_shelf")
+        self.assertEqual(self.client.get("/ids").status_code, 404)
+
+    def test_placement_enforces_host_permission(self):
+        ui = self.registry.registrations["local_catalog"].ui
+        ui.add_action("users", "Test", lambda: "ok", id="test", permission="user")
+        with self.assertRaises(ValueError):
+            ui.add_widget("Test", lambda: "ok", id="bad", placement="invalid")
+        self.login()
+        self.assertEqual(self.post("action/test").status_code, 403)
+        self.login(admin=True)
+        self.assertEqual(self.post("action/test").json["result"], "ok")
 
     def test_page_assets_ajax_and_disable(self):
         self.login(admin=True)

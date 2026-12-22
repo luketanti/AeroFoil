@@ -26,7 +26,17 @@ def register(api):
     ui.add_endpoint("find", lambda payload: find(str(payload.get("query", ""))))
     ui.add_endpoint("queue", lambda payload: queue_entry(api, payload))
     ui.add_library_action("Check missing content", lambda: summary(api))
-    ui.add_widget("Local catalog", lambda: f"{len(entries())} releases in this catalog")
+
+    def catalog_summary():
+        message = f"{len(entries())} releases in this catalog"
+        try:
+            count = api.services.call("personal_shelf", "count")
+        except LookupError:
+            return message
+        return f"{message}. Saved on My shelf: {count}."
+
+    ui.add_widget("Local catalog", catalog_summary)
+    ui.add_action("manage", "Check missing content", lambda: summary(api))
     ui.add_title_action("Search local catalog", lambda title_id: matches(api, title_id))
     ui.add_title_tab("Catalog", lambda title_id: matches(api, title_id))
     ui.add_download_action("Inspect", lambda item: f"{item['label']} - {item['state']}")

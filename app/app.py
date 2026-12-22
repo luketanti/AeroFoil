@@ -4639,6 +4639,7 @@ def admin_delete_request_api():
 
         db.session.delete(req)
         db.session.commit()
+        addons.emit('requests.deleted', {'request_id': req_id})
         return jsonify({'success': True})
     except Exception as e:
         db.session.rollback()
@@ -4663,6 +4664,7 @@ def admin_deny_request_api():
 
         req.status = 'denied'
         db.session.commit()
+        addons.emit('requests.denied', {'request_id': req_id})
         return jsonify({'success': True, 'message': 'Request denied.'})
     except Exception as e:
         db.session.rollback()
@@ -5258,6 +5260,7 @@ def set_metadata_sources_settings_api():
         return jsonify({'success': False, 'errors': [{'error': 'nx_versions_enabled must be a boolean.'}]}), 400
     set_metadata_sources_settings(data)
     reload_conf()
+    addons.emit('settings.changed', {'section': 'metadata_sources'})
     warning = metadata_sources.update_metadata_sources(app_settings)
     post_library_change()
     return jsonify({'success': True, 'errors': [], 'warning': warning,
@@ -5360,6 +5363,7 @@ def set_download_settings_api():
     data = request.json or {}
     set_download_settings(data)
     reload_conf()
+    addons.emit('settings.changed', {'section': 'download'})
     resp = {
         'success': True,
         'errors': []
@@ -5379,6 +5383,7 @@ def set_library_settings_api():
         return jsonify({'success': False, 'errors': errors}), 400
     set_library_settings(data)
     reload_conf()
+    addons.emit('settings.changed', {'section': 'library'})
     _reschedule_library_maintenance(app)
     resp = {
         'success': True,
@@ -6178,6 +6183,7 @@ def titledb_search_api():
 
     titles.load_titledb()
     try:
+        query = addons.filter_text('titledb.search', query)
         results = titles.search_titles(query, limit=limit)
         # mark items already in library
         existing = set((t.title_id or '').upper() for t in Titles.query.with_entities(Titles.title_id).all())
@@ -6361,6 +6367,8 @@ def upload_library_files():
         post_library_change()
 
     success = uploaded > 0
+    if success:
+        addons.emit('library.uploaded', {'uploaded': uploaded, 'skipped': skipped})
     message = None
     if success:
         message = f"Uploaded {uploaded} file(s)."
@@ -6640,6 +6648,8 @@ def upload_save_api(title_id):
             e,
         )
 
+    addons.emit('saves.created', {'title_id': normalized_title_id, 'save_type': save_type,
+                                 'save_id': save_id, 'size': int(file_size)})
     return api_success({
         'title_id': normalized_title_id,
         'save_type': save_type,
@@ -6803,6 +6813,8 @@ def delete_save_api(title_id, save_id=None):
             normalized_title_id,
             e,
         )
+    addons.emit('saves.deleted', {'title_id': normalized_title_id, 'save_type': save_type,
+                                 'save_id': deleted_save_id})
     return api_success({
         'title_id': normalized_title_id,
         'save_type': save_type,
@@ -7038,6 +7050,7 @@ def get_all_titles_api():
             query = query.filter(completion_missing_dlc_filter)
 
     if search:
+        search = addons.filter_text('library.search', search)
         search_normalized = _normalize_library_search_text(search)
         if search_normalized:
             search_term = f"%{search_normalized}%"
@@ -7109,6 +7122,11 @@ def get_all_titles_api():
             if blocked_ids:
                 query = query.filter(Titles.title_id.notin_(blocked_ids))
 
+    addon_filter = request.args.get('addon_filter')
+    if addon_filter:
+        from app.addon_ui import library_filter
+        query = query.filter(Titles.title_id.in_(library_filter(addon_filter)))
+
     use_name_sort = sort_key in ('title_asc', 'title_desc')
     if sort_key == 'newest':
         query = query.order_by(Titles.id.desc(), Apps.id.desc())
@@ -7129,10 +7147,11 @@ def get_all_titles_api():
         'unrecognized' if recognized == 'unrecognized' else ('recognized' if recognized == 'recognized' else ''),
         ('cap', cap, bool(block_unrated)) if cap is not None else 'nocap',
     )
-    total = _get_cached_titles_total(count_cache_key)
+    total = None if addon_filter else _get_cached_titles_total(count_cache_key)
     if total is None:
         total = query.order_by(None).count()
-        _store_titles_total(count_cache_key, total)
+        if not addon_filter:
+            _store_titles_total(count_cache_key, total)
     start = (page - 1) * per_page
 
     rows = []
@@ -7144,7 +7163,7 @@ def get_all_titles_api():
     info_cache = {}
     release_dates_by_title = {}
     if use_name_sort:
-        ordered_pks = _get_cached_titles_sorted(count_cache_key)
+        ordered_pks = None if addon_filter else _get_cached_titles_sorted(count_cache_key)
         if ordered_pks is None:
             rows_for_sort = query.order_by(None).all()
             all_lookup_ids.update([row.title_id for row in rows_for_sort if row.title_id])
@@ -7174,7 +7193,8 @@ def get_all_titles_api():
             # always ascending in the cache - title_desc just reverses the cached order below
             rows_for_sort.sort(key=_row_sort_key)
             ordered_pks = [row.app_pk for row in rows_for_sort]
-            _store_titles_sorted(count_cache_key, ordered_pks)
+            if not addon_filter:
+                _store_titles_sorted(count_cache_key, ordered_pks)
 
         total = len(ordered_pks)
         page_pks = ordered_pks[::-1] if sort_key == 'title_desc' else ordered_pks

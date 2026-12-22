@@ -151,7 +151,8 @@ class InstalledAddons:
         if values is None:
             values = Preferences(package, path).values
         restricted = name not in self.external and (self.root / name / "admin-only").exists()
-        self.registry.activate(name, package, values, admin_only=restricted)
+        storage = None if name in self.external else path.with_name("storage.sqlite3")
+        self.registry.activate(name, package, values, admin_only=restricted, storage_path=storage)
 
     def save_settings(self, name, changes):
         package, path = self.locations(name)

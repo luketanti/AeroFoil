@@ -17,6 +17,7 @@ import datetime
 import threading
 import time
 import atexit
+import uuid
 from app.constants import *
 
 # Retrieve main logger
@@ -187,6 +188,7 @@ class User(UserMixin, db.Model):
     # ESRB age cap (TitleDB minimum-age int). NULL = unrestricted.
     max_rating = db.Column(db.Integer)
     client_uid = db.Column(db.String)
+    addon_key = db.Column(db.String(32), default=lambda: uuid.uuid4().hex)
     last_login_at = db.Column(db.DateTime)
     last_login_ip = db.Column(db.String)
     last_login_country = db.Column(db.String)
