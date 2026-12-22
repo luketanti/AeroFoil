@@ -1,4 +1,5 @@
 """Resumable library uploads. Only the metadata transactions serialize writers."""
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -14,7 +15,7 @@ from flask_login import current_user
 from werkzeug.exceptions import HTTPException, abort
 from werkzeug.utils import secure_filename
 
-from app import addon_storage
+from app import addon_storage, library_archives
 from app.auth import access_required
 from app.addons import addons
 from app.constants import ALLOWED_EXTENSIONS, DATA_DIR
@@ -25,6 +26,8 @@ DATABASE = Path(DATA_DIR) / "tmp" / "library-transfers.sqlite3"
 MAX_BLOCK = 64 * 1024 * 1024
 MIN_BLOCK = 256 * 1024
 EXPIRE = 48 * 3600
+ARCHIVES = (".zip", ".rar")
+_archive_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="library-extract")
 
 
 @contextmanager
@@ -83,6 +86,12 @@ def recover_transfers():
     if DATABASE.exists():
         with transaction() as db:
             db.execute("DELETE FROM blocks WHERE digest IS NULL")
+            for row in db.execute(TRANSFER_QUERY + " WHERE state IN ('extracting','cancelling','processing')").fetchall():
+                if not row["addon"] and row["name"].endswith(ARCHIVES):
+                    _cleanup_archive(partial(row))
+                    if row["state"] != "processing":
+                        db.execute("UPDATE transfers SET state='failed', message=? WHERE id=?",
+                                   ("Extraction interrupted. Upload the archive again.", row["id"]))
             db.execute("UPDATE transfers SET state='warning', message=? WHERE state='processing'",
                        ("File saved. Processing was interrupted. Run a library scan.",))
         expire_transfers()
@@ -94,6 +103,8 @@ def expire_transfers():
     with transaction() as db:
         for row in db.execute(TRANSFER_QUERY + " WHERE updated < ?", (time.time() - EXPIRE,)).fetchall():
             try:
+                if row["state"] in ("extracting", "cancelling"):
+                    continue
                 if row["state"] in ("open", "staged"):
                     partial(row).unlink(missing_ok=True)
                 db.execute("DELETE FROM transfers WHERE id=?", (row["id"],))
@@ -146,12 +157,14 @@ def start():
     size = data.get("size")
     name = secure_filename(data["name"])
     addon = data.get("archiveAddon")
-    if addon is not None:
-        if not isinstance(addon, str) or addon not in addons.registrations:
+    if addon is not None or data.get("extractArchive") is True:
+        if addon is not None and (not isinstance(addon, str) or addon not in addons.registrations):
             abort(404, "Add-on unavailable.")
         suffix = Path(data["name"]).suffix.lower()
-        if suffix not in (".zip", ".rar"):
+        if suffix not in ARCHIVES:
             abort(400, "Expected ZIP or RAR.")
+        if not addon and suffix == ".rar" and not addon_storage.seven_zip():
+            abort(400, "Install RAR-capable 7-Zip on the server or extract locally.")
         name = "archive" + suffix
     elif Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS or len(name.encode()) > 240:
         abort(400, "Choose an NSP, NSZ, XCI or XCZ file with a valid name.")
@@ -159,8 +172,8 @@ def start():
         abort(400, "Invalid file size.")
     try:
         folder = destination(data.get("libraryId"))
-        if addon:
-            staging = addon_storage.staging_dir(addon)
+        if name.endswith(ARCHIVES):
+            staging = addon_storage.staging_dir(addon) if addon else Path(folder).expanduser()
             if size > shutil.disk_usage(staging).free:
                 return jsonify(error="Insufficient staging space for the archive."), 507
     except ValueError as exc:
@@ -238,6 +251,12 @@ def write_block(uid, offset):
 def cancel(uid):
     with transaction() as db:
         row = transfer(db, uid, check_folder=False)
+        if row["state"] in ("extracting", "cancelling"):
+            db.execute("UPDATE transfers SET state='cancelling' WHERE id=?", (uid,))
+            return jsonify(cancelled=True)
+        if row["state"] in ("failed", "cancelled"):
+            db.execute("DELETE FROM transfers WHERE id=?", (uid,))
+            return jsonify(cancelled=True)
         if row["state"] == "claimed":
             # The add-on owns extraction now. Only forget the transfer receipt.
             db.execute("DELETE FROM transfers WHERE id=?", (uid,))
@@ -275,6 +294,98 @@ def claim_archive(addon, uid, library_id, directory):
         return target
 
 
+def _publish(source, folder, name):
+    base = Path(name)
+    target = folder / name
+    suffix = 0
+    while True:
+        try:
+            addon_storage._commit(source, target)
+            return target
+        except FileExistsError:
+            suffix += 1
+            target = folder / f"{base.stem} ({suffix}){base.suffix}"
+
+
+def _cleanup_archive(path):
+    directory = path.with_suffix(".unpack")
+    try:
+        path.unlink(missing_ok=True)
+        if directory.is_dir() and not directory.is_symlink() and directory.resolve().parent == path.parent.resolve():
+            for child in directory.iterdir():
+                if child.name.isdecimal():
+                    child.unlink(missing_ok=True)
+            directory.rmdir()
+    except OSError:
+        logging.getLogger(__name__).exception("Failed to clean archive workspace %s", directory)
+
+
+def _extract_archive(app, row):
+    uid = row["id"]
+    path = partial(row)
+    directory = path.with_suffix(".unpack")
+    published = []
+    state, message = "failed", "Could not extract archive. Check the file and available disk space."
+    last_check = last_progress = 0
+    stopped = False
+
+    def cancelled():
+        nonlocal last_check, stopped
+        if stopped:
+            return True
+        now = time.monotonic()
+        if now - last_check < 0.25:
+            return False
+        last_check = now
+        with transaction() as db:
+            stopped = not db.execute("SELECT 1 FROM transfers WHERE id=? AND state='extracting'", (uid,)).fetchone()
+        return stopped
+
+    def progress(text):
+        nonlocal last_progress
+        now = time.monotonic()
+        if now - last_progress >= 0.5:
+            with transaction() as db:
+                db.execute("UPDATE transfers SET message=?, updated=? WHERE id=?", (text, time.time(), uid))
+            last_progress = now
+
+    try:
+        if cancelled():
+            raise CancelledError()
+        directory.mkdir(mode=0o700)
+        progress("Inspecting archive...")
+        packages = library_archives.extract(path, Path(row["name"]).suffix, directory, progress, cancelled)
+        with app.app_context():
+            if destination(row["library"]) != row["folder"]:
+                raise library_archives.ArchiveError("Destination library changed.")
+            with transaction() as db:
+                transition = db.execute("UPDATE transfers SET state='processing', message=? "
+                                        "WHERE id=? AND state='extracting'", ("Processing library...", uid))
+                if not transition.rowcount:
+                    raise CancelledError()
+            try:
+                for source, name in packages:
+                    published.append(_publish(source, path.parent, name))
+            finally:
+                if published:
+                    app.extensions["process_library_upload"](row["folder"], published)
+            state, message = "done", f"Imported {len(published)} package(s) from archive."
+    except CancelledError:
+        state, message = "cancelled", "Extraction cancelled."
+    except library_archives.ArchiveError as exc:
+        message = str(exc)
+    except Exception:
+        app.logger.exception("Library archive processing failed for %s", uid)
+        if published:
+            state = "warning"
+            message = f"Saved {len(published)} package(s). Processing failed. Check the library and run a scan."
+    finally:
+        _cleanup_archive(path)
+        with transaction() as db:
+            db.execute("UPDATE transfers SET state=?, message=?, updated=? WHERE id=?",
+                       (state, message, time.time(), uid))
+
+
 @routes.post("/<uid>/finish")
 def finish(uid):
     with transaction() as db:
@@ -289,20 +400,18 @@ def finish(uid):
         if row["addon"]:
             db.execute("UPDATE transfers SET state='staged', updated=? WHERE id=?", (time.time(), uid))
             return jsonify(state="staged", name=row["name"])
-        folder = path.parent
-        target = folder / row["name"]
-        suffix = 0
-        while True:
-            try:
-                addon_storage._commit(path, target)
-                break
-            except FileExistsError:
-                suffix += 1
-                base = Path(row["name"])
-                target = folder / f"{base.stem} ({suffix}){base.suffix}"
-        db.execute("UPDATE transfers SET state='processing', name=?, updated=? WHERE id=?",
-                   (target.name, time.time(), uid))
+        archive = row["name"].endswith(ARCHIVES)
+        if archive:
+            db.execute("UPDATE transfers SET state='extracting', message=?, updated=? WHERE id=?",
+                       ("Waiting for extraction...", time.time(), uid))
+        else:
+            target = _publish(path, path.parent, row["name"])
+            db.execute("UPDATE transfers SET state='processing', name=?, updated=? WHERE id=?",
+                       (target.name, time.time(), uid))
         db.execute("DELETE FROM blocks WHERE id=?", (uid,))
+    if archive:
+        _archive_workers.submit(_extract_archive, current_app._get_current_object(), row)
+        return jsonify(state="extracting", name=row["name"], message="Waiting for extraction...")
     state, message = "done", ""
     try:
         current_app.extensions["process_library_upload"](row["folder"], [target])

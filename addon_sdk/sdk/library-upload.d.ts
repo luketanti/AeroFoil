@@ -2,7 +2,8 @@
 declare namespace AeroFoil {
     namespace library {
         interface Progress {
-            stage: 'verifying' | 'uploading' | 'processing' | 'done' | 'warning' | 'staged' | 'claimed';
+            stage: 'verifying' | 'uploading' | 'extracting' | 'cancelling' | 'processing' | 'done' | 'warning' | 'staged' | 'claimed';
+            message: string;
             loaded: number;
             total: number;
             percent: number;

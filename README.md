@@ -46,7 +46,7 @@ The project is still in development, expect things to break or change without no
 
 ## Using Docker
 
-Both Docker images include 7-Zip with the [Debian RAR plug-in](https://packages.debian.org/trixie/7zip-rar) for add-ons. Rebuild existing images to pick up the change. Add-ons can use the [download staging and library APIs](ADDONS.md#staging-downloads-and-publishing-completed-files) to keep partial downloads outside watched folders. Installable add-ons still use ZIP files.
+Both Docker images include 7-Zip with the [Debian RAR plug-in](https://packages.debian.org/trixie/7zip-rar) for library uploads and add-ons. Rebuild existing images to pick up the change. Add-ons can use the [download staging and library APIs](ADDONS.md#staging-downloads-and-publishing-completed-files) to keep partial downloads outside watched folders. Installable add-ons still use ZIP files.
 
 ### Docker run
 
@@ -157,6 +157,7 @@ New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still acc
 - `AEROFOIL_WSGI_CHANNEL_TIMEOUT_S`: idle channel timeout in seconds (default: `120`).
 - `AEROFOIL_WSGI_CLEANUP_INTERVAL_S`: Waitress cleanup interval in seconds (default: `30`).
 - `AEROFOIL_WSGI_MAX_REQUEST_BODY_SIZE`: max HTTP request body size in bytes for Waitress (default: `68853694464`, about `64.125 GB`).
+- **Upload** accepts individual NSP, NSZ, XCI and XCZ packages and ZIP or RAR archives without an add-on. The server extracts up to 128 packages per archive, validates the entire batch and scans the library once. Allow free space for both the archive and extracted packages on the destination volume. Native installations need RAR-capable 7-Zip for RAR extraction.
 - The Upload page and add-ons share [resumable parallel transfers](ADDONS.md#shared-library-transfers). Add-on pages can also use [ZIP and RAR staging](ADDONS.md#archive-transfers). Individual package transfers write partial files on the destination library volume and have no configured bandwidth cap. For reverse proxies allow PUT, GET, POST and DELETE under `/api/upload/transfers` and bodies up to 64 MiB.
 - `AEROFOIL_UPLOAD_TMP_DIR`: directory for temporary multipart upload files during request parsing (default: `<data>/tmp/uploads`; ensure enough free disk space for very large uploads).
 - `AEROFOIL_USE_FLASK_DEV`: set to `true`/`1` to force Flask dev server instead of Waitress.

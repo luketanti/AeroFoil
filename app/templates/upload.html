@@ -7,7 +7,7 @@
         <div class="col">
             <div class="settings-container container mt-3">
                 <h2 class="pb-2">Upload</h2>
-                <p class="text-muted">Upload NSP/NSZ/XCI/XCZ files directly into the library.</p>
+                <p class="text-muted">Upload individual packages or extract ZIP and RAR archives on the server.</p>
 
                 <div data-addon-slot="upload"></div>
                 <div class="upload-panel mb-3">
@@ -26,9 +26,10 @@
                                 <div class="upload-dropzone-subtitle">or click to browse</div>
                             </div>
                             <input class="form-control" type="file" id="uploadFilesInput" multiple
-                                accept=".nsp,.nsz,.xci,.xcz">
+                                accept=".nsp,.nsz,.xci,.xcz,.zip,.rar">
                         </div>
-                        <div class="form-text">NSP, NSZ, XCI and XCZ. Pause to resume later. After a reload, reselect the same files and library over HTTPS.</div>
+                        <div class="form-text">NSP, NSZ, XCI, XCZ, ZIP and RAR. Archives can contain up to 128 packages. RAR requires 7-Zip on the server.
+                            <br>Allow space for the archive and extracted files. To resume after reloading over HTTPS, reselect the same files and library.</div>
                         <div id="uploadFileMeta" class="upload-file-meta mt-2 d-none">
                             <span id="uploadFileSummary"></span>
                             <button type="button" class="btn btn-sm btn-outline-secondary" id="uploadClearBtn">Clear list</button>
@@ -202,17 +203,19 @@
                 const file = files[0];
                 const result = await AeroFoil.library.upload(file, {
                     libraryId, signal: transfer.signal, concurrency: workers.value ? Number(workers.value) : undefined,
-                    onProgress({stage, loaded, bytesPerSecond, eta}) {
+                    onProgress({stage, message, loaded, bytesPerSecond, eta}) {
                         const percent = ((completed + loaded) * 100 / total).toFixed(1) + '%';
                         $('#uploadProgressBar').css('width', percent).text(percent);
                         const processing = ['processing', 'done', 'warning'].includes(stage);
-                        $('#uploadPauseBtn, #uploadCancelBtn').prop('disabled', processing);
-                        const detail = processing ? 'Processing library...' : stage === 'verifying' ? 'Verifying saved blocks...' :
+                        const extracting = stage === 'extracting' || stage === 'cancelling';
+                        $('#uploadPauseBtn').prop('disabled', processing || extracting);
+                        $('#uploadCancelBtn').prop('disabled', processing || stage === 'cancelling');
+                        const detail = extracting ? (message || 'Inspecting archive...') : processing ? 'Processing library...' : stage === 'verifying' ? 'Verifying saved blocks...' :
                             `${formatBytes(bytesPerSecond)}/s` + (eta == null ? '' : ` - ${Math.ceil(eta)}s remaining for this file`);
                         $('#uploadStatus').text(`${published + 1}/${count} - ${file.name} - ${detail}`);
                     }
                 });
-                if (result.message) warnings.push(result.message);
+                if (result.message) warnings.push(file.name + ' - ' + result.message);
                 completed += file.size;
                 published++;
                 files.shift();
@@ -222,6 +225,15 @@
             resetUploadForm();
             $('#uploadStatus').text(message);
         } catch (error) {
+            if (error.archiveFailed) {
+                const remaining = files.slice(1);
+                const failed = files[0].name;
+                const count = published;
+                resetUploadForm();
+                renderUploadList(setInputFiles(remaining));
+                $('#uploadStatus').text(failed + ' - ' + error.message + ' Completed files: ' + count);
+                return;
+            }
             paused = true;
             $('#uploadStatus').text(error.name === 'AbortError' ? 'Paused. Resume to continue.' : error.message);
         } finally {

@@ -291,7 +291,7 @@ AeroFoil.toast(result.message || "Saved " + result.name);
 ```
 
 - **Tuning.** Omit `concurrency` and `chunkSize` for automatic defaults. The default worker count follows browser hardware concurrency up to six. Set `concurrency` to an integer from 1 to 32 to tune parallelism. Adaptive binary requests start at 4 MiB and grow or shrink with measured request duration. An explicit `chunkSize` in bytes must be a multiple of 256 KiB from 256 KiB to 64 MiB. HTTP 413 triggers smaller blocks down to 256 KiB. The last block can be smaller.
-- **Progress.** Stages are `verifying`, `uploading`, `processing`, `done` and `warning`. Speed is average bytes per second for this attempt. ETA is remaining seconds for the file or `null`. Network progress can reach 100% before processing completes. Await the promise. A warning means the file was saved but may require a library scan.
+- **Progress.** Stages include `verifying`, `uploading`, `extracting`, `cancelling`, `processing`, `done` and `warning`. The optional progress `message` describes extraction. Speed is average bytes per second for this attempt. ETA is remaining seconds for the file or `null`. Network progress can reach 100% before processing completes. Await the promise. A warning means the file was saved but may require a library scan.
 - **Pause and resume.** Call `controller.abort()` before processing and handle `AbortError`. Call upload again with the same file, library and a fresh signal. The client retries transient errors up to five times with backoff. The tab remembers the transfer ID in session storage. After a reload, reselect the same file with its original name, size and modification time. The browser verifies already received ranges using SHA-256 before sending missing bytes. Reselection requires Web Crypto in a secure context such as HTTPS or localhost. Over plain HTTP keep the original file selected. Closing the tab or clearing browser storage can lose the resume ID.
 - **Cancel.** Abort first, wait for the upload promise to settle, then call `await AeroFoil.library.cancel(file, selectedId)`. This removes the partial file. Publication cannot be cancelled. A multi-file selection uploads files in order with parallel blocks per file. Completed files remain saved. Resume only outstanding files after reloading.
 - **Storage.** The server writes disjoint ranges to a hidden `.aerofoil-*.part` file on the selected library volume. Transfer metadata lives under `data/tmp/library-transfers.sqlite3`. Preserve both for restart recovery. The standalone server clears interrupted block reservations on startup. Hourly cleanup removes inactive transfers after 48 hours. Each transfer checks the supported extension, declared size, destination and complete byte coverage. These checks do not verify game content. Existing filenames receive a numeric suffix. Keep enough free space and allow hard links on POSIX library volumes.
@@ -299,7 +299,13 @@ AeroFoil.toast(result.message || "Saved " + result.name);
 
 #### Archive transfers
 
-On an admin add-on page, use `AeroFoil.library.uploadArchive(file, options)` to stage a ZIP or RAR. The standard Upload page and `AeroFoil.library.upload` accept individual packages. The shared transfer service never publishes an archive directly. The add-on owns extraction, validation and importing the packages.
+The standard Upload page and `AeroFoil.library.upload(file, options)` accept ZIP and RAR archives as well as individual packages. AeroFoil extracts on the destination volume in a background worker. Keep space for the archive and its expanded packages. RAR extraction needs RAR-capable 7-Zip. No fixed 64 GiB limit applies to either size.
+
+The host extracts 1 to 128 NSP, NSZ, XCI or XCZ packages, flattens subfolders and ignores unrelated files. It checks paths, sizes and package headers before publishing. Duplicate package names in the archive are rejected. Existing destination files are preserved with numeric suffixes on new files. Use single-volume, unencrypted archives and trusted content. Header checks cannot authenticate a package. Published files are processed as one batch. The archive and temporary files are cleaned up.
+
+Pause and resume apply during transfer. During extraction you can cancel before publication. Interrupted extraction must restart with a fresh upload. The browser reports extraction through `onProgress` and rejects failed extraction with `error.archiveFailed`. The completion message includes the imported package count.
+
+For custom handling on an admin add-on page use `AeroFoil.library.uploadArchive(file, options)`. This separate method stages the archive for the add-on to inspect, extract and import itself.
 
 ```javascript
 const libraryId = Number(selectedId);

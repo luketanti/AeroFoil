@@ -11,7 +11,8 @@
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     const archiveOwner = file => /\.(zip|rar)$/i.test(file.name)
         ? document.getElementById('addonPage')?.dataset.addon : undefined;
-    const keyFor = (file, id) => JSON.stringify(['aerofoil-transfer', root, Number(id), file.name, file.size, file.lastModified, ...[archiveOwner(file)].filter(Boolean)]);
+    const keyFor = (file, id, owner) => JSON.stringify(['aerofoil-transfer', root, Number(id),
+        file.name, file.size, file.lastModified, ...[owner].filter(Boolean)]);
 
     function remember(key, id, file) {
         if (id) remembered.set(key, {id, file});
@@ -79,7 +80,8 @@
     }
 
     async function cancel(file, libraryId) {
-        const key = keyFor(file, libraryId);
+        let key = keyFor(file, libraryId, archiveOwner(file));
+        if (!lookup(key).id) key = keyFor(file, libraryId);
         const {id} = lookup(key);
         if (!id) return;
         try {
@@ -99,7 +101,8 @@
             (chunkSize !== undefined && (!Number.isInteger(chunkSize) || chunkSize % min || chunkSize < min || chunkSize > max))) {
             throw new Error('Invalid file, library or upload options.');
         }
-        const key = keyFor(file, libraryId);
+        const extractArchive = !archiveAddon && /\.(zip|rar)$/i.test(file.name);
+        const key = keyFor(file, libraryId, archiveAddon);
         if (active.has(key)) throw new Error('This file is already uploading.');
         active.add(key);
         const controller = new AbortController();
@@ -107,13 +110,13 @@
         signal?.addEventListener('abort', stop, {once: true});
         const running = new Map();
         let confirmed = 0, initial = 0, started = performance.now();
-        function report(stage) {
+        function report(stage, message = '') {
             if (!onProgress) return;
             let loaded = confirmed;
             for (const bytes of running.values()) loaded += bytes;
             const elapsed = (performance.now() - started) / 1000;
             const speed = elapsed > 0 ? Math.max(0, loaded - initial) / elapsed : 0;
-            onProgress({stage, loaded, total: file.size, percent: loaded * 100 / file.size,
+            onProgress({stage, message, loaded, total: file.size, percent: loaded * 100 / file.size,
                 bytesPerSecond: speed, eta: speed ? (file.size - loaded) / speed : null});
         }
         try {
@@ -129,7 +132,7 @@
                 }
             }
             if (!session) {
-                session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon});
+                session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon, extractArchive});
                 remember(key, session.id, file);
             }
             const {id, blocks} = session;
@@ -203,16 +206,35 @@
                 signal?.throwIfAborted();
             }
             confirmed = file.size;
-            report('processing');
-            // Publication is irreversible. Retrying finish returns the original result.
+            report(extractArchive ? 'extracting' : 'processing');
             let result = await retry(() => control('/' + id + '/finish', 'POST'));
-            const processingStarted = performance.now();
-            while (result.state === 'processing') {
-                if (performance.now() - processingStarted > 300000) {
-                    throw new Error('File saved. Resume to check library processing.');
+            let processingStarted;
+            while (['extracting', 'cancelling', 'processing'].includes(result.state)) {
+                report(result.state, result.message);
+                if (result.state === 'extracting' && signal?.aborted) {
+                    try {
+                        await retry(() => control('/' + id, 'DELETE'));
+                    } catch (error) {
+                        // Publication may have won the race with cancellation.
+                        if (error.status !== 409) throw error;
+                        result = await retry(() => control('/' + id));
+                        continue;
+                    }
+                    remember(key);
+                    signal.throwIfAborted();
+                }
+                if (result.state === 'processing') {
+                    processingStarted ??= performance.now();
+                    if (performance.now() - processingStarted > 300000) {
+                        throw new Error('Resume to check library processing.');
+                    }
                 }
                 await delay(1000);
                 result = await retry(() => control('/' + id));
+            }
+            if (result.state === 'failed' || result.state === 'cancelled') {
+                remember(key);
+                throw Object.assign(new Error(result.message), {archiveFailed: true});
             }
             if (archiveAddon) {
                 if (!['staged', 'claimed'].includes(result.state)) throw new Error('Archive was not staged.');

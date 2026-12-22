@@ -65,7 +65,7 @@ Use [Upload Manager](examples/upload_manager) for an admin-only page that select
 
 For a server-side download, call `api.library.import_file(source, library_id)` on its completed staged file. The offline mock appends a record to `host.library.imports` and leaves the fixture untouched. Test actual permission checks, network interruptions, publication, scans and organization on an isolated host.
 
-For ZIP and RAR use [archive transfers](ADDONS.md#archive-transfers) on an admin page. The host handles transport and staging. The add-on must inspect the archive and import only validated packages.
+For ZIP and RAR use `AeroFoil.library.upload` for standard server extraction and import. Use [custom archive staging](ADDONS.md#archive-transfers) with `uploadArchive` when your add-on needs to inspect and extract packages itself.
 
 ## Validate and package
 

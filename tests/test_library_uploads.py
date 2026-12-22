@@ -1,5 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
+import struct
+import time
+from zipfile import ZipFile, ZIP_DEFLATED
+import zlib
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +18,31 @@ from flask_login import LoginManager, UserMixin
 
 from app import library_uploads as transfers
 from app.addon_api import Library
+
+
+XCI = bytes(256) + b"HEAD" + bytes(252)
+NSP = (struct.pack("<4sIII", b"PFS0", 1, 6, 0) +
+       struct.pack("<QQII", 0, 7, 0, 0) + b"x.nca\0" + b"example")
+
+
+def make_zip(entries):
+    data = BytesIO()
+    with ZipFile(data, "w", ZIP_DEFLATED) as archive:
+        for name, payload in entries:
+            archive.writestr(name, payload)
+    return data.getvalue()
+
+
+def make_rar():
+    def header(kind, flags, body=b""):
+        raw = struct.pack("<BHH", kind, flags, len(body) + 7) + body
+        return struct.pack("<H", zlib.crc32(raw) & 65535) + raw
+
+    name = b"Example.xci"
+    info = struct.pack("<IIBIIBBHI", len(XCI), len(XCI), 2, zlib.crc32(XCI),
+                       0, 20, 0x30, len(name), 32) + name
+    return (b"Rar!\x1a\x07\x00" + header(0x73, 0, bytes(6)) +
+            header(0x74, 0x8000, info) + XCI + header(0x7b, 0x4000))
 
 
 class Admin(UserMixin):
@@ -165,6 +195,80 @@ class UploadTests(unittest.TestCase):
         transfers.expire_transfers()
         self.assertFalse(list(self.staging.iterdir()))
 
+    def native_archive(self, data, name="Example.zip"):
+        result = self.client.post(self.base, headers=self.headers,
+                                  json=dict(name=name, libraryId=1, size=len(data), extractArchive=True))
+        self.assertEqual(result.status_code, 200, result.json)
+        path = self.base + "/" + result.json["id"]
+        self.assertEqual(self.put(path, 0, data).status_code, 200)
+        self.assertEqual(self.finish(path).json["state"], "extracting")
+        return path
+
+    def wait_archive(self, path, expected="done"):
+        for _ in range(500):
+            result = self.client.get(path, headers=self.headers).json
+            if result["state"] not in ("extracting", "cancelling", "processing"):
+                break
+            time.sleep(0.01)
+        self.assertEqual(result["state"], expected, result)
+        self.assertEqual(self.finish(path).json["state"], expected)
+        self.assertFalse(list(self.folder.glob(".aerofoil-*")))
+        return result
+
+    def test_native_zip_is_checked_then_published_in_one_batch(self):
+        (self.folder / "Example.nsp").write_bytes(b"existing")
+        data = make_zip([("dir/Example.NSP", NSP), ("Second.xcz", XCI), ("ignore.txt", b"fixture")])
+        result = self.wait_archive(self.native_archive(data))
+        self.assertIn("2 package", result["message"])
+        self.assertEqual((self.folder / "Example.nsp").read_bytes(), b"existing")
+        self.assertEqual((self.folder / "Example (1).nsp").read_bytes(), NSP)
+        self.assertEqual((self.folder / "Second.xcz").read_bytes(), XCI)
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
+        self.process.assert_called_once_with(str(self.folder), [self.folder / "Example (1).nsp",
+                                                               self.folder / "Second.xcz"])
+
+    def test_native_archive_rejects_bad_batches_before_publication(self):
+        for other in [("../unsafe.nsp", NSP), ("dir/example.NSP", NSP), ("Bad.xci", NSP)]:
+            data = make_zip([("Example.nsp", NSP), other])
+            self.wait_archive(self.native_archive(data), "failed")
+        self.wait_archive(self.native_archive(b"invalid"), "failed")
+        self.wait_archive(self.native_archive(make_zip([("empty.txt", b"fixture")])), "failed")
+        self.assertFalse(list(self.folder.iterdir()))
+        self.process.assert_not_called()
+
+    def test_native_cancel_during_extraction(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def extract(path, suffix, directory, progress, cancelled):
+            entered.set()
+            release.wait(5)
+            return []
+
+        with patch.object(transfers.library_archives, "extract", extract):
+            path = self.native_archive(make_zip([("Example.nsp", NSP)]))
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(self.client.delete(path, headers=self.headers).json["cancelled"])
+            finally:
+                release.set()
+            self.wait_archive(path, "cancelled")
+        self.assertFalse(list(self.folder.iterdir()))
+        self.process.assert_not_called()
+
+    def test_native_rar_missing_tool(self):
+        with patch.object(transfers.addon_storage, "seven_zip", return_value=None):
+            data = dict(name="Example.rar", libraryId=1, size=1, extractArchive=True)
+            result = self.client.post(self.base, headers=self.headers, json=data)
+            self.assertEqual(result.status_code, 400)
+            self.assertIn("7-Zip", result.json["error"])
+
+    @unittest.skipUnless(transfers.addon_storage.seven_zip(), "7-Zip unavailable")
+    def test_native_rar(self):
+        self.wait_archive(self.native_archive(make_rar(), "Example.RAR"))
+        self.assertEqual((self.folder / "Example.xci").read_bytes(), XCI)
+        self.process.assert_called_once()
+
     def test_invalid_uploads(self):
         for size, name in [(0, "Example.nsp"), (True, "Example.xci"), (3, "invalid.txt")]:
             result = self.client.post(self.base, json=dict(libraryId=1, name=name, size=size), headers=self.headers)
@@ -204,7 +308,10 @@ class UploadTests(unittest.TestCase):
             thread.start()
             try:
                 script = Path(__file__).with_name("library_upload_client.cjs")
-                result = subprocess.run([node, str(script), f"http://127.0.0.1:{server.server_port}{self.base}"],
+                fixture = self.root / "fixture.zip"
+                fixture.write_bytes(make_zip([("Browser.nsp", NSP)]))
+                result = subprocess.run([node, str(script), f"http://127.0.0.1:{server.server_port}{self.base}",
+                                         str(fixture)],
                                         capture_output=True, timeout=40, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
             finally:
@@ -214,7 +321,8 @@ class UploadTests(unittest.TestCase):
         expected = (bytes(range(251)) * (size // 251 + 1))[:size]
         self.assertEqual((self.folder / "Example.nsp").read_bytes(), expected)
         self.assertFalse(list(self.folder.glob("*.part")))
-        self.process.assert_called_once()
+        self.assertEqual(self.process.call_count, 2)
+        self.assertEqual((self.folder / "Browser.nsp").read_bytes(), NSP)
 
     def test_staged_import(self):
         staging = self.root / "stage"

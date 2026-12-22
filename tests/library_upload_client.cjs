@@ -74,6 +74,12 @@ async function run() {
     }), {name: 'AbortError'});
     await AeroFoil.library.cancel(file(), 1);
     assert.equal(saved.size, 0);
+    const native = new File([require('node:fs').readFileSync(process.argv[3])], 'Browser.zip');
+    const archiveStages = [];
+    const imported = await AeroFoil.library.upload(native, {...options, onProgress: p => archiveStages.push(p.stage)});
+    assert.equal(imported.state, 'done');
+    assert.ok(archiveStages.includes('extracting'));
+    assert.equal(saved.size, 0);
     for (const ext of ['zip', 'rar']) {
         const archive = new File([data], 'Example.' + ext);
         let receipt;

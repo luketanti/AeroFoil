@@ -149,6 +149,8 @@ class AddonUITests(unittest.TestCase):
         html = self.client.get("/upload").get_data(as_text=True)
         self.assertIn("library-upload.js", html)
         self.assertIn("AeroFoil.library.upload", html)
+        self.assertIn('accept=".nsp,.nsz,.xci,.xcz,.zip,.rar"', html)
+        self.assertIn("extracting", html)
         self.assertIn(self.headers["X-Addon-UI-Token"], html)
 
     def test_binary_upload_is_bounded_and_admin_only(self):
