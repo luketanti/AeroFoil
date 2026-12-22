@@ -42,6 +42,10 @@ class UploadTests(unittest.TestCase):
         self.base = "/api/upload/transfers"
         self.headers = {"X-Addon-UI-Token": "token"}
         self.client = self.login()
+        self.staging = self.root / "staging"
+        self.staging.mkdir()
+        self.enterContext(patch.object(transfers.addon_storage, "staging_dir", return_value=self.staging))
+        self.enterContext(patch.dict(transfers.addons.registrations, {"fixture": Mock()}))
 
     def login(self):
         client = self.app.test_client()
@@ -110,6 +114,56 @@ class UploadTests(unittest.TestCase):
         transfers.expire_transfers()
         self.assertEqual(self.client.get(path, headers=self.headers).status_code, 404)
         self.assertFalse(list(self.folder.iterdir()))
+
+    def test_archive_ownership_coverage_and_one_time_claim(self):
+        from werkzeug.exceptions import Conflict, NotFound
+        options = dict(libraryId=1, name="Example.zip", size=5)
+        self.assertEqual(self.client.post(self.base, headers=self.headers, json=options).status_code, 400)
+        options["archiveAddon"] = "fixture"
+        uid = self.client.post(self.base, headers=self.headers, json=options).json["id"]
+        path = self.base + "/" + uid
+        api = Library("fixture")
+        job = self.staging / "job"
+        job.mkdir()
+        with self.app.test_request_context():
+            session["_user_id"] = "1"
+            with self.assertRaises(Conflict):
+                api.claim_archive(uid, 1, job)
+        self.assertEqual(self.put(path, 0, b"bytes").status_code, 200)
+        self.assertEqual(self.finish(path).json["state"], "staged")
+        self.assertEqual(self.finish(path).json["state"], "staged")
+        self.assertFalse(list(self.folder.iterdir()))
+        self.process.assert_not_called()
+        with self.app.test_request_context():
+            session["_user_id"] = "1"
+            self.user.addon_key = "replacement"
+            with self.assertRaises(NotFound):
+                api.claim_archive(uid, 1, job)
+            self.user.addon_key = "fixture"
+            with self.assertRaises(Conflict):
+                Library("other").claim_archive(uid, 1, job)
+            with self.assertRaises(Conflict):
+                api.claim_archive(uid, 2, job)
+            with self.assertRaises(ValueError):
+                api.claim_archive(uid, 1, self.folder)
+            claimed = api.claim_archive(uid, 1, job)
+            self.assertEqual(claimed.read_bytes(), b"bytes")
+            with self.assertRaises(Conflict):
+                api.claim_archive(uid, 1, job)
+        self.assertEqual(self.finish(path).json["state"], "claimed")
+
+    def test_large_archive_and_expiry(self):
+        with patch.object(transfers.shutil, "disk_usage", return_value=Mock(free=100 * 1024**3)):
+            for ext in ("rar", "zip"):
+                data = dict(name="Example." + ext, size=65 * 1024**3, archiveAddon="fixture", libraryId=1)
+                result = self.client.post(self.base, headers=self.headers, json=data)
+                self.assertEqual(result.status_code, 200)
+                data["size"] *= 2
+                self.assertEqual(self.client.post(self.base, headers=self.headers, json=data).status_code, 507)
+        with transfers.transaction() as db:
+            db.execute("UPDATE transfers SET updated=0")
+        transfers.expire_transfers()
+        self.assertFalse(list(self.staging.iterdir()))
 
     def test_invalid_uploads(self):
         for size, name in [(0, "Example.nsp"), (True, "Example.xci"), (3, "invalid.txt")]:

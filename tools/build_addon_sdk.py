@@ -101,6 +101,7 @@ def reference():
     doc += ["## Browser library transfers",
             "Admin pages can call `await AeroFoil.library.upload(file, {libraryId, concurrency, chunkSize, signal, onProgress})`",
             "and `await AeroFoil.library.cancel(file, libraryId)`. See [shared transfers](ADDONS.md#shared-library-transfers).",
+            "Use `AeroFoil.library.uploadArchive(file, {...options, onStaged})` for [add-on ZIP and RAR staging](ADDONS.md#archive-transfers).",
             "## Download client adapter", "Import from `app.downloads.client` in AeroFoil. The SDK provides the declaration for local tests.",
             "```python", ast.unparse(definitions("downloads/client")["DownloadClientAdapter"]), "```"]
     return "\n".join(stub) + "\n", "\n".join(doc) + "\n"

@@ -42,6 +42,11 @@ class Library:
     def publish_file(self, source, library_path, filename, *, cancelled=None):
         return addon_storage.publish_file(self.name, source, library_path, filename, cancelled)
 
+    def claim_archive(self, transfer_id, library_id, directory):
+        """Claim a completed archive during the owning admin's add-on request."""
+        from app.library_uploads import claim_archive
+        return claim_archive(self.name, transfer_id, library_id, directory)
+
     def import_file(self, source, library_id, *, filename=None, organize=True, scan=True, cancelled=None):
         """Publish from this package's staging area and process the completed file."""
         from app.library_uploads import import_file

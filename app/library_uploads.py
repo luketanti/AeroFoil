@@ -5,6 +5,7 @@ import hmac
 import logging
 from pathlib import Path
 import secrets
+import shutil
 import sqlite3
 import time
 
@@ -15,6 +16,7 @@ from werkzeug.utils import secure_filename
 
 from app import addon_storage
 from app.auth import access_required
+from app.addons import addons
 from app.constants import ALLOWED_EXTENSIONS, DATA_DIR
 from app.db import get_library_path
 
@@ -40,6 +42,9 @@ def transaction():
             db.execute("""CREATE TABLE IF NOT EXISTS blocks (
                 id TEXT REFERENCES transfers ON DELETE CASCADE, start INTEGER, stop INTEGER,
                 digest TEXT, PRIMARY KEY(id, start))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS archive_staging (
+                id TEXT PRIMARY KEY REFERENCES transfers ON DELETE CASCADE,
+                addon TEXT NOT NULL, staging TEXT NOT NULL)""")
             yield db
     finally:
         db.close()
@@ -64,8 +69,13 @@ def import_file(name, source, library_id, *, filename=None, organize=True, scan=
     return target
 
 
+# Keep archive metadata separate so pre-existing package sessions still resume.
+TRANSFER_QUERY = """SELECT transfers.*, archive_staging.addon, archive_staging.staging
+                    FROM transfers LEFT JOIN archive_staging USING(id)"""
+
+
 def partial(row):
-    return Path(row["folder"]).expanduser().absolute() / (".aerofoil-" + row["id"] + ".part")
+    return Path(row["staging"] or row["folder"]).expanduser().absolute() / (".aerofoil-" + row["id"] + ".part")
 
 
 def recover_transfers():
@@ -82,9 +92,9 @@ def expire_transfers():
     if not DATABASE.exists():
         return
     with transaction() as db:
-        for row in db.execute("SELECT * FROM transfers WHERE updated < ?", (time.time() - EXPIRE,)).fetchall():
+        for row in db.execute(TRANSFER_QUERY + " WHERE updated < ?", (time.time() - EXPIRE,)).fetchall():
             try:
-                if row["state"] == "open":
+                if row["state"] in ("open", "staged"):
                     partial(row).unlink(missing_ok=True)
                 db.execute("DELETE FROM transfers WHERE id=?", (row["id"],))
             except OSError:
@@ -112,11 +122,14 @@ def storage_error(error):
 
 
 def transfer(db, uid, *, check_folder=True):
-    row = db.execute("SELECT * FROM transfers WHERE id=? AND owner=?", (uid, current_user.addon_key)).fetchone()
+    row = db.execute(TRANSFER_QUERY + " WHERE id=? AND owner=?", (uid, current_user.addon_key)).fetchone()
     if not row:
         abort(404, "Upload expired or unavailable.")
-    if check_folder and row["state"] == "open":
+    if check_folder and row["state"] in ("open", "staged"):
         try:
+            if row["addon"] and (row["addon"] not in addons.registrations or
+                                 addon_storage.staging_dir(row["addon"]) != Path(row["staging"])):
+                abort(409, "Add-on or staging directory changed.")
             if destination(row["library"]) != row["folder"]:
                 abort(409, "Destination library changed.")
         except ValueError as exc:
@@ -132,18 +145,32 @@ def start():
         abort(400, "Provide a filename.")
     size = data.get("size")
     name = secure_filename(data["name"])
-    if Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS or len(name.encode()) > 240:
+    addon = data.get("archiveAddon")
+    if addon is not None:
+        if not isinstance(addon, str) or addon not in addons.registrations:
+            abort(404, "Add-on unavailable.")
+        suffix = Path(data["name"]).suffix.lower()
+        if suffix not in (".zip", ".rar"):
+            abort(400, "Expected ZIP or RAR.")
+        name = "archive" + suffix
+    elif Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS or len(name.encode()) > 240:
         abort(400, "Choose an NSP, NSZ, XCI or XCZ file with a valid name.")
     if type(size) is not int or not 0 < size <= 2**53 - 1:
         abort(400, "Invalid file size.")
     try:
         folder = destination(data.get("libraryId"))
+        if addon:
+            staging = addon_storage.staging_dir(addon)
+            if size > shutil.disk_usage(staging).free:
+                return jsonify(error="Insufficient staging space for the archive."), 507
     except ValueError as exc:
         abort(400, str(exc))
     uid = secrets.token_hex(24)
     with transaction() as db:
         db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '')",
                    (uid, current_user.addon_key, data["libraryId"], str(folder), name, size, time.time()))
+        if addon:
+            db.execute("INSERT INTO archive_staging VALUES (?, ?, ?)", (uid, addon, str(staging)))
         partial(transfer(db, uid)).touch(mode=0o600, exist_ok=False)
     return jsonify(id=uid, name=name, size=size, state="open", blocks=[])
 
@@ -211,13 +238,41 @@ def write_block(uid, offset):
 def cancel(uid):
     with transaction() as db:
         row = transfer(db, uid, check_folder=False)
-        if row["state"] != "open":
+        if row["state"] == "claimed":
+            # The add-on owns extraction now. Only forget the transfer receipt.
+            db.execute("DELETE FROM transfers WHERE id=?", (uid,))
+            return jsonify(cancelled=False)
+        if row["state"] not in ("open", "staged"):
             abort(409, "Upload has already been published.")
         if db.execute("SELECT 1 FROM blocks WHERE id=? AND digest IS NULL", (uid,)).fetchone():
             abort(423, "Wait for pending writes.")
         partial(row).unlink(missing_ok=True)
         db.execute("DELETE FROM transfers WHERE id=?", (uid,))
     return jsonify(cancelled=True)
+
+
+def claim_archive(addon, uid, library_id, directory):
+    """Move a verified archive to a private per-job directory exactly once."""
+    if not current_user.is_authenticated or not current_user.has_access("admin"):
+        abort(403)
+    if not isinstance(uid, str) or type(library_id) is not int:
+        abort(400)
+    with transaction() as db:
+        row = transfer(db, uid)
+        if row["addon"] != addon or row["library"] != library_id or row["state"] != "staged":
+            abort(409, "Archive is not ready for this add-on and library.")
+        folder = Path(directory).resolve(strict=True)
+        if not folder.is_dir() or Path(row["staging"]) not in folder.parents:
+            raise ValueError("Choose a private temporary directory under add-on staging.")
+        path = partial(row)
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != row["size"]:
+            abort(409, "Staged archive changed.")
+        target = folder / row["name"]
+        addon_storage._commit(path, target)
+        # Retain the receipt if the client loses the add-on's acknowledgement.
+        db.execute("UPDATE transfers SET state='claimed', updated=? WHERE id=?", (time.time(), uid))
+        db.execute("DELETE FROM blocks WHERE id=?", (uid,))
+        return target
 
 
 @routes.post("/<uid>/finish")
@@ -231,6 +286,9 @@ def finish(uid):
         path = partial(row)
         if received != row["size"] or path.is_symlink() or not path.is_file() or path.stat().st_size != received:
             abort(409, "Upload is incomplete.")
+        if row["addon"]:
+            db.execute("UPDATE transfers SET state='staged', updated=? WHERE id=?", (time.time(), uid))
+            return jsonify(state="staged", name=row["name"])
         folder = path.parent
         target = folder / row["name"]
         suffix = 0

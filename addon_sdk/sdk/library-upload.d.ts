@@ -2,7 +2,7 @@
 declare namespace AeroFoil {
     namespace library {
         interface Progress {
-            stage: 'verifying' | 'uploading' | 'processing' | 'done' | 'warning';
+            stage: 'verifying' | 'uploading' | 'processing' | 'done' | 'warning' | 'staged' | 'claimed';
             loaded: number;
             total: number;
             percent: number;
@@ -22,6 +22,15 @@ declare namespace AeroFoil {
             message: string;
         }
         function upload(file: File, options: Options): Promise<Result>;
+        interface ArchiveReceipt {
+            transferId: string;
+            state: 'staged' | 'claimed';
+            name: string;
+        }
+        interface ArchiveOptions extends Options {
+            onStaged: (receipt: ArchiveReceipt) => Promise<void>;
+        }
+        function uploadArchive(file: File, options: ArchiveOptions): Promise<ArchiveReceipt>;
         function cancel(file: File, libraryId: string | number): Promise<void>;
     }
 }

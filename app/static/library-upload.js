@@ -9,7 +9,9 @@
     const active = new Set();
     const remembered = new Map();
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const keyFor = (file, id) => JSON.stringify(['aerofoil-transfer', root, Number(id), file.name, file.size, file.lastModified]);
+    const archiveOwner = file => /\.(zip|rar)$/i.test(file.name)
+        ? document.getElementById('addonPage')?.dataset.addon : undefined;
+    const keyFor = (file, id) => JSON.stringify(['aerofoil-transfer', root, Number(id), file.name, file.size, file.lastModified, ...[archiveOwner(file)].filter(Boolean)]);
 
     function remember(key, id, file) {
         if (id) remembered.set(key, {id, file});
@@ -88,7 +90,7 @@
         remember(key);
     }
 
-    async function upload(file, options = {}) {
+    async function upload(file, options = {}, archiveAddon) {
         const {signal, onProgress, chunkSize} = options;
         const libraryId = Number(options.libraryId);
         const concurrency = options.concurrency ?? Math.min(6, navigator.hardwareConcurrency || 4);
@@ -127,14 +129,14 @@
                 }
             }
             if (!session) {
-                session = await control('', 'POST', {name: file.name, size: file.size, libraryId});
+                session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon});
                 remember(key, session.id, file);
             }
             const {id, blocks} = session;
             if (session.size !== file.size || (session.libraryId && session.libraryId !== libraryId)) {
                 throw new Error('File or destination does not match the previous transfer.');
             }
-            if (session.state === 'open') {
+            if (session.state === 'open' || session.state === 'staged') {
                 const gaps = [];
                 let cursor = 0;
                 for (const [start, end, digest] of blocks) {
@@ -212,6 +214,11 @@
                 await delay(1000);
                 result = await retry(() => control('/' + id));
             }
+            if (archiveAddon) {
+                if (!['staged', 'claimed'].includes(result.state)) throw new Error('Archive was not staged.');
+                result.transferId = id;
+                await options.onStaged(result);
+            }
             remember(key);
             report(result.state);
             return result;
@@ -221,5 +228,13 @@
         }
     }
 
-    window.AeroFoil.library = {upload, cancel};
+    function uploadArchive(file, options) {
+        const owner = archiveOwner(file);
+        if (!owner || typeof options?.onStaged !== 'function') {
+            throw new Error('Archive upload requires an add-on page, ZIP or RAR and onStaged callback.');
+        }
+        return upload(file, options, owner);
+    }
+
+    window.AeroFoil.library = {upload: (file, options) => upload(file, options), uploadArchive, cancel};
 })();

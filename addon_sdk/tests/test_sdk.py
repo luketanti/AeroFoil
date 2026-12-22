@@ -116,6 +116,15 @@ class CallbackTests(unittest.TestCase):
         self.assertTrue(source.exists())
         self.assertEqual(self.host.library.imports[0]["source"], source)
 
+    def test_archive_fixture(self):
+        api = self.host.load(ROOT / "templates/minimal")
+        api.library.archives["fixture", 1] = ("archive.zip", b"fixture")
+        with api.locations.temporary_directory() as job:
+            archive = api.library.claim_archive("fixture", 1, job)
+            self.assertEqual(archive.read_bytes(), b"fixture")
+            with self.assertRaises(ValueError):
+                api.library.claim_archive("fixture", 1, job)
+
     def test_examples_interoperate(self):
         shelf = self.host.load(ROOT / "examples/personal_shelf", track_activity=True)
         catalog = self.host.load(ROOT / "examples/local_catalog")

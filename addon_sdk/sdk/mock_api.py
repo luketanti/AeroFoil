@@ -24,6 +24,7 @@ class Library:
         self.versions = {}
         self.maintenance_runs = 0
         self.imports = []
+        self.archives = {}
 
     def get_libraries(self):
         return deepcopy(self.libraries)
@@ -48,6 +49,20 @@ class Library:
 
     def run_maintenance(self):
         self.maintenance_runs += 1
+
+    def claim_archive(self, transfer_id, library_id, directory):
+        """Use a synthetic (name, bytes) fixture, never a production path."""
+        key = (transfer_id, library_id)
+        if key not in self.archives:
+            raise ValueError("Missing or previously claimed fixture")
+        name, data = self.archives[key]
+        if name not in ("archive.zip", "archive.rar"):
+            raise ValueError("Invalid archive fixture")
+        target = Path(directory) / name
+        with target.open("xb") as stream:
+            stream.write(data)
+        del self.archives[key]
+        return target
 
     def import_file(self, source, library_id, *, filename=None, organize=True, scan=True, cancelled=None):
         folder = next((Path(row["path"]) for row in self.libraries if row["id"] == library_id), None)

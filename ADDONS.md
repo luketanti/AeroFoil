@@ -297,6 +297,40 @@ AeroFoil.toast(result.message || "Saved " + result.name);
 - **Storage.** The server writes disjoint ranges to a hidden `.aerofoil-*.part` file on the selected library volume. Transfer metadata lives under `data/tmp/library-transfers.sqlite3`. Preserve both for restart recovery. The standalone server clears interrupted block reservations on startup. Hourly cleanup removes inactive transfers after 48 hours. Each transfer checks the supported extension, declared size, destination and complete byte coverage. These checks do not verify game content. Existing filenames receive a numeric suffix. Keep enough free space and allow hard links on POSIX library volumes.
 - **Throughput.** There is no application bandwidth cap and no 64 GiB whole-file limit on this path. Actual speed depends on storage, CPU, browser connection limits, network and proxy settings. Allow PUT, GET, POST and DELETE under `/api/upload/transfers`. Proxies and WSGI servers may buffer requests or impose timeouts. Allow 64 MiB request bodies for the full adaptive range. The legacy multipart endpoint retains its existing 64 GiB per-file limit. Custom add-on binary endpoints described below keep their separate 8 MiB block limit.
 
+#### Archive transfers
+
+On an admin add-on page, use `AeroFoil.library.uploadArchive(file, options)` to stage a ZIP or RAR. The standard Upload page and `AeroFoil.library.upload` accept individual packages. The shared transfer service never publishes an archive directly. The add-on owns extraction, validation and importing the packages.
+
+```javascript
+const libraryId = Number(selectedId);
+await AeroFoil.library.uploadArchive(file, {
+    libraryId, signal, onProgress,
+    async onStaged({transferId}) {
+        const result = await AeroFoil.api("extract", {transferId, libraryId});
+        if (result.error) throw new Error(result.error);
+    }
+});
+```
+
+Register an admin endpoint with `api.ui.add_endpoint("extract", extract)`. In the initiating administrator's request, use the following pattern. Handle an already accepted transfer ID idempotently before claiming it again.
+
+```python
+def extract(payload):
+    library_id = payload["libraryId"]
+    with api.locations.temporary_directory() as job:
+        archive = api.library.claim_archive(payload["transferId"], library_id, job)
+        # Inspect the archive, extract safely, and validate all packages here.
+        for package in validated_packages(archive, job):
+            api.library.import_file(package, library_id)
+    return {"ok": True}
+```
+
+`validated_packages` is application code you supply. For long-running work acquire the archive in the request, transfer ownership of the temporary directory to a background worker, and close it in the worker's finally block. Keep a job ID for progress and cancellation. Never pass a browser-supplied path. Block traversal, links, unexpected entries and duplicate filenames. Limit metadata and member counts, verify sizes while streaming, check free space before extraction and reject unsupported formats. Use `api.locations.seven_zip()` for RAR support when available.
+
+The shared uploader uses the same block options, retries, verification, pause and cancellation as individual packages. Reserve room in the add-on staging volume for both input and output. There is no 64 GiB archive limit. The server checks free space at start. The callback receives a receipt with `transferId`, `name` and state `staged` or `claimed` on a retry. The claim is single-use, bound to the session owner's account, add-on and library. Claimed paths are named archive.zip or archive.rar. The add-on controls cancellation after claiming. Unclaimed archives expire after 48 hours.
+
+Check for both `AeroFoil.library?.uploadArchive` and `api.library.claim_archive` when supporting older builds. In SDK tests, set `api.library.archives[transfer_id, library_id] = ("archive.zip", fixture_bytes)` to simulate a one-time claim. Use a real isolated host to test access controls.
+
 #### Import a server-side file
 
 Use this for an existing download or extraction result. Only pass a completed nonempty supported package from the calling add-on's staging area. Never accept arbitrary server paths from a browser.

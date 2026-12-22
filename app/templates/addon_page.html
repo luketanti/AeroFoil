@@ -2,7 +2,7 @@
 {% block content %}
 {% include 'nav.html' %}
 {% for url in styles %}<link rel="stylesheet" href="{{ url }}">{% endfor %}
-<main class="container py-4" id="addonPage" data-api="{{ request.script_root }}/addons/{{ addon_id }}/api/">
+<main class="container py-4" id="addonPage" data-addon="{{ addon_id }}" data-api="{{ request.script_root }}/addons/{{ addon_id }}/api/">
     <h1 class="h3 mb-4">{{ title }}</h1>
     {% for component in components %}
         {% if component.type == "button" %}

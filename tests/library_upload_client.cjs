@@ -5,7 +5,7 @@ global.window = global;
 global.AeroFoil = {};
 global.document = {
     currentScript: {dataset: {root}},
-    getElementById: () => ({dataset: {token: 'token'}})
+    getElementById: () => ({dataset: {token: 'token', addon: 'fixture'}})
 };
 const saved = new Map();
 global.sessionStorage = {
@@ -74,5 +74,15 @@ async function run() {
     }), {name: 'AbortError'});
     await AeroFoil.library.cancel(file(), 1);
     assert.equal(saved.size, 0);
+    for (const ext of ['zip', 'rar']) {
+        const archive = new File([data], 'Example.' + ext);
+        let receipt;
+        const staged = await AeroFoil.library.uploadArchive(archive, {
+            ...options, onStaged: async result => { receipt = result.transferId; }
+        });
+        assert.ok(receipt && receipt === staged.transferId);
+        assert.equal(staged.state, 'staged');
+        assert.equal(saved.size, 0);
+    }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
