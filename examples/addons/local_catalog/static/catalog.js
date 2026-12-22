@@ -32,4 +32,30 @@
             list.textContent = error.message;
         }
     };
+    const form = document.getElementById('catalogTransfer');
+    if (!form || !AeroFoil.library?.upload) return;
+    const library = form.querySelector('select');
+    const input = form.querySelector('input');
+    const status = form.querySelector('[role=status]');
+    AeroFoil.api('libraries', {}).then(rows => {
+        for (const row of rows) library.add(new Option(row.path, row.id));
+        form.hidden = !rows.length;
+    }).catch(error => AeroFoil.toast(error.message, true));
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const button = form.querySelector('button');
+        input.disabled = library.disabled = button.disabled = true;
+        try {
+            const result = await AeroFoil.library.upload(input.files[0], {
+                libraryId: library.value,
+                onProgress: p => { status.textContent = p.stage + ' ' + p.percent.toFixed(1) + '%'; }
+            });
+            status.textContent = result.message || 'Saved ' + result.name;
+            input.value = '';
+        } catch (error) {
+            status.textContent = error.message;
+        } finally {
+            input.disabled = library.disabled = button.disabled = false;
+        }
+    };
 })();

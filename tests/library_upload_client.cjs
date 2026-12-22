@@ -1,0 +1,78 @@
+// Run via test_library_uploads.py against an isolated Flask server.
+const assert = require('node:assert/strict');
+const root = process.argv[2];
+global.window = global;
+global.AeroFoil = {};
+global.document = {
+    currentScript: {dataset: {root}},
+    getElementById: () => ({dataset: {token: 'token'}})
+};
+const saved = new Map();
+global.sessionStorage = {
+    getItem: key => saved.get(key),
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key)
+};
+let rejected = false, lost = false, running = 0, peak = 0;
+const MiB = 1024 * 1024;
+
+// Adapt XMLHttpRequest to Node's HTTP client. Simulate a proxy and an interrupted acknowledgement.
+global.XMLHttpRequest = class {
+    upload = {};
+    headers = {};
+    open(method, url) { this.url = url; }
+    setRequestHeader(key, value) { this.headers[key] = value; }
+    abort() { this.stopped = true; this.onabort(); }
+    async send(blob) {
+        running++;
+        peak = Math.max(peak, running);
+        try {
+            if (blob.size > MiB) {
+                rejected = true;
+                this.status = 413;
+                return this.onload();
+            }
+            const result = await fetch(this.url, {method: 'PUT', body: blob, headers: this.headers});
+            this.status = result.status;
+            this.response = await result.json();
+            if (this.stopped) return;
+            if (!lost && result.ok) {
+                lost = true;
+                return this.onerror();
+            }
+            this.onload();
+        } finally {
+            running--;
+            this.onloadend();
+        }
+    }
+};
+
+async function run() {
+    require('../app/static/library-upload.js');
+    const data = Buffer.alloc(5 * MiB + 35);
+    for (let i = 0; i < data.length; i++) data[i] = i % 251;
+    const file = () => new File([data], 'Example.nsp', {lastModified: 1});
+    const options = {libraryId: 1, concurrency: 3};
+    const pause = new AbortController();
+    await assert.rejects(AeroFoil.library.upload(file(), {
+        ...options, concurrency: 1, signal: pause.signal,
+        onProgress: p => { if (p.loaded) pause.abort(); }
+    }), {name: 'AbortError'});
+    assert.ok(lost && rejected && saved.size === 1);
+    data[0] = 123;
+    await assert.rejects(AeroFoil.library.upload(file(), options), /contents changed/);
+    data[0] = 0;
+    const stages = new Set();
+    const result = await AeroFoil.library.upload(file(), {...options, onProgress: p => stages.add(p.stage)});
+    assert.equal(result.state, 'done');
+    assert.ok(peak >= 2 && stages.has('verifying') && stages.has('processing') && stages.has('done'));
+    assert.equal(saved.size, 0);
+    const cancel = new AbortController();
+    await assert.rejects(AeroFoil.library.upload(file(), {
+        ...options, signal: cancel.signal, onProgress: () => cancel.abort()
+    }), {name: 'AbortError'});
+    await AeroFoil.library.cancel(file(), 1);
+    assert.equal(saved.size, 0);
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });

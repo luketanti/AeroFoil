@@ -53,7 +53,7 @@ class Registration:
         self.cleanup = []
         self.ui = UI(name, folder)
         self.settings = MappingProxyType(dict(settings or {}))
-        self.library = Library(name)
+        self.library = Library(name, app=getattr(registry, "app", None))
         self.scheduler = RecurringJobs()
         fields = schema(json.loads((folder / "addon.json").read_text(encoding="utf-8"))) if folder else {}
         self.locations = Locations(fields, self.settings, self.scheduler, name)
@@ -104,6 +104,7 @@ class Addons:
         self.status = {}
         self.metadata = []
         self.registrations = {}
+        self.app = None
         self.scheduler = None
         self.external_packages = {}
 

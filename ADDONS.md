@@ -38,7 +38,7 @@ Packages explicitly listed in `AEROFOIL_ADDONS` continue to load from `AEROFOIL_
 
 ### Standalone development kit
 
-From the repository root, run `python tools/build_addon_sdk.py`. Give the resulting `.tmp/aerofoil-addon-sdk.zip` to a developer or AI agent. The SDK includes the developer manual, API signatures, type stubs, a mock host, four templates, two examples and offline tools. Rebuild it after changing the API or examples.
+From the repository root, run `python tools/build_addon_sdk.py`. Give the resulting `.tmp/aerofoil-addon-sdk.zip` to a developer or AI agent. The SDK includes the developer manual, API signatures, type stubs, a mock host, four templates, three examples and offline tools. Rebuild it after changing the API or examples.
 
 Extract the kit and follow its README. Run `python tools/validate_addon.py templates/minimal` and `python tools/package_addon.py templates/minimal` inside the extracted folder. Upload the resulting individual `dist/minimal.zip` through Settings. Keep the SDK itself outside AeroFoil's installed add-ons.
 
@@ -272,6 +272,50 @@ AeroFoil.toast(result.message);
 
 Use `AeroFoil.toast(message, true)` for errors. Render dynamic text using `textContent`. The [sample JavaScript](examples/addons/local_catalog/static/catalog.js) shows a complete search and queue workflow.
 
+### Shared library transfers
+
+The built-in Upload page and admin add-on pages share `AeroFoil.library.upload`. It accepts a browser `File` and an existing destination library ID. The host checks admin access, the session token and transfer ownership on every request. Add-ons can populate a selector using an admin endpoint registered with `api.ui.add_endpoint("libraries", lambda payload: api.library.get_libraries())`. Keep filesystem paths private.
+
+See [Upload Manager](examples/addons/upload_manager) for browser uploads, pause, resume, cancellation and server imports. [Local Catalog](examples/addons/local_catalog) includes a shorter example. Check `AeroFoil.library?.upload` and `hasattr(api.library, "import_file")` for older API 1 installations.
+
+```javascript
+const controller = new AbortController();
+const result = await AeroFoil.library.upload(file, {
+    libraryId: selectedId,
+    signal: controller.signal,
+    onProgress({stage, loaded, total, percent, bytesPerSecond, eta}) {
+        status.textContent = stage + " " + percent.toFixed(1) + "%";
+    }
+});
+AeroFoil.toast(result.message || "Saved " + result.name);
+```
+
+- **Tuning.** Omit `concurrency` and `chunkSize` for automatic defaults. The default worker count follows browser hardware concurrency up to six. Set `concurrency` to an integer from 1 to 32 to tune parallelism. Adaptive binary requests start at 4 MiB and grow or shrink with measured request duration. An explicit `chunkSize` in bytes must be a multiple of 256 KiB from 256 KiB to 64 MiB. HTTP 413 triggers smaller blocks down to 256 KiB. The last block can be smaller.
+- **Progress.** Stages are `verifying`, `uploading`, `processing`, `done` and `warning`. Speed is average bytes per second for this attempt. ETA is remaining seconds for the file or `null`. Network progress can reach 100% before processing completes. Await the promise. A warning means the file was saved but may require a library scan.
+- **Pause and resume.** Call `controller.abort()` before processing and handle `AbortError`. Call upload again with the same file, library and a fresh signal. The client retries transient errors up to five times with backoff. The tab remembers the transfer ID in session storage. After a reload, reselect the same file with its original name, size and modification time. The browser verifies already received ranges using SHA-256 before sending missing bytes. Reselection requires Web Crypto in a secure context such as HTTPS or localhost. Over plain HTTP keep the original file selected. Closing the tab or clearing browser storage can lose the resume ID.
+- **Cancel.** Abort first, wait for the upload promise to settle, then call `await AeroFoil.library.cancel(file, selectedId)`. This removes the partial file. Publication cannot be cancelled. A multi-file selection uploads files in order with parallel blocks per file. Completed files remain saved. Resume only outstanding files after reloading.
+- **Storage.** The server writes disjoint ranges to a hidden `.aerofoil-*.part` file on the selected library volume. Transfer metadata lives under `data/tmp/library-transfers.sqlite3`. Preserve both for restart recovery. The standalone server clears interrupted block reservations on startup. Hourly cleanup removes inactive transfers after 48 hours. Each transfer checks the supported extension, declared size, destination and complete byte coverage. These checks do not verify game content. Existing filenames receive a numeric suffix. Keep enough free space and allow hard links on POSIX library volumes.
+- **Throughput.** There is no application bandwidth cap and no 64 GiB whole-file limit on this path. Actual speed depends on storage, CPU, browser connection limits, network and proxy settings. Allow PUT, GET, POST and DELETE under `/api/upload/transfers`. Proxies and WSGI servers may buffer requests or impose timeouts. Allow 64 MiB request bodies for the full adaptive range. The legacy multipart endpoint retains its existing 64 GiB per-file limit. Custom add-on binary endpoints described below keep their separate 8 MiB block limit.
+
+#### Import a server-side file
+
+Use this for an existing download or extraction result. Only pass a completed nonempty supported package from the calling add-on's staging area. Never accept arbitrary server paths from a browser.
+
+```python
+# Use a selected ID from api.library.get_libraries().
+target = api.library.import_file(
+    source=downloaded_file,
+    library_id=selected_id,
+    filename="Example.nsp",
+    organize=True,
+    scan=True,
+)
+```
+
+The optional filename defaults to the source name. The method returns a destination `Path`. It uses the same publication and cancellation rules as `publish_file`, including `cancelled=stop.is_set`. A conflicting filename raises `FileExistsError`. Same-volume publication avoids copying the file. Cross-volume imports copy through a hidden partial file. Library lookup and import can run in a registered add-on worker thread. The standard processing workflow scans the library, queues organization, refreshes metadata and emits `library.uploaded`. Set `scan=False` to omit the explicit scan and refresh or `organize=False` to skip queueing. The library watcher operates independently. If processing fails after publication, check the destination before retrying.
+
+In Upload Manager, open the page to create `api.locations.get_staging_dir() / "ready"`. Place completed packages there and refresh to list them. Import moves the selected file. The example uses its own staging directory and cannot import another package's partial downloads.
+
 ### Binary uploads for staged imports
 
 Register an admin-only receiver with `api.ui.add_upload_endpoint("block", receive)`. The page calls `await AeroFoil.upload("block", uploadId, index, blob, signal)` to POST up to 8 MiB of raw bytes to `/addons/<id>/upload/block`. The abort signal is optional. The handler receives `(upload_id, index, block)` as a string, integer and bytes. Use a server-generated upload ID of 1–128 ASCII letters, digits, underscores or hyphens and a nonnegative block index of up to nine digits. Session and admin checks happen before the body is read.
@@ -356,7 +400,7 @@ The example expects a callback that writes a validated package to the given path
 
 - `api.locations.temporary_directory()` yields a new `Path` for one job. Its files are removed when the context exits, including after exceptions or cancellation. Use a separate context for each concurrent transfer.
 - `api.locations.get_staging_dir()` returns the persistent per-add-on root under the effective conversion staging directory, or `app/data/tmp/addons/<id>` when that setting is empty. The configured layout is `<staging>/addons/<id>`. Direct writes to that root require your own cleanup. Staging inside a configured library is rejected.
-- `api.locations.library_paths()` returns configured paths as a list of `Path` objects. These filesystem methods work in worker threads without Flask context. `api.library.get_libraries()` returns database records with `id` and `path` inside a request or scheduled callback.
+- `api.locations.library_paths()` returns configured paths as a list of `Path` objects. These filesystem methods work in worker threads without Flask context. `api.library.get_libraries()` returns database records with `id` and `path` inside a request, scheduled callback or registered add-on worker.
 - `api.library.publish_file(source, library_path, filename, cancelled=None)` moves a staged file into an existing configured library and returns the final `Path`. Use a bare supported package filename. Existing files raise `FileExistsError`. A cancellation callback returning true raises `concurrent.futures.CancelledError`. This operation checks the path and extension, not package contents.
 - Across volumes, publication uses an intermediate hidden `.part` file in the library. Allow space for both copies. Only the completed package receives the final extension for normal watcher pickup. On POSIX, the library filesystem must support hard links. Windows uses a non-replacing rename.
 - `api.locations.seven_zip()` returns the path to the command-line executable or `None`. Use an argument list with `subprocess` and bounded extraction. The production and development Docker images include Debian's [7zip-rar plug-in](https://packages.debian.org/trixie/7zip-rar) and the compatible `7z` command. Debian's [standalone 7zz](https://packages.debian.org/trixie/utils/7zip-standalone) cannot load that plug-in. For native installations install a RAR-capable 7-Zip and check for Rar and Rar5 in `7z i`. Windows also checks the standard Program Files installation.

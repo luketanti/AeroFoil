@@ -102,6 +102,20 @@ class CallbackTests(unittest.TestCase):
         search = provider.providers[provider.name]
         self.assertEqual(len(list(search("Example", limit=1, timeout_seconds=5))), 1)
 
+    def test_upload_manager_records_import_without_moving_files(self):
+        self.host.library.libraries = [{"id": 1, "path": str(self.host.root / "library")}]
+        api = self.host.load(ROOT / "examples/upload_manager")
+        self.assertEqual(api.invoke("api", "options", {})["files"], [])
+        source = api.locations.get_staging_dir() / "ready" / "Example.nsp"
+        source.write_bytes(b"fixture")
+        self.assertEqual(api.invoke("api", "options", {})["files"], [source.name])
+        invalid = api.invoke("api", "publish", {"libraryId": 1, "name": "../Example.nsp"})
+        self.assertIn("error", invalid)
+        result = api.invoke("api", "publish", {"libraryId": 1, "name": source.name})
+        self.assertEqual(result["name"], source.name)
+        self.assertTrue(source.exists())
+        self.assertEqual(self.host.library.imports[0]["source"], source)
+
     def test_examples_interoperate(self):
         shelf = self.host.load(ROOT / "examples/personal_shelf", track_activity=True)
         catalog = self.host.load(ROOT / "examples/local_catalog")

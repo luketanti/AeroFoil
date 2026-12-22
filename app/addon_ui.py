@@ -153,7 +153,7 @@ def contributions():
                     controls.append(dict(kind=kind, label=entry["label"], placement=entry.get("placement"), url=url_for(
                         "addon_ui.invoke", name=name, kind=kind, key=key)))
     token = ""
-    if controls or settings or request.blueprint == routes.name or request.endpoint == 'settings_page':
+    if controls or settings or request.blueprint == routes.name or request.endpoint in ('settings_page', 'upload_page'):
         token = session.setdefault("addon_ui_token", secrets.token_hex(32))
     return dict(addon_filters=filters, addon_nav=nav, addon_controls=controls, addon_tabs=settings, addon_ui_token=token)
 

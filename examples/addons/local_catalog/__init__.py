@@ -23,6 +23,7 @@ def register(api):
     ])
     ui.add_nav_item("Catalog guide", "help", icon="bi-info-circle")
     ui.add_endpoint("summary", lambda payload: summary(api))
+    ui.add_endpoint("libraries", lambda payload: api.library.get_libraries())
     ui.add_endpoint("find", lambda payload: find(str(payload.get("query", ""))))
     ui.add_endpoint("queue", lambda payload: queue_entry(api, payload))
     ui.add_library_action("Check missing content", lambda: summary(api))

@@ -28,7 +28,7 @@
                             <input class="form-control" type="file" id="uploadFilesInput" multiple
                                 accept=".nsp,.nsz,.xci,.xcz">
                         </div>
-                        <div class="form-text">Allowed: NSP, NSZ, XCI, XCZ. Large uploads may take a while.</div>
+                        <div class="form-text">NSP, NSZ, XCI and XCZ. Pause to resume later. After a reload, reselect the same files and library over HTTPS.</div>
                         <div id="uploadFileMeta" class="upload-file-meta mt-2 d-none">
                             <span id="uploadFileSummary"></span>
                             <button type="button" class="btn btn-sm btn-outline-secondary" id="uploadClearBtn">Clear list</button>
@@ -37,7 +37,12 @@
                     </div>
 
                     <div class="d-flex flex-wrap gap-2">
+                        <label class="d-flex align-items-center gap-2" for="uploadWorkers">Parallel requests
+                            <input id="uploadWorkers" class="form-control" style="width: 6rem" type="number" min="1" max="32" placeholder="Auto">
+                        </label>
                         <button type="button" id="uploadSubmitBtn" class="btn btn-primary" onClick="uploadFiles()" disabled>Upload</button>
+                        <button type="button" id="uploadPauseBtn" class="btn btn-outline-secondary" hidden>Pause</button>
+                        <button type="button" id="uploadCancelBtn" class="btn btn-outline-danger" hidden>Cancel</button>
                         <button type="button" id="uploadResetBtn" class="btn btn-outline-secondary" onClick="resetUploadForm()">Reset</button>
                     </div>
 
@@ -45,7 +50,7 @@
                         <div class="progress d-none" id="uploadProgressWrap" role="progressbar" aria-label="Upload progress">
                             <div class="progress-bar" id="uploadProgressBar" style="width: 0%">0%</div>
                         </div>
-                        <div id="uploadStatus" class="text-muted small mt-2"></div>
+                        <div id="uploadStatus" role="status" class="text-muted small mt-2"></div>
                     </div>
                 </div>
             </div>
@@ -54,45 +59,11 @@
 </div>
 
 <script>
-    let uploadStatusPollTimer = null;
-    let activeUploadId = null;
-
-    function stopUploadStatusPolling() {
-        if (uploadStatusPollTimer) {
-            clearInterval(uploadStatusPollTimer);
-            uploadStatusPollTimer = null;
-        }
-    }
-
-    function startUploadStatusPolling(uploadId) {
-        const id = String(uploadId || '').trim();
-        if (!id) {
-            return;
-        }
-        activeUploadId = id;
-        stopUploadStatusPolling();
-        const poll = function () {
-            $.getJSON(`/api/upload/library/status/${encodeURIComponent(id)}`, function (result) {
-                if (!result || !result['success']) {
-                    return;
-                }
-                const job = result['job'] || {};
-                const message = String(job['message'] || '').trim();
-                const stage = String(job['stage'] || '').trim();
-                if (message) {
-                    $('#uploadStatus').text(message);
-                } else if (stage) {
-                    $('#uploadStatus').text(`Processing: ${stage}`);
-                }
-                const status = String(job['status'] || '').toLowerCase();
-                if (status && status !== 'running') {
-                    stopUploadStatusPolling();
-                }
-            });
-        };
-        poll();
-        uploadStatusPollTimer = setInterval(poll, 700);
-    }
+    let transfer = null;
+    let paused = false;
+    let discard = false;
+    let published = 0;
+    let warnings = [];
 
     function loadUploadLibraries() {
         $.getJSON("/api/manage/libraries", function (result) {
@@ -108,7 +79,7 @@
             }
             select.empty();
             libraries.forEach(lib => {
-                select.append(`<option value="${lib.id}">${lib.path}</option>`);
+                select.append(new Option(lib.path, lib.id));
             });
             if (libraries.length === 1) {
                 select.prop('selectedIndex', 0);
@@ -125,10 +96,13 @@
             return;
         }
         list.removeClass('d-none');
-        const items = Array.from(files).map(file => {
-            return `<div class="upload-file-item"><span>${file.name}</span><span class="text-muted">${formatBytes(file.size)}</span></div>`;
-        });
-        list.html(items.join(''));
+        list.empty();
+        for (const file of files) {
+            $('<div class="upload-file-item">').append(
+                $('<span>').text(file.name),
+                $('<span class="text-muted">').text(formatBytes(file.size))
+            ).appendTo(list);
+        }
         const totalBytes = Array.from(files).reduce((sum, file) => sum + file.size, 0);
         const summary = `${files.length} file${files.length === 1 ? '' : 's'} \u2022 ${formatBytes(totalBytes)}`;
         $('#uploadFileSummary').text(summary);
@@ -151,7 +125,12 @@
 
     function updateUploadActions() {
         const hasFiles = ($('#uploadFilesInput').prop('files') || []).length > 0;
-        $('#uploadSubmitBtn').prop('disabled', !hasFiles);
+        const busy = Boolean(transfer);
+        $('#uploadSubmitBtn').text(paused ? 'Resume' : 'Upload').prop('disabled', !hasFiles || busy);
+        $('#uploadPauseBtn').prop('hidden', !busy).prop('disabled', false);
+        $('#uploadCancelBtn').prop('hidden', !busy && !paused).prop('disabled', false);
+        $('#uploadFilesInput, #uploadLibrarySelect, #uploadResetBtn, #uploadClearBtn').prop('disabled', busy || paused);
+        $('#uploadWorkers').prop('disabled', busy);
     }
 
     function setInputFiles(files) {
@@ -174,92 +153,87 @@
         $('#uploadStatus').text('');
         $('#uploadProgressWrap').addClass('d-none');
         $('#uploadProgressBar').css('width', '0%').text('0%');
-        stopUploadStatusPolling();
-        activeUploadId = null;
+        paused = false;
+        published = 0;
+        warnings = [];
         renderUploadList([]);
         updateUploadActions();
     }
 
-    function uploadFiles() {
-        const files = $('#uploadFilesInput').prop('files') || [];
-        if (!files.length) {
-            $('#uploadStatus').text('Select at least one file.');
+    async function cancelUpload() {
+        discard = true;
+        if (transfer) {
+            transfer.abort();
             return;
         }
-        const libraryId = $('#uploadLibrarySelect').val();
-        const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        activeUploadId = uploadId;
-        const formData = new FormData();
-        formData.append('library_id', libraryId);
-        formData.append('upload_id', uploadId);
-        for (const file of files) {
-            formData.append('files', file);
+        const file = $('#uploadFilesInput')[0].files[0];
+        $('#uploadCancelBtn, #uploadSubmitBtn').prop('disabled', true);
+        try {
+            await AeroFoil.library.cancel(file, $('#uploadLibrarySelect').val());
+            const count = published;
+            resetUploadForm();
+            $('#uploadStatus').text(`Cancelled. ${count} files already saved.`);
+        } catch (error) {
+            $('#uploadStatus').text(error.message);
+        } finally {
+            updateUploadActions();
         }
+    }
 
-        $('#uploadSubmitBtn').prop('disabled', true);
-        $('#uploadStatus').text('Uploading... 0%');
+    async function uploadFiles() {
+        if (transfer) return;
+        const files = Array.from($('#uploadFilesInput')[0].files);
+        const libraryId = $('#uploadLibrarySelect').val();
+        const workers = $('#uploadWorkers')[0];
+        if (!libraryId) {
+            $('#uploadStatus').text('Select a destination library first.');
+            return;
+        }
+        if (!files.length || !workers.reportValidity()) return;
+        const total = files.reduce((sum, file) => sum + file.size, 0);
+        const count = files.length + published;
+        let completed = 0;
+        transfer = new AbortController();
+        discard = paused = false;
+        updateUploadActions();
         $('#uploadProgressWrap').removeClass('d-none');
-        $('#uploadProgressBar').css('width', '0%').text('0%');
-
-        $.ajax({
-            url: "/api/upload/library",
-            type: 'POST',
-            data: formData,
-            cache: false,
-            contentType: false,
-            processData: false,
-            xhr: function () {
-                const xhr = new window.XMLHttpRequest();
-                xhr.upload.addEventListener('progress', function (evt) {
-                    if (evt.lengthComputable) {
-                        const percent = Math.round((evt.loaded / evt.total) * 100);
-                        $('#uploadStatus').text(`Uploading... ${percent}%`);
-                        $('#uploadProgressBar').css('width', `${percent}%`).text(`${percent}%`);
-                        if (percent >= 100) {
-                            $('#uploadStatus').text('Upload complete. Processing on server...');
-                            startUploadStatusPolling(uploadId);
-                        }
+        try {
+            while (files.length) {
+                const file = files[0];
+                const result = await AeroFoil.library.upload(file, {
+                    libraryId, signal: transfer.signal, concurrency: workers.value ? Number(workers.value) : undefined,
+                    onProgress({stage, loaded, bytesPerSecond, eta}) {
+                        const percent = ((completed + loaded) * 100 / total).toFixed(1) + '%';
+                        $('#uploadProgressBar').css('width', percent).text(percent);
+                        const processing = ['processing', 'done', 'warning'].includes(stage);
+                        $('#uploadPauseBtn, #uploadCancelBtn').prop('disabled', processing);
+                        const detail = processing ? 'Processing library...' : stage === 'verifying' ? 'Verifying saved blocks...' :
+                            `${formatBytes(bytesPerSecond)}/s` + (eta == null ? '' : ` - ${Math.ceil(eta)}s remaining for this file`);
+                        $('#uploadStatus').text(`${published + 1}/${count} - ${file.name} - ${detail}`);
                     }
-                }, false);
-                xhr.upload.addEventListener('load', function () {
-                    $('#uploadStatus').text('Upload complete. Processing on server...');
-                    startUploadStatusPolling(uploadId);
-                }, false);
-                return xhr;
-            },
-            success: function (result) {
-                stopUploadStatusPolling();
-                if (result && result['success']) {
-                    const uploaded = result['uploaded'] || 0;
-                    const skipped = result['skipped'] || 0;
-                    $('#uploadStatus').text(`Uploaded ${uploaded} files. Skipped ${skipped}.`);
-                    $('#uploadFilesInput').val('');
-                    renderUploadList([]);
-                    updateUploadActions();
-                } else {
-                    const errorText = result?.message || (result?.errors || []).join(' ') || 'Upload failed.';
-                    $('#uploadStatus').text(errorText);
-                }
-            },
-            error: function (xhr) {
-                stopUploadStatusPolling();
-                const responseJson = xhr?.responseJSON;
-                const responseText = typeof xhr?.responseText === 'string' ? xhr.responseText : '';
-                const firstLine = responseText ? responseText.split('\n')[0].trim() : '';
-                const message = responseJson?.message
-                    || (responseJson?.errors || []).join(' ')
-                    || firstLine
-                    || `Upload failed (HTTP ${xhr?.status || 'unknown'}).`;
-                $('#uploadStatus').text(message);
-            },
-            complete: function () {
-                stopUploadStatusPolling();
-                updateUploadActions();
+                });
+                if (result.message) warnings.push(result.message);
+                completed += file.size;
+                published++;
+                files.shift();
+                renderUploadList(setInputFiles(files));
             }
-        });
+            const message = `Uploaded ${published} file(s). ${warnings.join(' ')}`;
+            resetUploadForm();
+            $('#uploadStatus').text(message);
+        } catch (error) {
+            paused = true;
+            $('#uploadStatus').text(error.name === 'AbortError' ? 'Paused. Resume to continue.' : error.message);
+        } finally {
+            transfer = null;
+            updateUploadActions();
+            if (discard && paused) await cancelUpload();
+        }
     }
 
     $(document).ready(function () {
+        $('#uploadPauseBtn').on('click', () => transfer?.abort());
+        $('#uploadCancelBtn').on('click', cancelUpload);
         loadUploadLibraries();
         updateUploadActions();
         $('#uploadFilesInput').on('change', function () {
@@ -282,6 +256,7 @@
             $(this).removeClass('is-dragover');
         });
         $('#uploadDropzone').on('drop', function (event) {
+            if (paused || transfer) return;
             const files = event.originalEvent.dataTransfer?.files;
             if (files && files.length) {
                 addFilesToInput(files, false);

@@ -1,4 +1,5 @@
 """Load trusted add-ons in an offline test fixture. This executes real Python."""
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import importlib.util
@@ -22,6 +23,7 @@ class Library:
         self.files = {}
         self.versions = {}
         self.maintenance_runs = 0
+        self.imports = []
 
     def get_libraries(self):
         return deepcopy(self.libraries)
@@ -46,6 +48,18 @@ class Library:
 
     def run_maintenance(self):
         self.maintenance_runs += 1
+
+    def import_file(self, source, library_id, *, filename=None, organize=True, scan=True, cancelled=None):
+        folder = next((Path(row["path"]) for row in self.libraries if row["id"] == library_id), None)
+        source = Path(source)
+        name = filename or source.name
+        if not folder or not source.is_file() or source.is_symlink() or Path(name).name != name:
+            raise ValueError("Invalid fixture library, source or filename")
+        if cancelled and cancelled():
+            raise CancelledError()
+        target = folder / name
+        self.imports.append(dict(source=source, target=target, organize=organize, scan=scan))
+        return target
 
     def publish_file(self, source, library_path, filename, *, cancelled=None):
         raise NotImplementedError("Test real file publishing in an isolated AeroFoil instance")

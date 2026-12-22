@@ -98,7 +98,10 @@ def reference():
             method.args.args.pop(0)
             doc.append(f"{prefix}.{method.name}({ast.unparse(method.args)})")
         doc.append("```")
-    doc += ["## Download client adapter", "Import from `app.downloads.client` in AeroFoil. The SDK provides the declaration for local tests.",
+    doc += ["## Browser library transfers",
+            "Admin pages can call `await AeroFoil.library.upload(file, {libraryId, concurrency, chunkSize, signal, onProgress})`",
+            "and `await AeroFoil.library.cancel(file, libraryId)`. See [shared transfers](ADDONS.md#shared-library-transfers).",
+            "## Download client adapter", "Import from `app.downloads.client` in AeroFoil. The SDK provides the declaration for local tests.",
             "```python", ast.unparse(definitions("downloads/client")["DownloadClientAdapter"]), "```"]
     return "\n".join(stub) + "\n", "\n".join(doc) + "\n"
 
@@ -107,14 +110,16 @@ def contents():
     files = {"LICENSE": (ROOT / "LICENSE").read_bytes()}
     # Explicit distribution list so work-in-progress packages and local data stay private.
     paths = ["README.md", "AGENTS.md", "DEVELOPMENT_GUIDE.md", "COMPATIBILITY.md",
-             "sdk/__init__.py", "sdk/package.py", "sdk/mock_api.py", "tests/test_sdk.py",
+             "sdk/__init__.py", "sdk/library-upload.d.ts", "sdk/package.py", "sdk/mock_api.py", "tests/test_sdk.py",
              "tools/package_addon.py", "tools/validate_addon.py"]
     for template in ("minimal", "dashboard", "library_extension", "download_provider"):
         paths.extend(f"templates/{template}/{file}" for file in ("addon.json", "__init__.py"))
     for path in paths:
         files[path] = (SOURCE / path).read_bytes()
-    for example in ("personal_shelf", "local_catalog"):
+    for example in ("personal_shelf", "local_catalog", "upload_manager"):
         paths = ["addon.json", "__init__.py"]
+        if example == "upload_manager":
+            paths.extend(["static/manager.js", "templates/manager.html"])
         if example == "local_catalog":
             paths.extend(["catalog.json", "static/catalog.css", "static/catalog.js", "templates/catalog.html"])
         for path in paths:

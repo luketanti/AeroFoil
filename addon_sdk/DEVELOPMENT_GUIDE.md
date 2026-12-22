@@ -59,6 +59,12 @@ def register(api: "Registration"):
 - Trigger `host.emit("library.rebuilt", {})` or `host.filter_text("library.search", "Example")`. Inspect `api.scheduler.jobs` for pairs of interval and callback. Invoke a callback explicitly to simulate the timer.
 - Call `host.disable(api.name)` before reloading. The kit preserves SQLite data until the host context exits. The kit uses a local `.tmp` workspace.
 
+## Upload packages to a library
+
+Use [Upload Manager](examples/upload_manager) for an admin-only page that selects libraries, reports speed and ETA, resumes browser transfers and imports staged packages. The [shared transfer guide](ADDONS.md#shared-library-transfers) covers JavaScript options, return values, cancellation, disk requirements and proxy settings. The browser declaration is in [sdk/library-upload.d.ts](sdk/library-upload.d.ts).
+
+For a server-side download, call `api.library.import_file(source, library_id)` on its completed staged file. The offline mock appends a record to `host.library.imports` and leaves the fixture untouched. Test actual permission checks, network interruptions, publication, scans and organization on an isolated host.
+
 ## Validate and package
 
 ```sh

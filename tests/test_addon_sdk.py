@@ -30,7 +30,7 @@ class AddonSDKTests(unittest.TestCase):
             run("-m", "unittest", "discover", "-s", "tests")
             store = InstalledAddons(root / "installed", Addons())
             for name in ("minimal", "dashboard", "library_extension", "download_provider",
-                         "personal_shelf", "local_catalog"):
+                         "personal_shelf", "local_catalog", "upload_manager"):
                 with self.subTest(name=name):
                     section = "templates" if (kit / "templates" / name).exists() else "examples"
                     run("tools/package_addon.py", f"{section}/{name}")

@@ -1,10 +1,11 @@
 """Public services passed to add-ons. Return plain data, never ORM objects."""
 from collections import defaultdict
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 
-from flask import current_app
+from flask import current_app, has_app_context
 
 from app import addon_storage, titles
 from app.constants import APP_TYPE_DLC
@@ -24,15 +25,29 @@ def _title(row, *, details=False):
 
 
 class Library:
-    def __init__(self, name=None):
+    def __init__(self, name=None, *, app=None):
         self.name = name
+        self._app = app
+
+    def _context(self):
+        if self._app is not None and not has_app_context():
+            return self._app.app_context()
+        return nullcontext()
 
     def get_libraries(self):
         from app.db import get_libraries
-        return [{"id": library.id, "path": library.path} for library in get_libraries()]
+        with self._context():
+            return [{"id": library.id, "path": library.path} for library in get_libraries()]
 
     def publish_file(self, source, library_path, filename, *, cancelled=None):
         return addon_storage.publish_file(self.name, source, library_path, filename, cancelled)
+
+    def import_file(self, source, library_id, *, filename=None, organize=True, scan=True, cancelled=None):
+        """Publish from this package's staging area and process the completed file."""
+        from app.library_uploads import import_file
+        with self._context():
+            return import_file(self.name, source, library_id, filename=filename, organize=organize,
+                               scan=scan, cancelled=cancelled)
 
     def get_titles(self):
         with titles.titledb_session():

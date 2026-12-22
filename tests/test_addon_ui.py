@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from flask import Flask
+from flask import Flask, render_template
 from flask_login import LoginManager, UserMixin
 
 from app import addon_ui
@@ -138,6 +138,18 @@ class AddonUITests(unittest.TestCase):
         self.assertEqual(self.client.get(self.catalog).status_code, 404)
         self.assertEqual(self.client.get(self.asset).status_code, 404)
         self.assertEqual(self.post("api/find").status_code, 404)
+
+    def test_shared_library_client_is_present_for_admins_even_without_addons(self):
+        self.app.add_url_rule("/upload", "upload_page", lambda: render_template(
+            "upload.html", title="Upload", admin_account_created=True))
+        self.assertNotIn("library-upload.js", self.login())
+        self.login(admin=True)
+        self.assertIn("library-upload.js", self.client.get(self.catalog).get_data(as_text=True))
+        self.registry.deactivate("local_catalog")
+        html = self.client.get("/upload").get_data(as_text=True)
+        self.assertIn("library-upload.js", html)
+        self.assertIn("AeroFoil.library.upload", html)
+        self.assertIn(self.headers["X-Addon-UI-Token"], html)
 
     def test_binary_upload_is_bounded_and_admin_only(self):
         ui = self.registry.registrations["local_catalog"].ui

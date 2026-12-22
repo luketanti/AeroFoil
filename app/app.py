@@ -30,6 +30,7 @@ from app.constants import *
 from app.settings import *
 from app.addons import addons, load_addons
 from app.addon_api import dlc_status
+from app import library_uploads
 from app.addon_ui import routes as addon_ui_routes
 from app.addon_admin import installed, routes as addon_routes
 from app.downloads.search import has_search_provider, search_client
@@ -332,6 +333,8 @@ def init():
     logger.info('Initializing Scheduler...')
     init_scheduler(app)
     addons.bind_scheduler(app.scheduler)
+    app.scheduler.add_job(job_id="expire_library_transfers", func=library_uploads.expire_transfers,
+                          interval=timedelta(hours=1))
 
     def downloads_job():
         run_downloads_job(scan_cb=scan_library, post_cb=post_library_change)
@@ -6259,6 +6262,20 @@ def delete_keys_file():
     })
 
 
+def process_library_upload(folder, paths, *, organize=True, scan=True, upload_id=None, skipped=0):
+    counts = {'uploaded': len(paths), 'skipped': skipped}
+    if scan:
+        _set_upload_job_stage(upload_id, 'scanning', 'Scanning library for uploaded files...', extra=counts)
+        scan_library_path(str(folder))
+    if organize:
+        _set_upload_job_stage(upload_id, 'queueing', 'Queueing uploaded files for organization...', extra=counts)
+        enqueue_organize_paths([str(path) for path in paths])
+    if scan:
+        _set_upload_job_stage(upload_id, 'refreshing', 'Refreshing library metadata...', extra=counts)
+        post_library_change()
+    addons.emit('library.uploaded', counts)
+
+
 @app.post('/api/upload/library')
 @access_required('admin')
 def upload_library_files():
@@ -6358,17 +6375,9 @@ def upload_library_files():
             skipped += 1
             _set_upload_job_stage(upload_id, 'saving', f"Saving files... ({index + 1}/{len(files)})", extra={'uploaded': uploaded, 'skipped': skipped})
 
-    if uploaded:
-        _set_upload_job_stage(upload_id, 'scanning', 'Scanning library for uploaded files...', extra={'uploaded': uploaded, 'skipped': skipped})
-        scan_library_path(library_path)
-        _set_upload_job_stage(upload_id, 'queueing', 'Queueing uploaded files for organization...', extra={'uploaded': uploaded, 'skipped': skipped})
-        enqueue_organize_paths(saved_paths)
-        _set_upload_job_stage(upload_id, 'refreshing', 'Refreshing library metadata...', extra={'uploaded': uploaded, 'skipped': skipped})
-        post_library_change()
-
     success = uploaded > 0
     if success:
-        addons.emit('library.uploaded', {'uploaded': uploaded, 'skipped': skipped})
+        process_library_upload(library_path, saved_paths, upload_id=upload_id, skipped=skipped)
     message = None
     if success:
         message = f"Uploaded {uploaded} file(s)."
@@ -8353,6 +8362,9 @@ def _addon_title_allowed(title_id):
     return _title_allowed(cap, _coerce_rating_value(info.get('rating')), block_unrated)
 
 
+addons.app = app
+app.extensions['process_library_upload'] = process_library_upload
+app.register_blueprint(library_uploads.routes)
 app.extensions['addon_maintenance'] = run_library_maintenance
 app.extensions['addon_title_allowed'] = _addon_title_allowed
 app.register_blueprint(addon_ui_routes)
@@ -8364,6 +8376,7 @@ if __name__ == '__main__':
     logger.info('Starting initialization of AeroFoil...')
     init_db(app)
     init_users(app)
+    library_uploads.recover_transfers()
     init()
     logger.info('Initialization steps done, starting server...')
     host, port = server_address()

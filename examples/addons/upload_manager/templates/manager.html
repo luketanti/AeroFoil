@@ -1,0 +1,22 @@
+<section class="card card-body gap-3" id="transferExample">
+    <label>Destination library<select class="form-select mt-1" data-library></select></label>
+    <div>
+        <label class="form-label" for="transferFile">Upload from this device</label>
+        <input id="transferFile" type="file" class="form-control" accept=".nsp,.nsz,.xci,.xcz">
+        <div class="d-flex flex-wrap gap-2 my-2">
+            <button type="button" class="btn btn-primary" data-start disabled>Upload</button>
+            <button type="button" class="btn btn-outline-secondary" data-pause disabled>Pause</button>
+            <button type="button" class="btn btn-outline-danger" data-cancel disabled>Cancel</button>
+        </div>
+        <progress class="w-100" max="100" value="0" aria-label="File transfer"></progress>
+    </div>
+    <div>
+        <label class="form-label" for="transferReady">Import a completed server file</label>
+        <div class="input-group">
+            <select id="transferReady" class="form-select"></select>
+            <button type="button" class="btn btn-outline-primary" data-import disabled>Import</button>
+        </div>
+        <p class="form-text">Lists completed packages from this add-on's ready staging folder. Import moves the selected file.</p>
+    </div>
+    <div role="status" class="text-break"></div>
+</section>
