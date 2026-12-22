@@ -147,7 +147,7 @@ class UploadTests(unittest.TestCase):
 
     def test_archive_ownership_coverage_and_one_time_claim(self):
         from werkzeug.exceptions import Conflict, NotFound
-        options = dict(libraryId=1, name="Example.zip", size=5)
+        options = dict(libraryId=1, name="Example.zip", size=5, extractArchive=False)
         self.assertEqual(self.client.post(self.base, headers=self.headers, json=options).status_code, 400)
         options["archiveAddon"] = "fixture"
         uid = self.client.post(self.base, headers=self.headers, json=options).json["id"]
@@ -195,9 +195,11 @@ class UploadTests(unittest.TestCase):
         transfers.expire_transfers()
         self.assertFalse(list(self.staging.iterdir()))
 
-    def native_archive(self, data, name="Example.zip"):
-        result = self.client.post(self.base, headers=self.headers,
-                                  json=dict(name=name, libraryId=1, size=len(data), extractArchive=True))
+    def native_archive(self, data, name="Example.zip", legacy=False):
+        options = dict(name=name, libraryId=1, size=len(data))
+        if not legacy:
+            options["extractArchive"] = True
+        result = self.client.post(self.base, headers=self.headers, json=options)
         self.assertEqual(result.status_code, 200, result.json)
         path = self.base + "/" + result.json["id"]
         self.assertEqual(self.put(path, 0, data).status_code, 200)
@@ -255,6 +257,21 @@ class UploadTests(unittest.TestCase):
             self.wait_archive(path, "cancelled")
         self.assertFalse(list(self.folder.iterdir()))
         self.process.assert_not_called()
+
+    def test_cached_upload_page_without_archive_flag(self):
+        data = make_zip([("Example.nsp", NSP)])
+        self.wait_archive(self.native_archive(data, "Example [v1].ZIP", legacy=True))
+        self.assertEqual((self.folder / "Example.nsp").read_bytes(), NSP)
+        with patch.object(transfers.addon_storage, "seven_zip", return_value=None):
+            options = dict(name="Example [v1].rar", libraryId=1, size=1)
+            result = self.client.post(self.base, headers=self.headers, json=options)
+            self.assertEqual(result.status_code, 400)
+            self.assertIn("7-Zip", result.json["error"])
+
+    @unittest.skipUnless(transfers.addon_storage.seven_zip(), "7-Zip unavailable")
+    def test_cached_rar_upload(self):
+        self.wait_archive(self.native_archive(make_rar(), "Example [v1][fixture].rar", legacy=True))
+        self.assertEqual((self.folder / "Example.xci").read_bytes(), XCI)
 
     def test_native_rar_missing_tool(self):
         with patch.object(transfers.addon_storage, "seven_zip", return_value=None):

@@ -32,7 +32,7 @@
     <script type="application/json" id="addonControls" data-token="{{ addon_ui_token }}">{{ addon_controls|tojson }}</script>
     <script src="{{ url_for('static', filename='addon-ui.js', v=static_asset_version) }}"></script>
     {% if current_user.is_admin %}
-    <script src="{{ url_for('static', filename='library-upload.js', v=static_asset_version) }}" data-root="{{ request.script_root }}/api/upload/transfers"></script>
+    <script src="{{ url_for('static', filename='library-upload.js', v=upload_asset_version) }}" data-root="{{ request.script_root }}/api/upload/transfers"></script>
     {% endif %}
     {% endif %}
     {% block content %}

@@ -157,17 +157,18 @@ def start():
     size = data.get("size")
     name = secure_filename(data["name"])
     addon = data.get("archiveAddon")
-    if addon is not None or data.get("extractArchive") is True:
+    suffix = Path(data["name"]).suffix.lower()
+    # Older Upload pages omit the extraction flag. Keep explicit opt-outs intact.
+    if addon is not None or data.get("extractArchive", suffix in ARCHIVES) is True:
         if addon is not None and (not isinstance(addon, str) or addon not in addons.registrations):
             abort(404, "Add-on unavailable.")
-        suffix = Path(data["name"]).suffix.lower()
         if suffix not in ARCHIVES:
             abort(400, "Expected ZIP or RAR.")
         if not addon and suffix == ".rar" and not addon_storage.seven_zip():
             abort(400, "Install RAR-capable 7-Zip on the server or extract locally.")
         name = "archive" + suffix
     elif Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS or len(name.encode()) > 240:
-        abort(400, "Choose an NSP, NSZ, XCI or XCZ file with a valid name.")
+        abort(400, "Choose an NSP, NSZ, XCI, XCZ, ZIP or RAR file with a valid name.")
     if type(size) is not int or not 0 < size <= 2**53 - 1:
         abort(400, "Invalid file size.")
     try:

@@ -234,7 +234,7 @@
                 $('#uploadStatus').text(failed + ' - ' + error.message + ' Completed files: ' + count);
                 return;
             }
-            paused = true;
+            paused = !error.startRejected;
             $('#uploadStatus').text(error.name === 'AbortError' ? 'Paused. Resume to continue.' : error.message);
         } finally {
             transfer = null;

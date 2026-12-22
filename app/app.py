@@ -2571,7 +2571,11 @@ def inject_static_asset_version():
         version = os.stat(os.path.join(app.static_folder, 'style.css')).st_mtime_ns
     except OSError:
         version = None
-    return {'static_asset_version': version}
+    try:
+        upload_version = os.stat(os.path.join(app.static_folder, 'library-upload.js')).st_mtime_ns
+    except OSError:
+        upload_version = version
+    return {'static_asset_version': version, 'upload_asset_version': upload_version}
 
 
 @app.errorhandler(RequestEntityTooLarge)

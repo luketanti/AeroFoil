@@ -54,6 +54,8 @@ async function run() {
     for (let i = 0; i < data.length; i++) data[i] = i % 251;
     const file = () => new File([data], 'Example.nsp', {lastModified: 1});
     const options = {libraryId: 1, concurrency: 3};
+    await assert.rejects(AeroFoil.library.upload(new File([data], 'Example.txt'), options),
+        {status: 400, startRejected: true});
     const pause = new AbortController();
     await assert.rejects(AeroFoil.library.upload(file(), {
         ...options, concurrency: 1, signal: pause.signal,

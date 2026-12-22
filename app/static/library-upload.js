@@ -132,7 +132,12 @@
                 }
             }
             if (!session) {
-                session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon, extractArchive});
+                try {
+                    session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon, extractArchive});
+                } catch (error) {
+                    if (error.status === 400 || error.status === 507) error.startRejected = true;
+                    throw error;
+                }
                 remember(key, session.id, file);
             }
             const {id, blocks} = session;
