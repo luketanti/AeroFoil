@@ -36,6 +36,12 @@ Packages explicitly listed in `AEROFOIL_ADDONS` continue to load from `AEROFOIL_
 
 ## Write an add-on for API 1
 
+### Standalone development kit
+
+From the repository root, run `python tools/build_addon_sdk.py`. Give the resulting `.tmp/aerofoil-addon-sdk.zip` to a developer or AI agent. The SDK includes the developer manual, API signatures, type stubs, a mock host, four templates, two examples and offline tools. Rebuild it after changing the API or examples.
+
+Extract the kit and follow its README. Run `python tools/validate_addon.py templates/minimal` and `python tools/package_addon.py templates/minimal` inside the extracted folder. Upload the resulting individual `dist/minimal.zip` through Settings. Keep the SDK itself outside AeroFoil's installed add-ons.
+
 Use a folder named after your ID. IDs and provider and client names start with a lowercase ASCII letter and contain up to 63 lowercase letters, digits or underscores. Include an `addon.json` manifest like `{"id": "my_provider", "api": 1}`. The folder name and ID must match. Define `register(api)` in `__init__.py`. Relative imports work inside the package.
 
 ```python

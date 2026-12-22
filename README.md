@@ -13,7 +13,7 @@ AeroFoil is a Personal library manager that turns your library into a fully cust
  - web interface for browsing the library
  - content identification
  - remote customization
- - [optional Python add-ons](ADDONS.md) for [personal collections](ADDONS.md#try-personal-shelf), custom pages, event handlers, search providers, download clients, and notifications
+ - [optional Python add-ons](ADDONS.md) with a [standalone developer SDK](ADDONS.md#standalone-development-kit) for [personal collections](ADDONS.md#try-personal-shelf), custom pages, event handlers, search providers, download clients, and notifications
 
 The project is still in development, expect things to break or change without notice.
 
