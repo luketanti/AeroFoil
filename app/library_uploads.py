@@ -3,6 +3,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import hmac
+import json
 import logging
 from pathlib import Path
 import secrets
@@ -48,6 +49,9 @@ def transaction():
             db.execute("""CREATE TABLE IF NOT EXISTS archive_staging (
                 id TEXT PRIMARY KEY REFERENCES transfers ON DELETE CASCADE,
                 addon TEXT NOT NULL, staging TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS archive_volumes (
+                id TEXT PRIMARY KEY REFERENCES transfers ON DELETE CASCADE,
+                layout TEXT NOT NULL, sizes TEXT NOT NULL)""")
             yield db
     finally:
         db.close()
@@ -73,12 +77,41 @@ def import_file(name, source, library_id, *, filename=None, organize=True, scan=
 
 
 # Keep archive metadata separate so pre-existing package sessions still resume.
-TRANSFER_QUERY = """SELECT transfers.*, archive_staging.addon, archive_staging.staging
-                    FROM transfers LEFT JOIN archive_staging USING(id)"""
+TRANSFER_QUERY = """SELECT transfers.*, archive_staging.addon, archive_staging.staging,
+                    archive_volumes.layout, archive_volumes.sizes
+                    FROM transfers LEFT JOIN archive_staging USING(id) LEFT JOIN archive_volumes USING(id)"""
 
 
 def partial(row):
     return Path(row["staging"] or row["folder"]).expanduser().absolute() / (".aerofoil-" + row["id"] + ".part")
+
+
+def volume_files(row):
+    """Only server-generated paths. Order matches the browser's logical byte stream."""
+    path = partial(row)
+    if not row["layout"]:
+        return [(path, row["size"])]
+    sizes = json.loads(row["sizes"])
+    result = []
+    for i, size in enumerate(sizes):
+        if row["layout"] == "zip":
+            name = "archive.zip" if i == len(sizes) - 1 else f"archive.z{i + 1:02}"
+        elif row["layout"] == "rar":
+            name = "archive.rar" if not i else f"archive.{chr(114 + (i - 1) // 100)}{(i - 1) % 100:02}"
+        else:
+            name = f"archive.part{i + 1:03}.rar"
+        result.append((path / name, size))
+    return result
+
+
+def remove_partial(row):
+    path = partial(row)
+    if row["layout"] and path.is_dir() and not path.is_symlink():
+        for volume, _ in volume_files(row):
+            volume.unlink(missing_ok=True)
+        path.rmdir()
+    else:
+        path.unlink(missing_ok=True)
 
 
 def recover_transfers():
@@ -88,7 +121,7 @@ def recover_transfers():
             db.execute("DELETE FROM blocks WHERE digest IS NULL")
             for row in db.execute(TRANSFER_QUERY + " WHERE state IN ('extracting','cancelling','processing')").fetchall():
                 if not row["addon"] and row["name"].endswith(ARCHIVES):
-                    _cleanup_archive(partial(row))
+                    _cleanup_archive(row)
                     if row["state"] != "processing":
                         db.execute("UPDATE transfers SET state='failed', message=? WHERE id=?",
                                    ("Extraction interrupted. Upload the archive again.", row["id"]))
@@ -106,7 +139,7 @@ def expire_transfers():
                 if row["state"] in ("extracting", "cancelling"):
                     continue
                 if row["state"] in ("open", "staged"):
-                    partial(row).unlink(missing_ok=True)
+                    remove_partial(row)
                 db.execute("DELETE FROM transfers WHERE id=?", (row["id"],))
             except OSError:
                 logging.getLogger(__name__).warning("Could not remove expired transfer %s", row["id"])
@@ -150,7 +183,7 @@ def transfer(db, uid, *, check_folder=True):
 
 @routes.post("")
 def start():
-    request.max_content_length = 8192
+    request.max_content_length = 32768
     data = request.get_json()
     if not isinstance(data, dict) or not isinstance(data.get("name"), str):
         abort(400, "Provide a filename.")
@@ -158,14 +191,23 @@ def start():
     name = secure_filename(data["name"])
     addon = data.get("archiveAddon")
     suffix = Path(data["name"]).suffix.lower()
+    layout = data.get("layout")
+    if layout is not None:
+        sizes = data.get("sizes")
+        if (addon is not None or data.get("extractArchive") is not True
+                or layout not in ("zip", "rar", "part")
+                or suffix != (".zip" if layout == "zip" else ".rar")
+                or not isinstance(sizes, list) or not 2 <= len(sizes) <= (901 if layout == "rar" else 1000)
+                or any(type(n) is not int or n <= 0 for n in sizes) or sum(sizes) != size):
+            abort(400, "Invalid archive volume set.")
     # Older Upload pages omit the extraction flag. Keep explicit opt-outs intact.
     if addon is not None or data.get("extractArchive", suffix in ARCHIVES) is True:
         if addon is not None and (not isinstance(addon, str) or addon not in addons.registrations):
             abort(404, "Add-on unavailable.")
         if suffix not in ARCHIVES:
             abort(400, "Expected ZIP or RAR.")
-        if not addon and suffix == ".rar" and not addon_storage.seven_zip():
-            abort(400, "Install RAR-capable 7-Zip on the server or extract locally.")
+        if not addon and (layout or suffix == ".rar") and not addon_storage.seven_zip():
+            abort(400, "Install 7-Zip on the server with support for this archive or extract locally.")
         name = "archive" + suffix
     elif Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS or len(name.encode()) > 240:
         abort(400, "Choose an NSP, NSZ, XCI, XCZ, ZIP or RAR file with a valid name.")
@@ -185,7 +227,18 @@ def start():
                    (uid, current_user.addon_key, data["libraryId"], str(folder), name, size, time.time()))
         if addon:
             db.execute("INSERT INTO archive_staging VALUES (?, ?, ?)", (uid, addon, str(staging)))
-        partial(transfer(db, uid)).touch(mode=0o600, exist_ok=False)
+        if layout:
+            db.execute("INSERT INTO archive_volumes VALUES (?, ?, ?)", (uid, layout, json.dumps(sizes)))
+        row = transfer(db, uid)
+        if layout:
+            partial(row).mkdir(mode=0o700)
+        try:
+            for path, _ in volume_files(row):
+                path.touch(mode=0o600, exist_ok=False)
+        except OSError:
+            if layout:
+                remove_partial(row)
+            raise
     return jsonify(id=uid, name=name, size=size, state="open", blocks=[])
 
 
@@ -225,20 +278,31 @@ def write_block(uid, offset):
 
     # Each worker owns a disjoint range and an independent file descriptor.
     try:
-        path = partial(row)
-        if path.is_symlink() or not path.is_file():
-            abort(409, "Staging file is unavailable.")
+        if partial(row).is_symlink():
+            abort(409, "Staging location is unavailable.")
         digest = hashlib.sha256()
-        with path.open("r+b") as output:
-            output.seek(offset)
-            remaining = length
-            while remaining:
-                chunk = request.stream.read(min(remaining, 1024 * 1024))
-                if not chunk:
-                    abort(400, "Truncated upload block.")
-                output.write(chunk)
-                digest.update(chunk)
-                remaining -= len(chunk)
+        base = 0
+        for path, size in volume_files(row):
+            start = max(offset, base)
+            stop = min(end, base + size)
+            position = start - base
+            base += size
+            if stop <= start:
+                continue
+            if path.is_symlink() or not path.is_file():
+                abort(409, "Staging file is unavailable.")
+            with path.open("r+b") as output:
+                output.seek(position)
+                remaining = stop - start
+                while remaining:
+                    chunk = request.stream.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        abort(400, "Truncated upload block.")
+                    output.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+            if stop == end:
+                break
         with transaction() as db:
             db.execute("UPDATE blocks SET digest=? WHERE id=? AND start=?", (digest.hexdigest(), uid, offset))
     except BaseException:
@@ -266,7 +330,7 @@ def cancel(uid):
             abort(409, "Upload has already been published.")
         if db.execute("SELECT 1 FROM blocks WHERE id=? AND digest IS NULL", (uid,)).fetchone():
             abort(423, "Wait for pending writes.")
-        partial(row).unlink(missing_ok=True)
+        remove_partial(row)
         db.execute("DELETE FROM transfers WHERE id=?", (uid,))
     return jsonify(cancelled=True)
 
@@ -308,10 +372,11 @@ def _publish(source, folder, name):
             target = folder / f"{base.stem} ({suffix}){base.suffix}"
 
 
-def _cleanup_archive(path):
+def _cleanup_archive(row):
+    path = partial(row)
     directory = path.with_suffix(".unpack")
     try:
-        path.unlink(missing_ok=True)
+        remove_partial(row)
         if directory.is_dir() and not directory.is_symlink() and directory.resolve().parent == path.parent.resolve():
             for child in directory.iterdir():
                 if child.name.isdecimal():
@@ -355,7 +420,10 @@ def _extract_archive(app, row):
             raise CancelledError()
         directory.mkdir(mode=0o700)
         progress("Inspecting archive...")
-        packages = library_archives.extract(path, Path(row["name"]).suffix, directory, progress, cancelled)
+        volumes = volume_files(row)
+        entry = volumes[-1 if row["layout"] == "zip" else 0][0]
+        packages = library_archives.extract(entry, Path(row["name"]).suffix, directory, progress, cancelled,
+                                            volumes=len(volumes))
         with app.app_context():
             if destination(row["library"]) != row["folder"]:
                 raise library_archives.ArchiveError("Destination library changed.")
@@ -381,7 +449,7 @@ def _extract_archive(app, row):
             state = "warning"
             message = f"Saved {len(published)} package(s). Processing failed. Check the library and run a scan."
     finally:
-        _cleanup_archive(path)
+        _cleanup_archive(row)
         with transaction() as db:
             db.execute("UPDATE transfers SET state=?, message=?, updated=? WHERE id=?",
                        (state, message, time.time(), uid))
@@ -396,7 +464,8 @@ def finish(uid):
         received = db.execute("SELECT sum(stop-start) FROM blocks WHERE id=? AND digest IS NOT NULL",
                               (uid,)).fetchone()[0]
         path = partial(row)
-        if received != row["size"] or path.is_symlink() or not path.is_file() or path.stat().st_size != received:
+        if (received != row["size"] or path.is_symlink()
+                or any(p.is_symlink() or not p.is_file() or p.stat().st_size != n for p, n in volume_files(row))):
             abort(409, "Upload is incomplete.")
         if row["addon"]:
             db.execute("UPDATE transfers SET state='staged', updated=? WHERE id=?", (time.time(), uid))

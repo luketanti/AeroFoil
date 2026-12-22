@@ -14,6 +14,75 @@
     const keyFor = (file, id, owner) => JSON.stringify(['aerofoil-transfer', root, Number(id),
         file.name, file.size, file.lastModified, ...[owner].filter(Boolean)]);
 
+    // A group is a single upload, even when the selection contains several archives.
+    function groupFiles(selection) {
+        const groups = new Map();
+        for (const file of selection) {
+            let match, key, index, layout;
+            if ((match = /^(.+)\.part(\d+)\.rar$/i.exec(file.name))) {
+                layout = 'part';
+                key = layout + ':' + match[1];
+                index = Number(match[2]);
+            } else if ((match = /^(.+\.(?:zip|rar))\.(\d{3,})$/i.exec(file.name))) {
+                layout = 'bytes';
+                key = layout + ':' + match[1];
+                index = Number(match[2]);
+            } else if ((match = /^(.+)\.z(\d{2,})$/i.exec(file.name))) {
+                layout = 'zip';
+                key = layout + ':' + match[1];
+                index = Number(match[2]);
+            } else if ((match = /^(.+)\.([r-y])(\d\d)$/i.exec(file.name))) {
+                layout = 'rar';
+                key = layout + ':' + match[1];
+                index = 2 + 100 * (match[2].toLowerCase().charCodeAt(0) - 114) + Number(match[3]);
+            } else if ((match = /^(.+)\.(zip|rar)$/i.exec(file.name))) {
+                layout = match[2].toLowerCase();
+                key = layout + ':' + match[1];
+                index = layout === 'zip' ? Infinity : 1;
+            } else {
+                groups.set(Symbol(), {files: [file]});
+                continue;
+            }
+            key = key.toLowerCase();
+            if (!groups.has(key)) groups.set(key, {layout, parts: new Map()});
+            const group = groups.get(key);
+            if (group.parts.has(index)) throw new Error('Duplicate archive volume: ' + file.name);
+            group.parts.set(index, file);
+        }
+        return Array.from(groups.values(), ({files, layout, parts}) => {
+            if (files) return files;
+            const ordered = [...parts.keys()].sort((a, b) => a - b);
+            const first = parts.get(ordered[0]);
+            if ((layout === 'zip' && !parts.has(Infinity)) ||
+                (['part', 'bytes'].includes(layout) && parts.size < 2) ||
+                ordered.some((n, i) => n !== Infinity && n !== i + 1)) {
+                throw new Error('Select all volumes, including the first and final files, for ' + first.name);
+            }
+            const group = ordered.map(n => parts.get(n));
+            if (group.length > 1 && (group.length > 1000 || group.some(f => !f.size))) {
+                throw new Error('Choose 2 to 1000 non-empty volumes for ' + first.name);
+            }
+            return group;
+        });
+    }
+
+    function transferFile(input) {
+        if (input?.name) return input;
+        const groups = groupFiles(input);
+        if (groups.length !== 1) throw new Error('Choose one file or one complete archive set.');
+        const parts = groups[0];
+        if (parts.length === 1) return parts[0];
+        const first = parts[0].name;
+        const bytes = /\.(zip|rar)\.\d+$/i.test(first);
+        const layout = bytes ? undefined : /\.part\d+\.rar$/i.test(first) ? 'part'
+            : /\.rar$/i.test(first) ? 'rar' : 'zip';
+        const name = bytes ? first.replace(/\.\d+$/, '') : layout === 'zip' ? parts.at(-1).name : first;
+        // File-backed Blob slices keep block reads bounded, including across boundaries.
+        const blob = new Blob(parts);
+        return {name, size: blob.size, slice: (a, b) => blob.slice(a, b), parts, layout,
+            lastModified: parts.map(f => [f.name, f.size, f.lastModified])};
+    }
+
     function remember(key, id, file) {
         if (id) remembered.set(key, {id, file});
         else remembered.delete(key);
@@ -79,8 +148,9 @@
         });
     }
 
-    async function cancel(file, libraryId) {
-        let key = keyFor(file, libraryId, archiveOwner(file));
+    async function cancel(input, libraryId) {
+        const file = transferFile(input);
+        let key = keyFor(file, libraryId, file.parts ? undefined : archiveOwner(file));
         if (!lookup(key).id) key = keyFor(file, libraryId);
         const {id} = lookup(key);
         if (!id) return;
@@ -133,7 +203,8 @@
             }
             if (!session) {
                 try {
-                    session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon, extractArchive});
+                    session = await control('', 'POST', {name: file.name, size: file.size, libraryId, archiveAddon,
+                        extractArchive, layout: file.layout, sizes: file.layout && file.parts.map(f => f.size)});
                 } catch (error) {
                     if (error.status === 400 || error.status === 507) error.startRejected = true;
                     throw error;
@@ -150,7 +221,7 @@
                 for (const [start, end, digest] of blocks) {
                     signal?.throwIfAborted();
                     if (!digest) throw new Error('A previous block is still pending. Resume again shortly.');
-                    if (prior.file !== file) {
+                    if (prior.file !== file && !file.parts?.every((f, i) => prior.file?.parts?.[i] === f)) {
                         report('verifying');
                         if (!window.crypto?.subtle) throw new Error('Use HTTPS to verify a reselected file or cancel and restart.');
                         const hash = await crypto.subtle.digest('SHA-256', await file.slice(start, end).arrayBuffer());
@@ -263,5 +334,16 @@
         return upload(file, options, owner);
     }
 
-    window.AeroFoil.library = {upload: (file, options) => upload(file, options), uploadArchive, cancel};
+    async function uploadSelection(input, options) {
+        let file;
+        try {
+            file = transferFile(input);
+        } catch (error) {
+            error.selectionInvalid = true;
+            throw error;
+        }
+        return upload(file, options);
+    }
+
+    window.AeroFoil.library = {groupFiles, upload: uploadSelection, uploadArchive, cancel};
 })();

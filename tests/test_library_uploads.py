@@ -33,16 +33,37 @@ def make_zip(entries):
     return data.getvalue()
 
 
-def make_rar():
-    def header(kind, flags, body=b""):
-        raw = struct.pack("<BHH", kind, flags, len(body) + 7) + body
-        return struct.pack("<H", zlib.crc32(raw) & 65535) + raw
+def rar_header(kind, flags, body=b""):
+    raw = struct.pack("<BHH", kind, flags, len(body) + 7) + body
+    return struct.pack("<H", zlib.crc32(raw) & 65535) + raw
 
+
+def make_volumes(base):
+    # Stored RAR4 spanning two volumes and a ZIP with disk-relative offsets.
+    name = b"Volume.xci"
+    for i, chunk in enumerate([XCI[:256], XCI[256:]]):
+        info = struct.pack("<IIBIIBBHI", len(chunk), len(XCI), 2, zlib.crc32(XCI if i else chunk),
+                           0, 20, 0x30, len(name), 32) + name
+        data = (b"Rar!\x1a\x07\x00" + rar_header(0x73, 0x11 if i else 0x111, bytes(6)) +
+                rar_header(0x74, 0x8001 if i else 0x8002, info) + chunk +
+                rar_header(0x7b, 0x4000 if i else 0x4001))
+        (base / f"archive.part0{i + 1}.rar").write_bytes(data)
+    data = bytearray(b"PK\x07\x08" + make_zip([("Split.xci", XCI)]))
+    cd = data.index(b"PK\x01\x02")
+    end = data.index(b"PK\x05\x06")
+    struct.pack_into("<I", data, cd + 42, 4)
+    struct.pack_into("<HH", data, end + 4, 1, 1)
+    struct.pack_into("<I", data, end + 16, cd - 50)
+    (base / "archive.z01").write_bytes(data[:50])
+    (base / "archive.zip").write_bytes(data[50:])
+
+
+def make_rar():
     name = b"Example.xci"
     info = struct.pack("<IIBIIBBHI", len(XCI), len(XCI), 2, zlib.crc32(XCI),
                        0, 20, 0x30, len(name), 32) + name
-    return (b"Rar!\x1a\x07\x00" + header(0x73, 0, bytes(6)) +
-            header(0x74, 0x8000, info) + XCI + header(0x7b, 0x4000))
+    return (b"Rar!\x1a\x07\x00" + rar_header(0x73, 0, bytes(6)) +
+            rar_header(0x74, 0x8000, info) + XCI + rar_header(0x7b, 0x4000))
 
 
 class Admin(UserMixin):
@@ -217,6 +238,23 @@ class UploadTests(unittest.TestCase):
         self.assertFalse(list(self.folder.glob(".aerofoil-*")))
         return result
 
+    def test_volume_boundaries_and_cancel(self):
+        unit = transfers.MIN_BLOCK
+        data = dict(name="Example.zip", size=2 * unit, libraryId=1, extractArchive=True,
+                    layout="zip", sizes=[unit + 1, unit])
+        with patch.object(transfers.addon_storage, "seven_zip", return_value="fixture"):
+            self.assertEqual(self.client.post(self.base, headers=self.headers, json=data).status_code, 400)
+            data["sizes"] = [unit + 1, unit - 1]
+            uid = self.client.post(self.base, headers=self.headers, json=data).json["id"]
+        path = self.base + "/" + uid
+        self.assertEqual(self.put(path, unit, b"b" * unit).status_code, 200)
+        self.assertEqual(self.put(path, 0, b"a" * unit).status_code, 200)
+        staging = self.folder / (".aerofoil-" + uid + ".part")
+        self.assertEqual((staging / "archive.z01").read_bytes(), b"a" * unit + b"b")
+        self.assertEqual((staging / "archive.zip").read_bytes(), b"b" * (unit - 1))
+        self.assertEqual(self.client.delete(path, headers=self.headers).status_code, 200)
+        self.assertFalse(staging.exists())
+
     def test_native_zip_is_checked_then_published_in_one_batch(self):
         (self.folder / "Example.nsp").write_bytes(b"existing")
         data = make_zip([("dir/Example.NSP", NSP), ("Second.xcz", XCI), ("ignore.txt", b"fixture")])
@@ -242,7 +280,7 @@ class UploadTests(unittest.TestCase):
         entered = threading.Event()
         release = threading.Event()
 
-        def extract(path, suffix, directory, progress, cancelled):
+        def extract(path, suffix, directory, progress, cancelled, *, volumes=1):
             entered.set()
             release.wait(5)
             return []
@@ -327,6 +365,8 @@ class UploadTests(unittest.TestCase):
                 script = Path(__file__).with_name("library_upload_client.cjs")
                 fixture = self.root / "fixture.zip"
                 fixture.write_bytes(make_zip([("Browser.nsp", NSP)]))
+                if transfers.addon_storage.seven_zip():
+                    make_volumes(self.root)
                 result = subprocess.run([node, str(script), f"http://127.0.0.1:{server.server_port}{self.base}",
                                          str(fixture)],
                                         capture_output=True, timeout=40, text=True)
@@ -338,7 +378,10 @@ class UploadTests(unittest.TestCase):
         expected = (bytes(range(251)) * (size // 251 + 1))[:size]
         self.assertEqual((self.folder / "Example.nsp").read_bytes(), expected)
         self.assertFalse(list(self.folder.glob("*.part")))
-        self.assertEqual(self.process.call_count, 2)
+        if transfers.addon_storage.seven_zip():
+            for leaf in ("Volume.xci", "Split.xci"):
+                self.assertEqual((self.folder / leaf).read_bytes(), XCI)
+        self.assertEqual(self.process.call_count, 5 if transfers.addon_storage.seven_zip() else 3)
         self.assertEqual((self.folder / "Browser.nsp").read_bytes(), NSP)
 
     def test_staged_import(self):

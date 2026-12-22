@@ -37,7 +37,7 @@
         if (controller) return controller.abort();
         try {
             controls(true);
-            await AeroFoil.library.cancel(input.files[0], library.value);
+            await AeroFoil.library.cancel(AeroFoil.library.groupFiles ? input.files : input.files[0], library.value);
             paused = false;
             progress.value = 0;
             status.textContent = 'Cancelled.';
@@ -56,22 +56,28 @@
         controller = new AbortController();
         controls(true);
         try {
-            const result = await AeroFoil.library.upload(input.files[0], {
+            if (!AeroFoil.library.groupFiles && input.files.length !== 1) {
+                status.textContent = 'Choose one upload set on a host with multipart support.';
+                return;
+            }
+            const selection = AeroFoil.library.groupFiles ? input.files : input.files[0];
+            const result = await AeroFoil.library.upload(selection, {
                 libraryId: library.value,
                 signal: controller.signal,
-                onProgress({stage, percent, bytesPerSecond, eta}) {
+                onProgress({stage, message, percent, bytesPerSecond, eta}) {
                     progress.value = percent;
-                    if (stage === 'processing') pause.disabled = cancel.disabled = true;
+                    pause.disabled = ['extracting', 'cancelling', 'processing'].includes(stage);
+                    cancel.disabled = ['cancelling', 'processing'].includes(stage);
                     status.textContent = stage === 'uploading'
                         ? percent.toFixed(1) + '% at ' + (bytesPerSecond / 1048576).toFixed(1) + ' MiB/s' +
                           (eta == null ? '' : ' - ' + Math.ceil(eta) + 's left')
-                        : stage;
+                        : message || stage;
                 }
             });
             input.value = '';
             status.textContent = result.message || 'Saved ' + result.name;
         } catch (error) {
-            paused = true;
+            paused = !error.startRejected && !error.archiveFailed && !error.selectionInvalid;
             status.textContent = error.name === 'AbortError' ? 'Paused.' : error.message;
         } finally {
             controller = null;

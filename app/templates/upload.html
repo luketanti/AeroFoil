@@ -25,10 +25,9 @@
                                 <div class="upload-dropzone-title">Drag & drop files here</div>
                                 <div class="upload-dropzone-subtitle">or click to browse</div>
                             </div>
-                            <input class="form-control" type="file" id="uploadFilesInput" multiple
-                                accept=".nsp,.nsz,.xci,.xcz,.zip,.rar">
+                            <input class="form-control" type="file" id="uploadFilesInput" multiple>
                         </div>
-                        <div class="form-text">NSP, NSZ, XCI, XCZ, ZIP and RAR. Archives can contain up to 128 packages. RAR requires 7-Zip on the server.
+                        <div class="form-text">NSP, NSZ, XCI, XCZ, ZIP and RAR. Archives can contain up to 128 packages. Select every part together (.part1.rar, .rar + .r00, .zip + .z01 or .zip.001). RAR and split .z01 archives require 7-Zip.
                             <br>Allow space for the archive and extracted files. To resume after reloading over HTTPS, reselect the same files and library.</div>
                         <div id="uploadFileMeta" class="upload-file-meta mt-2 d-none">
                             <span id="uploadFileSummary"></span>
@@ -167,13 +166,13 @@
             transfer.abort();
             return;
         }
-        const file = $('#uploadFilesInput')[0].files[0];
+        const [file] = AeroFoil.library.groupFiles($('#uploadFilesInput')[0].files);
         $('#uploadCancelBtn, #uploadSubmitBtn').prop('disabled', true);
         try {
             await AeroFoil.library.cancel(file, $('#uploadLibrarySelect').val());
             const count = published;
             resetUploadForm();
-            $('#uploadStatus').text(`Cancelled. ${count} files already saved.`);
+            $('#uploadStatus').text(`Cancelled. ${count} items already saved.`);
         } catch (error) {
             $('#uploadStatus').text(error.message);
         } finally {
@@ -183,7 +182,13 @@
 
     async function uploadFiles() {
         if (transfer) return;
-        const files = Array.from($('#uploadFilesInput')[0].files);
+        let files;
+        try {
+            files = AeroFoil.library.groupFiles($('#uploadFilesInput')[0].files);
+        } catch (error) {
+            $('#uploadStatus').text(error.message);
+            return;
+        }
         const libraryId = $('#uploadLibrarySelect').val();
         const workers = $('#uploadWorkers')[0];
         if (!libraryId) {
@@ -191,7 +196,7 @@
             return;
         }
         if (!files.length || !workers.reportValidity()) return;
-        const total = files.reduce((sum, file) => sum + file.size, 0);
+        const total = files.flat().reduce((sum, file) => sum + file.size, 0);
         const count = files.length + published;
         let completed = 0;
         transfer = new AbortController();
@@ -200,8 +205,9 @@
         $('#uploadProgressWrap').removeClass('d-none');
         try {
             while (files.length) {
-                const file = files[0];
-                const result = await AeroFoil.library.upload(file, {
+                const group = files[0];
+                const file = group[0];
+                const result = await AeroFoil.library.upload(group, {
                     libraryId, signal: transfer.signal, concurrency: workers.value ? Number(workers.value) : undefined,
                     onProgress({stage, message, loaded, bytesPerSecond, eta}) {
                         const percent = ((completed + loaded) * 100 / total).toFixed(1) + '%';
@@ -216,25 +222,25 @@
                     }
                 });
                 if (result.message) warnings.push(file.name + ' - ' + result.message);
-                completed += file.size;
+                completed += group.reduce((sum, part) => sum + part.size, 0);
                 published++;
                 files.shift();
-                renderUploadList(setInputFiles(files));
+                renderUploadList(setInputFiles(files.flat()));
             }
-            const message = `Uploaded ${published} file(s). ${warnings.join(' ')}`;
+            const message = `Uploaded ${published} item(s). ${warnings.join(' ')}`;
             resetUploadForm();
             $('#uploadStatus').text(message);
         } catch (error) {
             if (error.archiveFailed) {
-                const remaining = files.slice(1);
-                const failed = files[0].name;
+                const remaining = files.slice(1).flat();
+                const failed = files[0][0].name;
                 const count = published;
                 resetUploadForm();
                 renderUploadList(setInputFiles(remaining));
                 $('#uploadStatus').text(failed + ' - ' + error.message + ' Completed files: ' + count);
                 return;
             }
-            paused = !error.startRejected;
+            paused = !error.startRejected && !error.selectionInvalid;
             $('#uploadStatus').text(error.name === 'AbortError' ? 'Paused. Resume to continue.' : error.message);
         } finally {
             transfer = null;

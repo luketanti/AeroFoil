@@ -301,9 +301,37 @@ AeroFoil.toast(result.message || "Saved " + result.name);
 
 The standard Upload page and `AeroFoil.library.upload(file, options)` accept ZIP and RAR archives as well as individual packages. AeroFoil extracts on the destination volume in a background worker. Keep space for the archive and its expanded packages. RAR extraction needs RAR-capable 7-Zip. No fixed 64 GiB limit applies to either size.
 
-The host extracts 1 to 128 NSP, NSZ, XCI or XCZ packages, flattens subfolders and ignores unrelated files. It checks paths, sizes and package headers before publishing. Duplicate package names in the archive are rejected. Existing destination files are preserved with numeric suffixes on new files. Use single-volume, unencrypted archives and trusted content. Header checks cannot authenticate a package. Published files are processed as one batch. The archive and temporary files are cleaned up.
+The host extracts 1 to 128 NSP, NSZ, XCI or XCZ packages, flattens subfolders and ignores unrelated files. It checks paths, sizes and package headers before publishing. Duplicate package names in the archive are rejected. Existing destination files are preserved with numeric suffixes on new files. Use unencrypted archives and trusted content. Header checks cannot authenticate a package. Published files are processed as one batch. The archive and temporary files are cleaned up.
 
 Pause and resume apply during transfer. During extraction you can cancel before publication. Interrupted extraction must restart with a fresh upload. The browser reports extraction through `onProgress` and rejects failed extraction with `error.archiveFailed`. The completion message includes the imported package count.
+
+#### Multipart archive uploads
+
+Select all volumes together in the standard Upload page or use an admin add-on with a multiple file input. Avoid an extension filter that hides numbered parts. The shared uploader sorts volumes numerically and groups them by case-insensitive base name. It accepts mixed selections through `groupFiles`. Each call to `upload` accepts one file, one array of files or one FileList representing a single set.
+
+| Layout | Example selection | Server requirements |
+| --- | --- | --- |
+| Numbered RAR | `Example.part01.rar`, `Example.part02.rar` | RAR-capable 7-Zip |
+| Classic RAR | `Example.rar`, `Example.r00`, `Example.r01` | RAR-capable 7-Zip |
+| Split ZIP | `Example.z01`, `Example.z02`, `Example.zip` | 7-Zip |
+| Byte-split archive | `Example.zip.001`, `Example.zip.002` or equivalent `.rar.001` files | Normal ZIP or RAR support |
+
+```javascript
+if (!AeroFoil.library?.groupFiles) throw new Error('Update AeroFoil for multipart uploads.');
+for (const group of AeroFoil.library.groupFiles(input.files)) {
+    const result = await AeroFoil.library.upload(group, {
+        libraryId, signal,
+        onProgress: p => console.log(p.stage, p.percent, p.message)
+    });
+    console.log(result.message || result.name);
+}
+```
+
+Use the same group and library for resume or `AeroFoil.library.cancel(group, libraryId)`. One transfer covers the full set, including progress, retries, verification and extraction. Keep the original File objects for in-page resume. After reload, reselect the same parts over HTTPS. Numbered sets must start at 1. Supply up to 1000 non-empty volumes per set (classic RAR through `.y99`). Duplicate indices and gaps fail during grouping. A missing last volume may only be detected during extraction. `groupFiles` throws synchronously for invalid selections. The upload promise flags selection errors with `selectionInvalid`, rejected starts with `startRejected` and terminal extraction errors with `archiveFailed`.
+
+Native extraction uses server-generated volume names. Byte-split files are read as one continuous archive. Both paths use the existing transfer engine and the same package checks and publication rules. The add-on staging API below takes a single file.
+
+#### Custom archive staging
 
 For custom handling on an admin add-on page use `AeroFoil.library.uploadArchive(file, options)`. This separate method stages the archive for the add-on to inspect, extract and import itself.
 

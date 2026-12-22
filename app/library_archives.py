@@ -104,7 +104,7 @@ def _seven(args, cancelled, timeout):
         try:
             yield read
             if proc.wait(timeout=60):
-                raise ArchiveError("RAR extraction failed. Check 7-Zip support or extract locally.")
+                raise ArchiveError("Extraction failed. Check 7-Zip support and select all archive parts.")
         finally:
             done.set()
             monitor.join()
@@ -114,15 +114,21 @@ def _seven(args, cancelled, timeout):
                 raise CancelledError()
 
 
-def _rar_entries(tool, path, cancelled):
-    with path.open("rb") as stream:
-        if not stream.read(8).startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
-            raise ArchiveError("Invalid RAR signature.")
-    with _seven([tool, "l", "-slt", "-ba", "-sccUTF-8", "-p-", "--", str(path)], cancelled, 60) as read:
+def _seven_entries(tool, path, cancelled, suffix, volumes):
+    if suffix == ".rar":
+        with path.open("rb") as stream:
+            if not stream.read(8).startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
+                raise ArchiveError("Invalid RAR signature.")
+    with _seven([tool, "l", "-slt", "-sccUTF-8", "-p-", "--", str(path)], cancelled, 60) as read:
         listing = read(2_000_001)
         if len(listing) > 2_000_000:
-            raise ArchiveError("RAR directory is too large.")
-    for block in listing.decode("utf8").replace("\r\n", "\n").split("\n\n"):
+            raise ArchiveError("Archive directory is too large.")
+    header, _, members = listing.decode("utf8").replace("\r\n", "\n").partition("\n----------\n")
+    details = dict(line.split(" = ", 1) for line in header.splitlines() if " = " in line)
+    formats = ("zip",) if suffix == ".zip" else ("rar", "rar5")
+    if details.get("Type", "").lower() not in formats or details.get("Volumes", "1") != str(volumes):
+        raise ArchiveError("Archive format or volume count mismatch. Select the complete set.")
+    for block in members.split("\n\n"):
         entry = dict(line.split(" = ", 1) for line in block.splitlines() if " = " in line)
         name = entry.get("Path", "")
         if Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS:
@@ -131,23 +137,23 @@ def _rar_entries(tool, path, cancelled):
                 or any(entry.get(k) == "+" for k in ("Folder", "Alternate Stream",
                                                      "Split Before", "Split After", "Encrypted"))
                 or re.search(r"(^| )[ldbcps][rwx-]{9}", entry.get("Attributes", ""))):
-            raise ArchiveError("Unsupported, split or encrypted RAR entry.")
+            raise ArchiveError("Unsupported, incomplete or encrypted archive entry.")
         yield _package_name(name), int(entry["Size"]), name
 
 
-def extract(path, suffix, directory, progress, cancelled):
+def extract(path, suffix, directory, progress, cancelled, *, volumes=1):
     """Return all checked packages together. The caller owns the temporary directory."""
     with ExitStack() as stack:
         archive = None
-        if suffix == ".zip":
+        if suffix == ".zip" and volumes == 1:
             _check_directory(path)
             archive = stack.enter_context(zipfile.ZipFile(path))
             entries = list(_zip_entries(archive))
         else:
             tool = seven_zip()
             if not tool:
-                raise ArchiveError("RAR needs RAR-capable 7-Zip on the server.")
-            entries = list(_rar_entries(tool, path, cancelled))
+                raise ArchiveError("Install 7-Zip with support for this archive on the server.")
+            entries = list(_seven_entries(tool, path, cancelled, suffix, volumes))
         if not 1 <= len(entries) <= 128:
             raise ArchiveError("Choose an archive containing 1 to 128 supported packages.")
         if len({name.casefold() for name, _, _ in entries}) != len(entries):

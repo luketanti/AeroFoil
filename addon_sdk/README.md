@@ -27,7 +27,7 @@ Upload `dist/minimal.zip` in **Settings → Add-ons**, enable it and open Profil
 | [Dashboard](templates/dashboard) | Admin menu, native page components and endpoint |
 | [Library extension](templates/library_extension) | Filter, title tab, event, storage and activity widget |
 | [Download provider](templates/download_provider) | Search callback with synthetic results using a reserved domain |
-| [Upload Manager](examples/upload_manager) | Parallel browser transfers, resume, cancellation and server-side imports |
+| [Upload Manager](examples/upload_manager) | Parallel browser transfers, multipart ZIP and RAR, resume, cancellation and server-side imports |
 | [Personal shelf](examples/personal_shelf) | Per-user collections, events, services and activity tracking |
 | [Local catalog](examples/local_catalog) | Custom page assets, settings, locations, search and optional reporting |
 

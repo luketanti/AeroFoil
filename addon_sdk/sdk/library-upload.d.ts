@@ -22,7 +22,11 @@ declare namespace AeroFoil {
             state: 'done' | 'warning';
             message: string;
         }
-        function upload(file: File, options: Options): Promise<Result>;
+        /** Select one package, one archive, or every volume of one archive. */
+        type Selection = File | FileList | readonly File[];
+        /** Returns one ordered array per upload. Throws for gaps and duplicate parts. */
+        function groupFiles(files: FileList | readonly File[]): File[][];
+        function upload(file: Selection, options: Options): Promise<Result>;
         interface ArchiveReceipt {
             transferId: string;
             state: 'staged' | 'claimed';
@@ -32,6 +36,6 @@ declare namespace AeroFoil {
             onStaged: (receipt: ArchiveReceipt) => Promise<void>;
         }
         function uploadArchive(file: File, options: ArchiveOptions): Promise<ArchiveReceipt>;
-        function cancel(file: File, libraryId: string | number): Promise<void>;
+        function cancel(file: Selection, libraryId: string | number): Promise<void>;
     }
 }

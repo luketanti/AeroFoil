@@ -77,6 +77,24 @@ async function run() {
     await AeroFoil.library.cancel(file(), 1);
     assert.equal(saved.size, 0);
     const native = new File([require('node:fs').readFileSync(process.argv[3])], 'Browser.zip');
+    const group = AeroFoil.library.groupFiles;
+    const part = name => new File(['x'], name);
+    assert.throws(() => group([part('A.z01')]), /all volumes/);
+    assert.throws(() => group([part('A.part1.rar'), part('A.part3.rar')]), /all volumes/);
+    assert.throws(() => group([part('A.rar'), part('A.RAR')]), /Duplicate/);
+    assert.equal(group([part('A.r00'), native, part('A.rar')])[0][0].name, 'A.rar');
+    const numbered = [new File([native.slice(30)], 'B.zip.002'), new File([native.slice(0, 30)], 'B.zip.001')];
+    assert.equal((await AeroFoil.library.upload(numbered, options)).state, 'done');
+    const fs = require('node:fs');
+    const dir = require('node:path').dirname(process.argv[3]);
+    if (fs.existsSync(dir + '/archive.z01')) {
+        const parts = ['archive.zip', 'archive.part02.rar', 'archive.z01', 'archive.part01.rar']
+            .map(name => new File([fs.readFileSync(dir + '/' + name)], name));
+        assert.equal(group(parts).length, 2);
+        for (const set of group(parts)) {
+            assert.equal((await AeroFoil.library.upload(set, options)).state, 'done');
+        }
+    }
     const archiveStages = [];
     const imported = await AeroFoil.library.upload(native, {...options, onProgress: p => archiveStages.push(p.stage)});
     assert.equal(imported.state, 'done');
