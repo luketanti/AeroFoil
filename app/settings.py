@@ -180,6 +180,20 @@ def _normalize_titles_settings(raw_titles):
     merged['effective_manual_overrides'] = _merge_titles_manual_overrides(user_overrides)
     return merged
 
+def _nup_template(template):
+    defaults = DEFAULT_SETTINGS['library']['naming_templates']['templates']['default']['nup']
+    section = template.get('nup')
+    if not isinstance(section, dict):
+        section = {}
+    # Flat presets saved before NUP support have no pack section.
+    flat = all(isinstance(template.get(key), dict) and template[key].get('folder') in ('.', './')
+               for key in ('base', 'update', 'dlc', 'other'))
+    return {
+        'folder': str(section.get('folder') or ('.' if flat else defaults['folder'])),
+        'filename': str(section.get('filename') or defaults['filename']),
+    }
+
+
 def _normalize_library_naming_templates(raw_templates):
     default_templates = (
         DEFAULT_SETTINGS.get('library', {})
@@ -217,6 +231,7 @@ def _normalize_library_naming_templates(raw_templates):
                 'folder': str(sec.get('folder') or fallback.get('folder') or ''),
                 'filename': str(sec.get('filename') or fallback.get('filename') or ''),
             }
+        clean['nup'] = _nup_template(cfg)
         legacy_update_filename = clean.get('update', {}).get('filename')
         if legacy_update_filename == "{title} [{title_id}] [UPDATE][v{version}].{ext}":
             clean['update']['filename'] = "{title} [{app_id}] [UPDATE][v{version}].{ext}"

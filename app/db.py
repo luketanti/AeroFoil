@@ -100,6 +100,11 @@ class Libraries(db.Model):
     last_scan = db.Column(db.DateTime)
 
 class Files(db.Model):
+    @classmethod
+    def nup_filter(cls):
+        name = func.lower(cls.filename)
+        return or_(name.endswith('.nup'), name.endswith('.nup.hdf'))
+
     id = db.Column(db.Integer, primary_key=True)
     library_id = db.Column(db.Integer, db.ForeignKey('libraries.id', ondelete="CASCADE"), nullable=False)
     filepath = db.Column(db.String, unique=True, nullable=False)
@@ -847,7 +852,7 @@ def get_files_with_identification_from_library(library_id, identification_type):
     return Files.query.filter_by(library_id=library_id, identification_type=identification_type).all()
 
 def get_shop_files():
-    results = Files.query.all()
+    results = Files.query.filter(~Files.nup_filter()).all()
     shop_files = [{
         "id": file.id,
         "filename": file.filename,
@@ -909,7 +914,10 @@ def iter_library_file_paths(library_id, batch_size=2000):
 
 def _files_to_identify_query(library_id, include_filename_retry=False, include_orphaned=False):
     query = db.session.query(Files.id).filter(Files.library_id == library_id)
-    predicates = [Files.identified.is_(False)]
+    # Revisit standalone packs indexed before merged-program detection once.
+    legacy_update = and_(Files.identification_type == 'nup', Files.nb_content == 1,
+                         Files.apps.any(Apps.app_type == APP_TYPE_UPD))
+    predicates = [Files.identified.is_(False), legacy_update]
     if include_filename_retry:
         predicates.append(Files.identification_type == 'filename')
     if include_orphaned:
@@ -979,6 +987,7 @@ def get_all_title_apps(title_id):
             Apps.app_version.label('app_version'),
             Apps.app_type.label('app_type'),
             Apps.owned.label('owned'),
+            (Apps.files.any(Files.nup_filter()) & ~Apps.files.any(~Files.nup_filter())).label('nup_only'),
             Apps.ignored.label('ignored'),
             func.coalesce(size_subquery.c.size, 0).label('size'),
         )
@@ -995,6 +1004,7 @@ def get_all_title_apps(title_id):
             'app_version': row.app_version,
             'app_type': row.app_type,
             'owned': row.owned,
+            'nup_only': row.nup_only,
             'ignored': row.ignored,
             'size': int(row.size or 0),
         }

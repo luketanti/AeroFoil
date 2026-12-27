@@ -158,6 +158,18 @@
                             </div>
                         </li>
                         <li><hr class="dropdown-divider"></li>
+                        <li><h6 class="dropdown-header px-2">Package format</h6></li>
+                        <li class="px-2 py-1">
+                            <div class="form-check">
+                                <input class="form-check-input library-filter-option" type="radio" name="filterFormat" value="" id="filterFormatAll" checked>
+                                <label class="form-check-label" for="filterFormatAll">All</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input library-filter-option" type="radio" name="filterFormat" value="nup" id="filterFormatNup">
+                                <label class="form-check-label" for="filterFormatNup">NUP</label>
+                            </div>
+                        </li>
+                        <li><hr class="dropdown-divider"></li>
                         <li><h6 class="dropdown-header px-2">Recognition</h6></li>
                         <li class="px-2 py-1">
                             <div class="form-check">
@@ -488,6 +500,13 @@
                 missing_dlc: 'DLC Missing',
             },
         },
+        format: {
+            inputName: 'filterFormat',
+            allSelector: '#filterFormatAll',
+            options: { nup: '#filterFormatNup' },
+            chipPrefix: 'Format',
+            labels: { nup: 'NUP' },
+        },
         recognition: {
             inputName: 'filterRecognition',
             allSelector: '#filterCheckRecognitionAll',
@@ -501,6 +520,7 @@
         },
     };
     const LEGACY_FILTER_VALUE_MAP = {
+        format: { nup: 'nup' },
         type: {
             BASE: 'BASE',
             DLC: 'DLC',
@@ -534,6 +554,7 @@
         ownership: '',
         updates: '',
         completion: '',
+        format: '',
         recognition: '',
     };
     const canManageDownloads = {{ 'true' if current_user.is_admin or admin_account_created == false else 'false' }};
@@ -580,6 +601,9 @@
         }
         if (activeFilters.completion) {
             params.set('completion', activeFilters.completion);
+        }
+        if (activeFilters.format) {
+            params.set('format', activeFilters.format);
         }
         if (activeFilters.recognition) {
             params.set('recognized', activeFilters.recognition);
@@ -2395,9 +2419,19 @@
                 <a class="btn btn-outline-primary btn-sm" href="${escapeHtml(String(file.url))}" download
                     title="Download ${escapeHtml(String(file.filename || 'library file'))}">
                     <i class="bi bi-download"></i> Download
+                    ${/\.nup(?:\.hdf)?$/i.test(file.filename || '') ? '<span class="badge text-bg-secondary">NUP</span>' : ''}
                 </a>
             `).join('');
         const currentFileDownloads = buildLibraryDownloadLinks(game.files);
+        const packIds = new Set((Array.isArray(game.files) ? game.files : [])
+            .filter(file => file?.id && file.url && /\.nup(?:\.hdf)?$/i.test(file.filename || ''))
+            .map(file => file.id));
+        const buildVersionDownloads = files => {
+            const entries = Array.isArray(files) ? files : [];
+            const shared = entries.some(file => packIds.has(file?.id));
+            const links = buildLibraryDownloadLinks(entries.filter(file => !packIds.has(file?.id)));
+            return (shared ? '<span class="badge text-bg-secondary">Included in NUP</span> ' : '') + links;
+        };
         const canVersionActions = canManageDownloads && sortedVersions.length > 0;
         const hasVersionActions = canVersionActions || sortedVersions.some(version =>
             Array.isArray(version.files) && version.files.some(file => file && file.url)
@@ -2406,7 +2440,7 @@
             const actionCell = hasVersionActions
                 ? `
                     <td class="text-end">
-                        ${buildLibraryDownloadLinks(version.files)}
+                        ${buildVersionDownloads(version.files)}
                         ${canManageDownloads && version.deletable
                             ? `<button type="button" class="btn btn-outline-danger btn-sm details-delete-version-btn"
                                     data-app-id="${escapeHtml(String(version.app_id || game.app_id || ''))}"

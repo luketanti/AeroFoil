@@ -93,6 +93,10 @@ DEFAULT_SETTINGS = {
                         "folder": "{title} [{title_id}]/DLC/{dlc_name} [{app_id}]",
                         "filename": "{title} - {dlc_name} [{app_id}] [DLC][v{version}].{ext}",
                     },
+                    "nup": {
+                        "folder": "{title} [{title_id}]/NUP",
+                        "filename": "{title} [{title_id}] [NUP].{ext}",
+                    },
                     "other": {
                         "folder": "{title} [{title_id}]/Other",
                         "filename": "{title} [{title_id}] [UNKNOWN].{ext}",
@@ -281,6 +285,7 @@ ALLOWED_EXTENSIONS = [
     'nsz',
     'xci',
     'xcz',
+    'nup',
 ]
 
 APP_TYPE_BASE = 'BASE'

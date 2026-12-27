@@ -32,6 +32,13 @@ def _package_name(name):
 def _validate(path, name):
     size = path.stat().st_size
     with path.open("rb") as stream:
+        if name.lower().endswith(".nup"):
+            from app.nup import read_packages
+            try:
+                read_packages(stream)
+            except ValueError as exc:
+                raise ArchiveError(str(exc)) from exc
+            return
         header = stream.read(512)
         if name.endswith((".nsp", ".nsz")):
             if len(header) >= 16 and header.startswith(b"PFS0"):

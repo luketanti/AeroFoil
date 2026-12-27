@@ -9,6 +9,8 @@ import uuid
 import unicodedata
 import json
 
+from flask import has_app_context
+
 from app import titles as titles_lib
 from app.constants import ALLOWED_EXTENSIONS, APP_TYPE_BASE, APP_TYPE_DLC, APP_TYPE_UPD
 from app.constants import DATA_DIR
@@ -1519,6 +1521,8 @@ def _identify_download_contents(path):
     if not success or not contents:
         normalized_name = os.path.basename(path)
         normalized_extension = _get_import_extension(path)
+        if normalized_extension == "nup":
+            return []
         if normalized_extension and normalized_name.lower().endswith(f".{normalized_extension}.hdf"):
             normalized_name = normalized_name[:-4]
         app_id, title_id, app_type, version, error = titles_lib.identify_file_from_filename(normalized_name)
@@ -1829,7 +1833,9 @@ def _collect_completed_update_candidates(src_path, excluded_paths=()):
         # Switch payload. Never let an archive become the update candidate:
         # it may be unpacked by a post-processing tool after the torrent has
         # completed, and only supported Switch media formats are safe to import.
-        if version is None or not is_supported_content_path(path):
+        # Version tags on a NUP describe only part of the pack. Let the generic
+        # importer preserve it for the library's dedicated NUP organizer.
+        if version is None or get_supported_content_extension(path) in (None, "nup"):
             continue
         try:
             size = os.path.getsize(path)
@@ -1854,7 +1860,7 @@ def _get_highest_owned_update_version(title_id):
         return 0
     owned_updates = [
         app for app in get_all_title_apps(title_id)
-        if app.get("app_type") == APP_TYPE_UPD and app.get("owned")
+        if app.get("app_type") == APP_TYPE_UPD and app.get("owned") and not app.get("nup_only")
     ]
     owned_versions = [
         int(app.get("app_version") or 0) for app in owned_updates
@@ -2240,6 +2246,10 @@ def _cleanup_download_path(src_path, dest_root):
         return
     try:
         if src_is_dir:
+            # An ignored pack or a late arrival must survive directory cleanup.
+            if any(get_supported_content_extension(path) == "nup" for path in _iter_completed_files(src_root)):
+                logger.info("Keeping download folder with unimported NUP content: %s", src_root)
+                return
             shutil.rmtree(src_root, ignore_errors=True)
         else:
             try:
@@ -2295,6 +2305,16 @@ def _hardlink_or_copy_file(source_path, dest_path):
         return False
 
 
+def _import_download_file(source, destination, copy_files, hardlink_files):
+    if not copy_files:
+        shutil.move(source, destination)
+    elif hardlink_files:
+        _hardlink_or_copy_file(source, destination)
+    else:
+        shutil.copy2(source, destination)
+    return _normalize_imported_wrapped_files(destination)
+
+
 def _move_generic_importable_files(src_path, dest_root, excluded_paths=None, copy_files=False, hardlink_files=False):
     excluded = {
         os.path.normcase(os.path.normpath(path))
@@ -2313,15 +2333,7 @@ def _move_generic_importable_files(src_path, dest_root, excluded_paths=None, cop
     try:
         for import_path in importable_paths:
             dest_path = _build_generic_import_destination(dest_root, import_path)
-            if copy_files:
-                if hardlink_files:
-                    _hardlink_or_copy_file(import_path, dest_path)
-                else:
-                    shutil.copy2(import_path, dest_path)
-            else:
-                shutil.move(import_path, dest_path)
-            dest_path = _normalize_imported_wrapped_files(dest_path)
-            moved_paths.append(dest_path)
+            moved_paths.append(_import_download_file(import_path, dest_path, copy_files, hardlink_files))
         if not copy_files:
             _cleanup_download_path(src_path, dest_root)
         operation = "Hardlinked or copied" if copy_files and hardlink_files else "Copied" if copy_files else "Moved"
@@ -2481,18 +2493,19 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         dest_path = _ensure_unique_path(dest_path)
         try:
             os.makedirs(dest_dir, exist_ok=True)
-            if copy_files:
-                if hardlink_files:
-                    _hardlink_or_copy_file(update_path, dest_path)
-                else:
-                    shutil.copy2(update_path, dest_path)
-            else:
-                shutil.move(update_path, dest_path)
+            # Import sibling packs before the update so a failed pack transfer
+            # leaves the update available for retry and never triggers cleanup.
+            packs = []
+            for path in _iter_importable_download_files(src_path):
+                if path not in excluded and get_supported_content_extension(path) == "nup":
+                    target = _build_generic_import_destination(dest_root, path)
+                    packs.append(_import_download_file(path, target, copy_files, hardlink_files))
+            _import_download_file(update_path, dest_path, copy_files, hardlink_files)
             logger.info("%s update to library: %s", "Copied" if copy_files else "Moved", dest_path)
             _record_local_content_index(title_id=title_id, app_id=update_info.get("app_id"), app_type=APP_TYPE_UPD, version=actual_version)
             if not copy_files:
                 _cleanup_download_path(src_path, dest_root)
-            return dest_path, None
+            return ([dest_path, *packs] if packs else dest_path), None
         except Exception as e:
             logger.warning("Failed to move update %s: %s", update_path, e)
             return None, str(e)
@@ -2603,12 +2616,20 @@ def _get_local_known_update_version(title_id):
     try:
         conn = _open_content_index_db()
         try:
-            row = conn.execute(
-                "SELECT MAX(version) FROM local_content WHERE title_id = ? AND app_type = ?",
+            versions = conn.execute(
+                "SELECT version FROM local_content WHERE title_id = ? AND app_type = ? ORDER BY version DESC",
                 (title_id, APP_TYPE_UPD),
-            ).fetchone()
-            value = int((row or [0])[0] or 0)
-            return max(value, 0)
+            ).fetchall()
+            if not versions:
+                return 0
+            if not has_app_context():
+                return max(0, versions[0][0])
+            # Earlier NUP imports wrote to this cache without recording a format.
+            pack_versions = {
+                int(app["app_version"] or 0) for app in get_all_title_apps(title_id)
+                if app.get("app_type") == APP_TYPE_UPD and app.get("nup_only")
+            }
+            return next((v for (v,) in versions if v > 0 and v not in pack_versions), 0)
         finally:
             conn.close()
     except Exception:
@@ -2627,7 +2648,11 @@ def _derive_title_defaults_for_snake_pass(title_id, app_type, version):
 
 
 def _detect_duplicate_reason_for_path(src_path):
-    for importable in _iter_importable_download_files(src_path):
+    paths = _iter_importable_download_files(src_path)
+    # A duplicate loose file must not cause rejection of a whole release with a pack.
+    if any(get_supported_content_extension(path) == "nup" for path in paths):
+        return None
+    for importable in paths:
         try:
             _, success, contents, _ = titles_lib.identify_file(importable)
         except BaseException:
@@ -2647,7 +2672,7 @@ def _detect_duplicate_reason_for_path(src_path):
             version = _derive_title_defaults_for_snake_pass(title_id, app_type, version)
             if not title_id:
                 continue
-            title_apps = get_all_title_apps(title_id) or []
+            title_apps = [app for app in get_all_title_apps(title_id) or [] if not app.get("nup_only")]
             if app_type == APP_TYPE_BASE:
                 if any(str(app.get("app_type") or "").upper() == APP_TYPE_BASE and app.get("owned") for app in title_apps):
                     return f"duplicate basegame: {title_id} already exists in library"
@@ -2671,6 +2696,9 @@ def _detect_duplicate_reason_for_path(src_path):
 
 
 def _record_imported_file_content(import_path):
+    # This cache suppresses future console package downloads before a rescan.
+    if get_supported_content_extension(import_path) == "nup":
+        return
     if not import_path or not os.path.exists(import_path):
         return
     try:

@@ -101,6 +101,19 @@ class TitlesSortCacheTests(unittest.TestCase):
         self.assertEqual(owned['total'], 2)
         self.assertEqual(missing['total'], 2)
 
+    def test_nup_format_has_separate_count_and_sorted_cache(self):
+        entry = Apps.query.filter_by(app_id=self.ids[0]).one()
+        update = Apps(title_id=entry.title_id, app_id='0100000000000800', app_version='65536',
+                      app_type=APP_TYPE_UPD, owned=True)
+        update.files.append(Files(library_id=1, filename='Example.NUP', filepath='Example.NUP'))
+        db.session.add(update)
+        db.session.commit()
+        self.assertEqual(self.get()['total'], 4)
+        filtered = self.get('format=nup')
+        self.assertEqual(filtered['total'], 1)
+        self.assertEqual([g['name'] for g in filtered['games']], ['Example Title Delta'])
+        self.assertEqual(self.get()['total'], 4)
+
     def test_collection_applies_before_paging_and_bypasses_shared_caches(self):
         self.get()
         with patch("app.addon_ui.library_filter", side_effect=[self.ids[:3], [], self.ids[3:]]):

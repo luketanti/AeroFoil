@@ -851,6 +851,7 @@ def _store_titles_sorted(cache_key, order):
             for key, value in ordered:
                 titles_sorted_cache[key] = value
 
+
 def _build_enriched_shop_files():
     """Build the shop file list annotated with each file's ESRB rating.
 
@@ -869,6 +870,7 @@ def _build_enriched_shop_files():
         .outerjoin(app_files, app_files.c.file_id == Files.id)
         .outerjoin(Apps, Apps.id == app_files.c.app_id)
         .outerjoin(Titles, Titles.id == Apps.title_id)
+        .filter(~Files.nup_filter())
         .all()
     )
 
@@ -1493,6 +1495,7 @@ def _build_shop_sections_payload(limit, full_catalog=False):
             ).label('row_rank')
         )
         .join(Files, Files.id == app_files.c.file_id)
+        .filter(~Files.nup_filter())
         .subquery()
     )
     best_files = (
@@ -6335,7 +6338,6 @@ def upload_library_files():
             'upload_id': upload_id,
         }), 500
 
-    allowed_exts = {'nsp', 'nsz', 'xci', 'xcz'}
     uploaded = 0
     skipped = 0
     errors = []
@@ -6362,13 +6364,17 @@ def upload_library_files():
             continue
         
         ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-        if ext not in allowed_exts:
+        if ext not in ALLOWED_EXTENSIONS:
             errors.append(f"{filename}: unsupported extension '{ext or 'none'}'.")
             skipped += 1
             _set_upload_job_stage(upload_id, 'saving', f"Saving files... ({index + 1}/{len(files)})", extra={'uploaded': uploaded, 'skipped': skipped})
             continue
         dest_path = _ensure_unique_path(os.path.join(library_path, filename))
         try:
+            if ext == 'nup':
+                from app.nup import read_packages
+                read_packages(file.stream)
+                file.seek(0)
             file.save(dest_path)
             uploaded += 1
             saved_paths.append(dest_path)
@@ -7003,6 +7009,15 @@ def get_all_titles_api():
         )
     )
 
+    nup_only = request.args.get('format') == 'nup'
+    if nup_only:
+        # Updates appear under the base card, DLC versions under the latest DLC card.
+        nup_apps = db.session.query(Apps).filter(Apps.files.any(Files.nup_filter()))
+        base_titles = nup_apps.filter(Apps.app_type.in_([APP_TYPE_BASE, APP_TYPE_UPD]))
+        query = query.filter(or_(
+            and_(Apps.app_type == APP_TYPE_BASE, Apps.title_id.in_(base_titles.with_entities(Apps.title_id))),
+            and_(Apps.app_type == APP_TYPE_DLC, Apps.app_id.in_(nup_apps.with_entities(Apps.app_id))),
+        ))
     if types:
         allowed_types = {part.strip().upper() for part in str(types).split(',') if part.strip()}
         if allowed_types:
@@ -7151,6 +7166,7 @@ def get_all_titles_api():
     count_cache_key = (
         state_token,
         search_normalized,
+        nup_only,
         initial,
         ','.join(sorted(allowed_types)),
         str(owned or ''),
@@ -7814,7 +7830,8 @@ def serve_game(id):
         .filter(Files.id == id)
         .first()
     )
-    if not file_row:
+    if not file_row or (_is_shop_client_request() and
+                        file_row.filename.lower().endswith(('.nup', '.nup.hdf'))):
         return Response(status=404)
 
     # Per-user ESRB age filter: block downloads above the requester's cap.

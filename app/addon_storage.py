@@ -9,7 +9,7 @@ import tempfile
 
 from app.constants import DATA_DIR
 from app.settings import load_settings
-from app.utils import is_supported_content_path
+from app.utils import get_supported_content_extension, is_supported_content_path
 
 
 def library_paths():
@@ -66,6 +66,10 @@ def publish_file(name, source, library_path, filename, cancelled=None):
     target = folder / filename
     if cancelled and cancelled():
         raise CancelledError()
+    if get_supported_content_extension(filename) == "nup":
+        from app.nup import read_packages
+        with source.open("rb") as stream:
+            read_packages(stream)
     try:
         _commit(source, target)
         return target

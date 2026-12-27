@@ -255,6 +255,13 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.client.delete(path, headers=self.headers).status_code, 200)
         self.assertFalse(staging.exists())
 
+    def test_invalid_nup_is_rejected_before_publication(self):
+        path = self.start(len(NSP), "Example.NUP")
+        self.assertEqual(self.put(path, 0, NSP).status_code, 200)
+        self.assertEqual(self.finish(path).status_code, 400)
+        self.assertFalse((self.folder / "Example.NUP").exists())
+        self.process.assert_not_called()
+
     def test_native_zip_is_checked_then_published_in_one_batch(self):
         (self.folder / "Example.nsp").write_bytes(b"existing")
         data = make_zip([("dir/Example.NSP", NSP), ("Second.xcz", XCI), ("ignore.txt", b"fixture")])

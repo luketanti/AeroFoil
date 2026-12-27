@@ -13,9 +13,10 @@ import importlib.util
 from sqlalchemy.orm import aliased, joinedload
 from app.constants import *
 from app.db import *
+from app.db import _files_to_identify_query
 from app import titles as titles_lib
 from app import metadata_sources, notifications
-from app.settings import load_settings
+from app.settings import _nup_template, load_settings
 import datetime
 from pathlib import Path
 from app.utils import *
@@ -320,19 +321,8 @@ def scan_library_path(library_path):
         )
 
 def _get_identification_file_ids_batch(library_id, include_filename_retry, include_orphaned, last_id, batch_size):
-    orphaned_condition = ~db.session.query(app_files.c.file_id).filter(app_files.c.file_id == Files.id).exists()
-    query = db.session.query(Files.id).filter(
-        Files.library_id == library_id,
-        Files.id > last_id
-    )
-    if include_filename_retry:
-        predicates = [Files.identified.is_(False), Files.identification_type == 'filename']
-    else:
-        predicates = [Files.identified.is_(False)]
-    if include_orphaned:
-        predicates.append(orphaned_condition)
-    query = query.filter(or_(*predicates))
-    rows = query.order_by(Files.id).limit(batch_size).all()
+    query = _files_to_identify_query(library_id, include_filename_retry, include_orphaned)
+    rows = query.filter(Files.id > last_id).limit(batch_size).all()
     return [row.id for row in rows]
 
 def get_files_to_identify(library_id):
@@ -489,6 +479,9 @@ def identify_library_files(library):
                         file.identification_error = error
                         file.identified = False
 
+                    if (identification == 'nup' and success and len(file_contents) == 1
+                            and file_contents[0]['type'] == APP_TYPE_UPD):
+                        identification = 'nup-standalone'
                     file.identification_type = identification
                 except Exception as e:
                     logger.warning(f"Error identifying file {filename}: {e}")
@@ -1265,7 +1258,8 @@ def _ensure_unique_path(path):
         counter += 1
 
 def _get_file_signature(filepath):
-    if not titles_lib.keys_loaded():
+    # Sharing a single app/version does not make two NUP packs interchangeable.
+    if get_supported_content_extension(filepath) == 'nup' or not titles_lib.keys_loaded():
         return None
     try:
         identification, success, contents, error = titles_lib.identify_file(filepath)
@@ -1680,6 +1674,7 @@ def _normalize_naming_templates(raw_templates):
                 'folder': str(section.get('folder') or fallback.get('folder') or ''),
                 'filename': str(section.get('filename') or fallback.get('filename') or ''),
             }
+        clean_template['nup'] = _nup_template(template_cfg)
         normalized[str(template_name).strip() or 'default'] = clean_template
 
     if not normalized:
@@ -1745,22 +1740,15 @@ def _build_destination(library_path, file_entry, app, title_name, dlc_name, acti
     template_vars_filename = dict(template_vars_common)
     template_vars_filename['version_txt'] = safe_version_txt
 
-    if app.app_type == APP_TYPE_BASE:
-        section = active_template.get('base', {})
-        folder_tpl = section.get('folder')
-        filename_tpl = section.get('filename')
-    elif app.app_type == APP_TYPE_UPD:
-        section = active_template.get('update', {})
-        folder_tpl = section.get('folder')
-        filename_tpl = section.get('filename')
-    elif app.app_type == APP_TYPE_DLC:
-        section = active_template.get('dlc', {})
-        folder_tpl = section.get('folder')
-        filename_tpl = section.get('filename')
+    # A pack is a single physical file regardless of its primary app or version.
+    is_nup = safe_ext.lower() == 'nup'
+    if is_nup:
+        section = _nup_template(active_template)
     else:
-        section = active_template.get('other', {})
-        folder_tpl = section.get('folder')
-        filename_tpl = section.get('filename')
+        key = {APP_TYPE_BASE: 'base', APP_TYPE_UPD: 'update', APP_TYPE_DLC: 'dlc'}.get(app.app_type, 'other')
+        section = active_template.get(key, {})
+    folder_tpl = section.get('folder')
+    filename_tpl = section.get('filename')
 
     folder_rel = _render_template(folder_tpl, template_vars_common)
     if not folder_rel:
@@ -1780,6 +1768,21 @@ def _build_destination(library_path, file_entry, app, title_name, dlc_name, acti
     filename = _sanitize_component(filename)
 
     folder = os.path.join(library_path, folder_rel) if folder_rel else library_path
+    if is_nup:
+        # Templates must not disguise packs as installable files or hide them from scans.
+        filename = filename.lstrip('. ').strip() or safe_title_id
+        if not filename.lower().endswith('.nup'):
+            stem, suffix = os.path.splitext(filename)
+            if suffix.lower().lstrip('.') in ALLOWED_EXTENSIONS:
+                filename = stem
+            filename += '.nup'
+        # Keep collision suffixes assigned by _ensure_unique_path on subsequent scans.
+        stem, suffix = os.path.splitext(filename)
+        current = file_entry.filename or ''
+        current_dir = os.path.dirname(getattr(file_entry, 'filepath', '') or '')
+        if (os.path.normpath(current_dir) == os.path.normpath(folder)
+                and re.fullmatch(rf'{re.escape(stem)} \([1-9]\d*\){re.escape(suffix)}', current)):
+            filename = current
     return folder, filename
 
 def organize_library(dry_run=False, verbose=False, detail_limit=200):
@@ -2247,7 +2250,8 @@ def _resolve_delete_targets(scope, title_id=None, app_id=None, app_type=None, ve
 
     raise ValueError(f'Unsupported delete scope: {scope}')
 
-def _delete_target_apps(target_apps, dry_run=False, verbose=False, detail_limit=200, include_skip_details=True, count_skips=True):
+def _delete_target_apps(target_apps, dry_run=False, verbose=False, detail_limit=200, include_skip_details=True, count_skips=True,
+                        preserve_nup=False):
     results = _new_delete_results()
     detail_count = 0
 
@@ -2283,6 +2287,8 @@ def _delete_target_apps(target_apps, dry_run=False, verbose=False, detail_limit=
             processed_file_ids.add(file_id)
 
             filepath = str(getattr(file_entry, 'filepath', '') or '')
+            if preserve_nup and get_supported_content_extension(filepath) == 'nup':
+                continue
             linked_apps = [linked for linked in list(getattr(file_entry, 'apps', []) or []) if linked is not None]
             foreign_apps = [linked for linked in linked_apps if getattr(linked, 'id', None) not in target_app_ids]
             if foreign_apps:
@@ -2375,6 +2381,7 @@ def delete_orphaned_addons(dry_run=False, verbose=False, detail_limit=200):
         detail_limit=detail_limit,
         include_skip_details=False,
         count_skips=False,
+        preserve_nup=True,
     )
     return results
 
@@ -2394,7 +2401,7 @@ def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
             title_id=title.id,
             app_type=APP_TYPE_UPD,
             owned=True
-        ).all()
+        ).filter(Apps.files.any(~Files.nup_filter())).all()
         if len(update_apps) <= 1:
             continue
 
@@ -2410,6 +2417,7 @@ def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
                 detail_limit=remaining_detail_limit,
                 include_skip_details=False,
                 count_skips=False,
+                preserve_nup=True,
             )
             _merge_delete_results(results, partial_results, add_detail=add_detail)
 
@@ -2457,7 +2465,8 @@ def delete_duplicates(dry_run=False, verbose=False, detail_limit=200):
 
     apps = Apps.query.filter(Apps.owned.is_(True)).all()
     for app in apps:
-        app_files_list = [f for f in list(app.files or []) if f and f.filepath]
+        app_files_list = [f for f in list(app.files or []) if f and f.filepath
+                          and get_supported_content_extension(f.filepath) != 'nup']
         if len(app_files_list) <= 1:
             continue
 
@@ -2827,6 +2836,10 @@ def convert_single_to_nsz(file_id, command_template, delete_original=True, dry_r
         }
 
     source_path = str(file_entry.filepath or '')
+    if get_supported_content_extension(source_path) == 'nup':
+        results['success'] = False
+        results['errors'].append('NUP files cannot be converted to NSZ.')
+        return results
     source_file_id = file_entry.id
     source_library_id = file_entry.library_id
     source_multicontent = file_entry.multicontent

@@ -583,6 +583,14 @@
                                         <input id="libraryTemplateDlcFilenameInput" class="form-control" type="text">
                                     </div>
                                     <div class="col-md-6">
+                                        <label for="libraryTemplateNupFolderInput" class="form-label">NUP folder template</label>
+                                        <input id="libraryTemplateNupFolderInput" class="form-control" type="text">
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label for="libraryTemplateNupFilenameInput" class="form-label">NUP filename template</label>
+                                        <input id="libraryTemplateNupFilenameInput" class="form-control" type="text">
+                                    </div>
+                                    <div class="col-md-6">
                                         <label for="libraryTemplateOtherFolderInput" class="form-label">Other folder template</label>
                                         <input id="libraryTemplateOtherFolderInput" class="form-control" type="text">
                                     </div>
@@ -1412,6 +1420,10 @@
             folder: "{title} [{title_id}]/DLC/{dlc_name} [{app_id}]",
             filename: "{title} - {dlc_name} [{app_id}] [DLC][v{version}].{ext}"
         },
+        nup: {
+            folder: "{title} [{title_id}]/NUP",
+            filename: "{title} [{title_id}] [NUP].{ext}"
+        },
         other: {
             folder: "{title} [{title_id}]/Other",
             filename: "{title} [{title_id}] [UNKNOWN].{ext}"
@@ -1433,6 +1445,7 @@
                 folder: ".",
                 filename: "{title} - {dlc_name} [{app_id}] [DLC][v{version}].{ext}"
             },
+            nup: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.nup, folder: "." },
             other: {
                 folder: ".",
                 filename: "{title} [{title_id}] [UNKNOWN].{ext}"
@@ -1451,6 +1464,7 @@
                 folder: "{title} [{title_id}]/DLC",
                 filename: "{title} [{title_id}] - {dlc_name} [{app_id}] [DLC][v{version}].{ext}"
             },
+            nup: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.nup },
             other: {
                 folder: "{title} [{title_id}]/Other",
                 filename: "{title} [{title_id}] [UNKNOWN].{ext}"
@@ -1694,6 +1708,10 @@
                     folder: String(entry.dlc?.folder || DEFAULT_LIBRARY_NAMING_TEMPLATE.dlc.folder),
                     filename: String(entry.dlc?.filename || DEFAULT_LIBRARY_NAMING_TEMPLATE.dlc.filename),
                 },
+                nup: {
+                    folder: String(entry.nup?.folder || DEFAULT_LIBRARY_NAMING_TEMPLATE.nup.folder),
+                    filename: String(entry.nup?.filename || DEFAULT_LIBRARY_NAMING_TEMPLATE.nup.filename),
+                },
                 other: {
                     folder: String(entry.other?.folder || DEFAULT_LIBRARY_NAMING_TEMPLATE.other.folder),
                     filename: String(entry.other?.filename || DEFAULT_LIBRARY_NAMING_TEMPLATE.other.filename),
@@ -1715,6 +1733,8 @@
         setInputVal("libraryTemplateUpdateFilenameInput", t.update.filename);
         setInputVal("libraryTemplateDlcFolderInput", t.dlc.folder);
         setInputVal("libraryTemplateDlcFilenameInput", t.dlc.filename);
+        setInputVal("libraryTemplateNupFolderInput", t.nup.folder);
+        setInputVal("libraryTemplateNupFilenameInput", t.nup.filename);
         setInputVal("libraryTemplateOtherFolderInput", t.other.folder);
         setInputVal("libraryTemplateOtherFilenameInput", t.other.filename);
     }
@@ -1736,6 +1756,10 @@
             dlc: {
                 folder: getInputVal("libraryTemplateDlcFolderInput"),
                 filename: getInputVal("libraryTemplateDlcFilenameInput"),
+            },
+            nup: {
+                folder: getInputVal("libraryTemplateNupFolderInput"),
+                filename: getInputVal("libraryTemplateNupFilenameInput"),
             },
             other: {
                 folder: getInputVal("libraryTemplateOtherFolderInput"),
@@ -3497,7 +3521,7 @@
         $("#usenetClientTypeSelect").on("change", updateUsenetClientFieldState);
         $("#torrentClientRemoveOnFinishCheck").on("change", updateTorrentHardlinkFieldState);
         $("#tinfoilOnlyModeCheck").on("change", syncTinfoilOnlyModeControls);
-        $('#libraryTemplateBaseFolderInput, #libraryTemplateBaseFilenameInput, #libraryTemplateUpdateFolderInput, #libraryTemplateUpdateFilenameInput, #libraryTemplateDlcFolderInput, #libraryTemplateDlcFilenameInput, #libraryTemplateOtherFolderInput, #libraryTemplateOtherFilenameInput')
+        $('#libraryTemplateBaseFolderInput, #libraryTemplateBaseFilenameInput, #libraryTemplateUpdateFolderInput, #libraryTemplateUpdateFilenameInput, #libraryTemplateDlcFolderInput, #libraryTemplateDlcFilenameInput, #libraryTemplateNupFolderInput, #libraryTemplateNupFilenameInput, #libraryTemplateOtherFolderInput, #libraryTemplateOtherFilenameInput')
             .on('change', function () { submitLibrarySettings(); });
 
         initTooltips();

@@ -210,7 +210,7 @@ def start():
             abort(400, "Install 7-Zip on the server with support for this archive or extract locally.")
         name = "archive" + suffix
     elif Path(name).suffix.lower()[1:] not in ALLOWED_EXTENSIONS or len(name.encode()) > 240:
-        abort(400, "Choose an NSP, NSZ, XCI, XCZ, ZIP or RAR file with a valid name.")
+        abort(400, "Choose an NSP, NSZ, XCI, XCZ, NUP, ZIP or RAR file with a valid name.")
     if type(size) is not int or not 0 < size <= 2**53 - 1:
         abort(400, "Invalid file size.")
     try:
@@ -475,6 +475,13 @@ def finish(uid):
             db.execute("UPDATE transfers SET state='extracting', message=?, updated=? WHERE id=?",
                        ("Waiting for extraction...", time.time(), uid))
         else:
+            if row["name"].lower().endswith(".nup"):
+                from app.nup import read_packages
+                try:
+                    with path.open("rb") as stream:
+                        read_packages(stream)
+                except ValueError as exc:
+                    abort(400, str(exc))
             target = _publish(path, path.parent, row["name"])
             db.execute("UPDATE transfers SET state='processing', name=?, updated=? WHERE id=?",
                        (target.name, time.time(), uid))
