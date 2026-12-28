@@ -6369,13 +6369,13 @@ def upload_library_files():
             skipped += 1
             _set_upload_job_stage(upload_id, 'saving', f"Saving files... ({index + 1}/{len(files)})", extra={'uploaded': uploaded, 'skipped': skipped})
             continue
-        dest_path = _ensure_unique_path(os.path.join(library_path, filename))
         try:
             if ext == 'nup':
                 from app.nup import read_packages
                 read_packages(file.stream)
                 file.seek(0)
-            file.save(dest_path)
+            dest_path = _ensure_unique_path(os.path.join(library_path, filename))
+            dest_path = library_uploads.save_multipart(file, dest_path)
             uploaded += 1
             saved_paths.append(dest_path)
             _set_upload_job_stage(upload_id, 'saving', f"Saved file {index + 1}/{len(files)}: {filename}", extra={'uploaded': uploaded, 'skipped': skipped})
