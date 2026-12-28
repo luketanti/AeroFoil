@@ -8,6 +8,7 @@ import time
 import uuid
 import unicodedata
 import json
+from pathlib import Path
 
 from flask import has_app_context
 
@@ -15,6 +16,7 @@ from app import titles as titles_lib
 from app.constants import ALLOWED_EXTENSIONS, APP_TYPE_BASE, APP_TYPE_DLC, APP_TYPE_UPD
 from app.constants import DATA_DIR
 from app.db import get_all_title_apps, get_all_titles, get_libraries_path
+from app.downloads.archives import extract_archives, find_archive_entrypoints
 from app.downloads.client import (
     get_download_client_capabilities,
     get_download_client_diagnostics,
@@ -313,6 +315,35 @@ def _update_pending_live_metadata(info, item=None, status=None):
         info["last_seen_status"] = str(status)
 
 
+_IMPORT_RETRY_BASE_SECONDS = 60
+_IMPORT_RETRY_MAX_SECONDS = 6 * 60 * 60
+
+
+def _schedule_import_retry(info, reason, now=None):
+    """Back off failed imports so a broken release is not re-processed every poll.
+
+    Returns True when the failure reason changed and is worth logging.
+    """
+    now = time.time() if now is None else now
+    try:
+        attempts = int(info.get("import_attempts") or 0) + 1
+    except (TypeError, ValueError):
+        attempts = 1
+    delay = min(_IMPORT_RETRY_BASE_SECONDS * (2 ** min(attempts - 1, 16)), _IMPORT_RETRY_MAX_SECONDS)
+    reason_changed = str(info.get("state_reason") or "") != str(reason or "")
+    info["import_attempts"] = attempts
+    info["next_import_retry_at"] = now + delay
+    return reason_changed or attempts == 1
+
+
+def _import_retry_pending(info, now=None):
+    try:
+        retry_at = float(info.get("next_import_retry_at") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return retry_at > (time.time() if now is None else now)
+
+
 def _set_pending_stuck(info, reason, live_item=None):
     if not isinstance(info, dict):
         return
@@ -327,6 +358,8 @@ def _clear_pending_stuck(info):
     if str(info.get("state") or "").strip().lower() == "stuck":
         info["state"] = "queued"
     info["state_reason"] = None
+    info.pop("import_attempts", None)
+    info.pop("next_import_retry_at", None)
 
 
 def _serialize_downloads_state_locked():
@@ -687,13 +720,13 @@ def run_downloads_job(scan_cb=None, post_cb=None):
             _state["running"] = False
 
 
-def check_completed_downloads(scan_cb=None, post_cb=None):
+def check_completed_downloads(scan_cb=None, post_cb=None, force=False):
     _ensure_downloads_state_loaded()
     settings = load_settings()
     downloads = settings.get("downloads", {})
     if not _get_completed_poll_targets(downloads):
         return False, "No download client is configured."
-    _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
+    _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb, force=force)
     return True, "Checked completed downloads."
 
 
@@ -2016,15 +2049,19 @@ def _load_completed_download_buckets(poll_targets):
     return completed_by_protocol
 
 
-def _process_tracked_completed_item_locked(key, info, bucket):
+def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     match = _match_completed_item(info, bucket["items"])
     if not match:
         return []
-
-    _update_pending_live_metadata(info, item=match, status="completed")
+    # Claim the item before any early return, or the untracked handler would import
+    # it again in the same poll.
     matched_id = match.get("id") or match.get("hash")
     if matched_id:
         bucket["matched_ids"].add(matched_id)
+    if not force and _import_retry_pending(info):
+        return []
+
+    _update_pending_live_metadata(info, item=match, status="completed")
     move_info = _resolve_completed_update_info(info, match)
     retain_torrent = (
         str(info.get("protocol") or "").strip().lower() == "torrent"
@@ -2072,12 +2109,15 @@ def _process_tracked_completed_item_locked(key, info, bucket):
                 if not ok:
                     logger.warning("Failed to remove duplicate completed %s item %s: %s", info.get("protocol"), matched_id, message)
             return []
-        logger.warning(
-            "Matched completed download for pending key %s, but move failed. Keeping pending entry for retry: %s",
+        failure_reason = move_reason or "move failed"
+        log = logger.warning if _schedule_import_retry(info, failure_reason) else logger.debug
+        log(
+            "Matched completed download for pending key %s, but import failed (attempt %s). Will retry: %s",
             key,
-            move_reason or "unknown error",
+            info.get("import_attempts"),
+            failure_reason,
         )
-        _set_pending_stuck(info, move_reason or "move failed", live_item=match)
+        _set_pending_stuck(info, failure_reason, live_item=match)
         return []
 
     _state["pending"].pop(key, None)
@@ -2100,9 +2140,14 @@ def _process_tracked_completed_item_locked(key, info, bucket):
     return moved_match_paths
 
 
-def _process_untracked_completed_bucket_locked(protocol, bucket):
+def _process_untracked_completed_bucket_locked(protocol, bucket, force=False):
     unmatched_count = 0
     moved_paths = []
+    # Untracked items have no pending entry to hold their backoff. Keep it in memory,
+    # and only for items the client still lists.
+    all_retries = _state.setdefault("untracked_retries", {})
+    previous_retries = all_retries.get(protocol) or {}
+    retries = all_retries[protocol] = {}
     for item in bucket["items"]:
         item_id = item.get("id") or item.get("hash")
         if item_id and item_id in bucket["matched_ids"]:
@@ -2110,6 +2155,12 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
         if item_id and _get_pending_identity(item) in _get_completed_identities_locked():
             continue
         if protocol == "torrent":
+            unmatched_count += 1
+            continue
+        identity = _get_pending_identity(item)
+        retry_info = previous_retries.get(identity) or {}
+        if not force and _import_retry_pending(retry_info):
+            retries[identity] = retry_info
             unmatched_count += 1
             continue
         moved_item_paths = _coerce_moved_paths(_adopt_untracked_completed_item(item))
@@ -2123,11 +2174,14 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
                     logger.warning("Failed to remove adopted %s item %s: %s", protocol, matched_id, message)
             moved_paths.extend(moved_item_paths)
             continue
+        if identity:
+            _schedule_import_retry(retry_info, "import failed")
+            retries[identity] = retry_info
         unmatched_count += 1
     return moved_paths, unmatched_count
 
 
-def _check_completed(downloads, scan_cb=None, post_cb=None):
+def _check_completed(downloads, scan_cb=None, post_cb=None, force=False):
     _ensure_downloads_state_loaded()
     # Reconcile here too, not only when the queue page polls: otherwise entries for
     # downloads that vanished from the client linger until someone opens the page.
@@ -2151,7 +2205,7 @@ def _check_completed(downloads, scan_cb=None, post_cb=None):
             bucket = completed_by_protocol.get(protocol)
             if not bucket:
                 continue
-            moved_match_paths = _process_tracked_completed_item_locked(key, info, bucket)
+            moved_match_paths = _process_tracked_completed_item_locked(key, info, bucket, force=force)
             if not moved_match_paths:
                 continue
             moved_paths.extend(moved_match_paths)
@@ -2159,7 +2213,7 @@ def _check_completed(downloads, scan_cb=None, post_cb=None):
         _persist_downloads_state_locked()
 
         for protocol, bucket in completed_by_protocol.items():
-            moved_item_paths, unmatched_count = _process_untracked_completed_bucket_locked(protocol, bucket)
+            moved_item_paths, unmatched_count = _process_untracked_completed_bucket_locked(protocol, bucket, force=force)
             if moved_item_paths:
                 moved_paths.extend(moved_item_paths)
                 newly_completed = True
@@ -2412,7 +2466,51 @@ def _ignored_automatic_paths(paths, ignored_versions, ignored_dlc):
     return excluded
 
 
-def _move_completed_in_titledb_session(item, update_info=None, copy_files=False, hardlink_files=False):
+def _archive_staging_dir(src_path, library_paths):
+    # Stage next to the download (not inside it, so the torrent's file set stays intact).
+    # Never stage inside a library: the watcher would pick the files up, and the importer
+    # would take them for content that is already in place.
+    parent = os.path.dirname(os.path.abspath(src_path).rstrip("\\/"))
+    resolved_parent = Path(parent).resolve()
+    if any(resolved_parent.is_relative_to(Path(path).resolve()) for path in library_paths):
+        parent = os.path.join(DATA_DIR, "tmp")
+    return os.path.join(parent, f".aerofoil-extract-{uuid.uuid4().hex}")
+
+
+def _import_extracted_archives(item, src_path, archive_paths, library_paths, update_info, copy_files):
+    staging_dir = _archive_staging_dir(src_path, library_paths)
+    try:
+        extracted_ok, extract_reason = extract_archives(archive_paths, staging_dir)
+        if not extracted_ok:
+            logger.warning("Failed to extract completed download %s: %s", src_path, extract_reason)
+            return None, extract_reason
+        extracted_item = dict(item)
+        extracted_item["path"] = staging_dir
+        # The release name may only carry a display version (v1.1.0); the extracted
+        # payload usually carries the internal one, so infer again from its files.
+        resolved_info = _resolve_completed_update_info(dict(update_info or {}), extracted_item) or None
+        # Staged files belong to AeroFoil, so they are always moved, even while the
+        # original archives keep seeding.
+        moved_result, move_reason = _move_completed_in_titledb_session(
+            extracted_item,
+            resolved_info,
+            extract_archives_first=False,
+        )
+        # An ignored pack left in staging exists nowhere else, so keep its archives.
+        has_unimported_pack = any(
+            get_supported_content_extension(path) == "nup" for path in _iter_completed_files(staging_dir)
+        )
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    if moved_result and not copy_files:
+        if has_unimported_pack:
+            logger.info("Keeping archives with unimported NUP content: %s", src_path)
+        else:
+            _cleanup_download_path(src_path, library_paths[0])
+    return moved_result, move_reason
+
+
+def _move_completed_in_titledb_session(item, update_info=None, copy_files=False, hardlink_files=False, extract_archives_first=True):
     library_paths = get_libraries_path()
     if not library_paths:
         logger.warning("No library paths configured; cannot move download.")
@@ -2422,6 +2520,11 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
     if not src_path or not os.path.exists(src_path):
         logger.warning("Completed download path not found: %s", src_path)
         return None, "download path not found"
+
+    if extract_archives_first and not _iter_importable_download_files(src_path):
+        archive_paths = find_archive_entrypoints(src_path)
+        if archive_paths:
+            return _import_extracted_archives(item, src_path, archive_paths, library_paths, update_info, copy_files)
 
     if (
         update_info
