@@ -1568,7 +1568,6 @@ def _sync_apps_owned_flags(app_ids=None, title_ids=None):
     return int(query.update({Apps.owned: has_files_expr}, synchronize_session=False) or 0)
 
 def _replace_or_create_converted_file_row(
-    source_file_id,
     source_path,
     output_file,
     source_library_id,
@@ -1592,50 +1591,41 @@ def _replace_or_create_converted_file_row(
         'size': os.path.getsize(output_file),
     }
 
-    updated = (
-        db.session.query(Files)
-        .filter(Files.id == source_file_id)
-        .update(row_data, synchronize_session=False)
-    )
-    if updated == 0 and source_path:
-        updated = (
-            db.session.query(Files)
-            .filter(Files.filepath == source_path)
-            .update(row_data, synchronize_session=False)
-        )
-    if updated == 0:
-        updated = (
-            db.session.query(Files)
-            .filter(Files.filepath == output_file)
-            .update(row_data, synchronize_session=False)
-        )
+    # A watcher can index the output while compression is running. Write first
+    # so SQLite serializes competing inserts even when no output row exists yet.
+    outputs = Files.query.filter_by(filepath=output_file)
+    indexed = outputs.update(row_data, synchronize_session=False)
+    source = Files.query.filter_by(filepath=source_path).one_or_none()
+    if indexed:
+        output = outputs.populate_existing().one()
+        if source is not None:
+            output.download_count = (output.download_count or 0) + (source.download_count or 0)
+            source_apps = set(source_apps).union(source.apps)
+            db.session.delete(source)
+    elif source is not None:
+        output = source
+        for key, value in row_data.items():
+            setattr(output, key, value)
+    else:
+        output = Files(**row_data)
+        db.session.add(output)
 
-    if updated > 0:
-        for app in source_apps:
-            app.owned = True
-        return
+    if not output.identified and (source is None or source.identified):
+        output.identified = True
+        output.identification_error = None
+        output.multicontent = source_multicontent
+        output.nb_content = source_nb_content
+        output.identification_type = source_identification_type
+        output.identification_attempts = source_identification_attempts
+        output.last_attempt = source_last_attempt
 
-    new_file = Files(
-        filepath=output_file,
-        library_id=source_library_id,
-        folder=folder,
-        filename=os.path.basename(output_file),
-        extension=output_ext,
-        size=os.path.getsize(output_file),
-        compressed=True,
-        multicontent=source_multicontent,
-        nb_content=source_nb_content,
-        identified=True,
-        identification_type=source_identification_type,
-        identification_attempts=source_identification_attempts,
-        last_attempt=source_last_attempt
-    )
-    db.session.add(new_file)
-    db.session.flush()
     for app in source_apps:
-        if new_file not in app.files:
-            app.files.append(new_file)
-        app.owned = True
+        if app not in output.apps:
+            output.apps.append(app)
+    db.session.flush()
+    _sync_apps_owned_flags(app_ids=[app.id for app in output.apps])
+    db.session.commit()
+
 
 def _normalize_naming_templates(raw_templates):
     default_templates = (
@@ -2573,7 +2563,6 @@ def convert_to_nsz(command_template, delete_original=True, dry_run=False, verbos
                 log_cb('Conversion cancelled.')
             break
         source_path = str(file_entry.filepath or '')
-        source_file_id = file_entry.id
         source_library_id = file_entry.library_id
         source_multicontent = file_entry.multicontent
         source_nb_content = file_entry.nb_content
@@ -2713,11 +2702,7 @@ def convert_to_nsz(command_template, delete_original=True, dry_run=False, verbos
 
             output_ext = os.path.splitext(output_file)[1].lstrip('.').lower() or 'nsz'
             if delete_original:
-                old_path = source_path
-                if os.path.exists(old_path):
-                    os.remove(old_path)
                 _replace_or_create_converted_file_row(
-                    source_file_id=source_file_id,
                     source_path=source_path,
                     output_file=output_file,
                     source_library_id=source_library_id,
@@ -2729,12 +2714,10 @@ def convert_to_nsz(command_template, delete_original=True, dry_run=False, verbos
                     source_last_attempt=source_last_attempt,
                     source_apps=source_apps
                 )
-                for app in source_apps:
-                    app.owned = True
-                _sync_apps_owned_flags(app_ids=[app.id for app in source_apps if app and app.id is not None])
-                db.session.commit()
                 results['mutated'] = True
-                add_detail(f"Converted and replaced: {old_path} -> {output_file}.")
+                if os.path.exists(source_path):
+                    os.remove(source_path)
+                add_detail(f"Converted and replaced: {source_path} -> {output_file}.")
             else:
                 library_path = get_library_path(source_library_id)
                 folder = _compute_relative_folder(library_path, output_file)
@@ -2840,7 +2823,6 @@ def convert_single_to_nsz(file_id, command_template, delete_original=True, dry_r
         results['success'] = False
         results['errors'].append('NUP files cannot be converted to NSZ.')
         return results
-    source_file_id = file_entry.id
     source_library_id = file_entry.library_id
     source_multicontent = file_entry.multicontent
     source_nb_content = file_entry.nb_content
@@ -2989,11 +2971,7 @@ def convert_single_to_nsz(file_id, command_template, delete_original=True, dry_r
 
         output_ext = os.path.splitext(output_file)[1].lstrip('.').lower() or 'nsz'
         if delete_original:
-            old_path = source_path
-            if os.path.exists(old_path):
-                os.remove(old_path)
             _replace_or_create_converted_file_row(
-                source_file_id=source_file_id,
                 source_path=source_path,
                 output_file=output_file,
                 source_library_id=source_library_id,
@@ -3005,13 +2983,11 @@ def convert_single_to_nsz(file_id, command_template, delete_original=True, dry_r
                 source_last_attempt=source_last_attempt,
                 source_apps=source_apps
             )
-            for app in source_apps:
-                app.owned = True
-            _sync_apps_owned_flags(app_ids=[app.id for app in source_apps if app and app.id is not None])
-            db.session.commit()
             results['mutated'] = True
+            if os.path.exists(source_path):
+                os.remove(source_path)
             if verbose:
-                results['details'].append(f"Converted and replaced: {old_path} -> {output_file}.")
+                results['details'].append(f"Converted and replaced: {source_path} -> {output_file}.")
         else:
             library_path = get_library_path(source_library_id)
             folder = _compute_relative_folder(library_path, output_file)
