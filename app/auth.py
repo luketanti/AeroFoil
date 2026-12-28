@@ -11,6 +11,7 @@ import hashlib
 import logging
 import threading
 import time
+from urllib.parse import unquote
 
 # Retrieve main logger
 logger = logging.getLogger('main')
@@ -775,12 +776,23 @@ def init_users(app):
         if os.environ.get('USER_GUEST_NAME') is not None:
             init_user_from_environment(environment_name="USER_GUEST", admin=False)
 
+def _safe_login_destination(target: str) -> str:
+    if not target.startswith('/'):
+        return '/'
+
+    # Reject ambiguous separators and controls, but preserve URL encoding in Location.
+    decoded = unquote(target)
+    if decoded.startswith('//') or '\\' in decoded or not decoded.isprintable():
+        return '/'
+    return target
+
+
 @auth_blueprint.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
         next_url = request.args.get('next', '')
         if current_user.is_authenticated:
-            return redirect(next_url if len(next_url) else '/')
+            return redirect(_safe_login_destination(next_url))
         if not admin_account_created():
             app_settings = {}
             try:
@@ -851,7 +863,7 @@ def login():
     login_user(user, remember=remember)
     _log_login_event('login_success', username=username, ok=True, status_code=200, window_s=0)
 
-    return redirect(next_url if len(next_url) else '/')
+    return redirect(_safe_login_destination(next_url))
 
 @auth_blueprint.route('/profile')
 @login_required
