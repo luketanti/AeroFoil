@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from flask import g
+
 
 _IMPORT_ERROR = None
 flask_app = None
@@ -117,6 +119,10 @@ class ShopTinfoilPayloadTests(unittest.TestCase):
             )
         )
 
+        def basic_auth(_request):
+            g.basic_auth_user = frozen_user
+            return False, 'Account frozen by admin.', False
+
         @tinfoil_access
         def protected_endpoint():
             return 'unreachable'
@@ -132,7 +138,7 @@ class ShopTinfoilPayloadTests(unittest.TestCase):
             with (
                 patch('app.app._maybe_sync_request_settings', return_value=None),
                 patch('app.app.app_settings', {'shop': shop_settings}),
-                patch('app.app.basic_auth', return_value=(False, 'Account frozen by admin.', False)),
+                patch('app.app.basic_auth', basic_auth),
                 patch('app.app.User', fake_user_model),
             ):
                 response = protected_endpoint()

@@ -1,0 +1,12 @@
+{
+    "id": "personal_shelf",
+    "version": "1.0.0",
+    "api": 1,
+    "settings": {
+        "track_activity": {
+            "type": "boolean",
+            "label": "Count new requests, save backups and library uploads on Activity",
+            "default": false
+        }
+    }
+}

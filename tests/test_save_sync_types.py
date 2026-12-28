@@ -33,7 +33,8 @@ def load_save_routes():
                  (node.name.startswith(('_save_sync_', '_normalize_save_')) or node.name in names)]
     for node in functions:
         node.decorator_list = []
-    namespace = dict(os=os, json=json, re=re, secrets=secrets, shutil=shutil,
+    from app.addons import Addons
+    namespace = dict(addons=Addons(), os=os, json=json, re=re, secrets=secrets, shutil=shutil,
                      time=time, zipfile=zipfile, logger=logging.getLogger(__name__),
                      request=request, g=g, jsonify=jsonify,
                      send_from_directory=send_from_directory, secure_filename=secure_filename,
@@ -62,7 +63,7 @@ class SaveTypeTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.ns = load_save_routes()
         self.ns['SAVE_SYNC_DIR'] = self.scratch.name
-        self.user = SimpleNamespace(user='example-user', id=1)
+        self.user = SimpleNamespace(user='example-user', id=1, addon_key='a' * 32)
         self.app = Flask(__name__)
         self.app.testing = True
         self.app.before_request(lambda: setattr(g, 'save_sync_user', self.user))
@@ -156,9 +157,20 @@ class SaveTypeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(os.listdir(self.scratch.name), [])
 
+    def test_save_events_only_after_success(self):
+        from unittest.mock import Mock
+        emit = self.ns["addons"].emit = Mock()
+        saved = self.upload("device", b"fixture")
+        fields = {"title_id": TITLE, "save_type": "device", "save_id": saved["save_id"]}
+        emit.assert_called_once_with("saves.created", dict(fields, size=saved["size"]))
+        emit.reset_mock()
+        self.assertEqual(self.client.delete(saved["delete_url"]).status_code, 200)
+        self.assertEqual(self.client.delete(saved["delete_url"]).status_code, 404)
+        emit.assert_called_once_with("saves.deleted", fields)
+
     def test_backup_ownership_remains_separate_from_save_type(self):
         saved = self.upload('device', b'private-data')
-        self.user = SimpleNamespace(user='other-user', id=2)
+        self.user = SimpleNamespace(user='other-user', id=2, addon_key='b' * 32)
         self.assertEqual(self.client.get(saved['download_url']).status_code, 404)
         self.assertEqual(self.client.delete(saved['delete_url']).status_code, 404)
         self.assertEqual(self.client.get('/api/saves/list?save_types=1').get_json()['saves'], [])

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+{% include 'nav.html' %}
+{% for url in styles %}<link rel="stylesheet" href="{{ url }}">{% endfor %}
+<main class="container py-4" id="addonPage" data-addon="{{ addon_id }}" data-api="{{ request.script_root }}/addons/{{ addon_id }}/api/">
+    <h1 class="h3 mb-4">{{ title }}</h1>
+    {% for component in components %}
+        {% if component.type == "button" %}
+        <button type="button" class="btn btn-primary" data-endpoint="{{ url_for('addon_ui.invoke', name=addon_id, kind='api', key=component.endpoint) }}">{{ component.label }}</button>
+        <div class="my-2" role="status"></div>
+        {% elif component.type == "metric" %}
+        <div class="card card-body mb-3"><span class="text-body-secondary">{{ component.label }}</span><strong class="fs-4">{{ component.value }}</strong></div>
+        {% else %}
+        <p>{{ component.value }}</p>
+        {% endif %}
+    {% endfor %}
+    {{ addon_fragment|safe }}
+</main>
+{% for url in scripts %}<script src="{{ url }}"></script>{% endfor %}
+{% endblock %}

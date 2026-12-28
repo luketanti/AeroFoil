@@ -1,4 +1,4 @@
-FROM python:3.11-slim AS builder
+FROM python:3.11-slim-trixie AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -24,7 +24,7 @@ RUN pip install --upgrade pip \
     && pip wheel --wheel-dir /wheels --requirement /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
 
-FROM python:3.11-slim
+FROM python:3.11-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -33,8 +33,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Runtime dependencies only.
-RUN apt-get update \
+# Debian ships RAR support separately from the plugin-capable 7z executable.
+RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
+        7zip 7zip-rar \
         bash \
         git \
         sudo \
@@ -44,6 +47,7 @@ RUN apt-get update \
         libcairo2 \
         libpango-1.0-0 \
         libgdk-pixbuf-2.0-0 \
+    && 7z i | grep -Eq '[[:space:]]Rar5[[:space:]]' \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
@@ -62,5 +66,8 @@ RUN sed -i 's/\r$//' /app/run.sh \
 # Commit-specific version metadata must not invalidate dependency layers.
 ARG AEROFOIL_VERSION
 ENV AEROFOIL_VERSION="${AEROFOIL_VERSION}"
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python", "/app/healthcheck.py"]
 
 ENTRYPOINT ["/app/run.sh"]

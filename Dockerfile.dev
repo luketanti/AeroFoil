@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.11-slim-trixie
 
 ARG AEROFOIL_VERSION=dev
 ENV AEROFOIL_VERSION="${AEROFOIL_VERSION}" \
@@ -9,8 +9,11 @@ ENV AEROFOIL_VERSION="${AEROFOIL_VERSION}" \
 RUN mkdir /app
 
 # Runtime and build dependencies for Python packages with native extensions
-RUN apt-get update \
+# Debian ships RAR support separately from the plugin-capable 7z executable.
+RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
+        7zip 7zip-rar \
         bash \
         git \
         sudo \
@@ -29,6 +32,7 @@ RUN apt-get update \
         libcairo2-dev \
         libpango1.0-dev \
         libgdk-pixbuf-2.0-dev \
+    && 7z i | grep -Eq '[[:space:]]Rar5[[:space:]]' \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy run.sh to /run.sh instead of /app/run.sh so it won't be overridden by volume mount
@@ -57,6 +61,9 @@ RUN sed -i 's/\r$//' /run.sh && chmod +x /run.sh
 RUN mkdir -p /app/data
 
 WORKDIR /app
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python", "/app/healthcheck.py"]
 
 ENTRYPOINT [ "/run.sh" ]
 

@@ -2,286 +2,291 @@
 {% block content %}
 {% include 'nav.html' %}
 
+{% macro option(id, label, checked=false) %}
+    <div class="form-check mb-0">
+        <input class="form-check-input" type="checkbox" id="{{ id }}"{% if checked %} checked{% endif %}>
+        <label class="form-check-label" for="{{ id }}">{{ label }}</label>
+    </div>
+{% endmacro %}
+
+{% macro task(title, description, button_id, action, label, prefix='', danger=false) %}
+    <section class="manage-task" aria-labelledby="{{ button_id }}Title">
+        <div>
+            <h3 class="h6 mb-1" id="{{ button_id }}Title">{{ title }}</h3>
+            <p class="small text-body-secondary mb-0">{{ description }}</p>
+            {% if prefix %}
+            <div class="d-flex flex-wrap gap-3 small mt-2">
+                {{ option(prefix ~ 'DryRun', 'Dry run', true) }}
+                {{ option(prefix ~ 'Verbose', 'Verbose') }}
+            </div>
+            {% endif %}
+        </div>
+        <button type="button" class="btn btn-{{ 'outline-danger' if danger else 'primary' }}"
+            id="{{ button_id }}" onclick="{{ action }}()">{{ label }}</button>
+    </section>
+{% endmacro %}
+
 <style>
-    #manageDiagnosticsResizeShell {
-        height: 280px;
-        min-height: 180px;
-        min-width: 320px;
-        resize: both;
-        overflow: auto;
-        border: 1px solid var(--bs-border-color);
-        border-radius: 0.375rem;
-        background: var(--bs-body-bg);
+    .manage-grid {
+        display: grid;
+        gap: 1.25rem;
+        grid-template-columns: minmax(0, 1fr);
+        align-items: start;
+        overflow-wrap: anywhere;
     }
 
-    #manageDiagnosticsResizeShell.diagnostics-expanded {
-        height: clamp(360px, 60vh, 900px);
+    .manage-column {
+        display: flex;
+        flex-direction: column;
+        gap: 1.25rem;
+        min-width: 0;
+    }
+
+    .manage-panel {
+        padding: clamp(1rem, 2vw, 1.5rem);
+        container-type: inline-size;
+    }
+
+    .manage-panel .btn-outline-danger {
+        --bs-btn-color: var(--bs-danger-text-emphasis);
+    }
+
+    .manage-panel .btn-outline-secondary {
+        --bs-btn-color: var(--bs-secondary-color);
+    }
+
+    .manage-panel h2 {
+        display: flex;
+        align-items: center;
+        gap: .65rem;
+        margin: 0;
+        font-size: 1.2rem;
+    }
+
+    .manage-panel h2 i {
+        color: var(--bs-primary-text-emphasis);
+    }
+
+    .manage-task {
+        display: grid;
+        align-items: center;
+        gap: 1rem;
+        padding-top: 1.25rem;
+    }
+
+    .manage-task + .manage-task {
+        border-top: 1px solid var(--bs-border-color-translucent);
+        margin-top: 1.25rem;
+    }
+
+    .manage-options {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: .65rem 1rem;
+    }
+
+    .manage-grid .form-select {
+        text-overflow: ellipsis;
+        min-width: 0;
+    }
+
+    #manageOutput, #manageDiagnosticsResizeShell {
+        padding: .875rem;
+        background: rgba(0, 0, 0, .35);
+        border: 1px solid var(--bs-border-color-translucent);
+        border-radius: .5rem;
+        overflow: auto;
+    }
+
+    #manageOutput {
+        min-height: 6rem;
+        max-height: 22rem;
+        white-space: pre-wrap;
+    }
+
+    #manageOutput:empty::before {
+        content: "Task output will appear here.";
+        color: var(--bs-secondary-color);
+    }
+
+    #manageJobHistory {
+        max-height: 16rem;
+        overflow: auto;
+    }
+
+    #manageJobHistory li + li {
+        border-top: 1px solid var(--bs-border-color-translucent);
+        margin-top: .75rem;
+        padding-top: .75rem;
+    }
+
+    .manage-grid > .manage-panel {
+        grid-column: 1 / -1;
+    }
+
+    #manageDiagnosticsResizeShell {
+        width: 100%;
+        min-width: min(16rem, 100%);
+        max-width: 100%;
+        height: 280px;
+        min-height: 180px;
+        resize: both;
     }
 
     #manageDiagnostics {
-        width: 100%;
-        height: 100%;
-        margin: 0;
-        border: 0;
-        background: transparent;
+        overflow: visible;
+    }
+
+    #manageDiagnosticsResizeShell.diagnostics-expanded {
+        width: 100% !important;
+        height: clamp(360px, 60vh, 900px) !important;
+    }
+
+    @container (min-width: 28rem) {
+        .manage-task {
+            grid-template-columns: minmax(0, 1fr) 11rem;
+            gap: 1.5rem;
+        }
+    }
+
+    @container (max-width: 19rem) {
+        .manage-options {
+            grid-template-columns: 1fr;
+        }
+    }
+
+    @media (min-width: 992px) {
+        .manage-grid {
+            grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+        }
     }
 </style>
 
-<div class="container-fluid setting-body">
-    <div class="row">
-        <div class="col">
-            <div class="settings-container container mt-3">
-                <div class="d-flex align-items-center justify-content-between gap-3 flex-wrap">
-                    <div>
-                        <h2 class="pb-2">Manage</h2>
-                        <p class="text-muted">Library maintenance actions and converter jobs.</p>
-                    </div>
-                    <div class="d-flex align-items-center gap-2">
-                        <span class="badge text-bg-secondary" id="manageHealthBadge">Checking converter...</span>
-                    </div>
+<main class="container py-4">
+    <header class="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-4">
+        <h1 class="h2 mb-0">Manage</h1>
+        <a class="d-lg-none small" href="#manageTasks">View task output</a>
+        <span class="badge rounded-pill text-bg-secondary px-3 py-2" id="manageHealthBadge">Checking converter...</span>
+    </header>
+    <div data-addon-slot="manage"></div>
+    <div id="manageAlert" class="alert alert-info d-none mb-3 text-break" role="alert"></div>
+
+    <div class="manage-grid">
+        <div class="manage-column">
+            <section class="card manage-panel">
+                <h2><i class="bi bi-folder2-open" aria-hidden="true"></i>Library maintenance</h2>
+                {{ task('Library scan', 'Check all configured libraries for new files.',
+                        'scanLibraryBtn', 'scanLibrary', 'Scan library') }}
+                {{ task('Organization', 'Rename identified files and sort them into folders.',
+                        'organizeLibraryBtn', 'organizeLibrary', 'Organize library', 'organize') }}
+            </section>
+
+            <section class="card manage-panel">
+                <h2><i class="bi bi-trash3" aria-hidden="true"></i>Cleanup</h2>
+                <p class="small text-body-secondary mt-2 mb-0">Dry runs preview changes without deleting files. Cleanup skips NUP packs.</p>
+                {{ task('Older updates', 'Keep only the latest update you own for each title.',
+                        'deleteUpdatesBtn', 'promptDeleteOlderUpdates', 'Delete older updates', 'deleteUpdates', true) }}
+                {{ task('Orphaned updates and DLC', 'Remove updates and DLC for titles missing the base game.',
+                        'deleteOrphanedAddonsBtn', 'promptDeleteOrphanedAddons', 'Delete orphan files', 'deleteOrphaned', true) }}
+                {{ task('Duplicate files', 'Keep one file per app ID and version, even when file extensions differ.',
+                        'deleteDuplicatesBtn', 'promptDeleteDuplicates', 'Delete duplicates', 'deleteDuplicates', true) }}
+            </section>
+        </div>
+
+        <div class="manage-column">
+            <section class="card manage-panel">
+                <h2><i class="bi bi-file-earmark-zip" aria-hidden="true"></i>NSZ conversion</h2>
+                <div class="nav nav-pills nav-fill bg-dark rounded p-1 my-3" role="tablist" aria-label="Conversion scope">
+                    {% for mode, label in [('single', 'Single file'), ('batch', 'Batch')] %}
+                    <button class="nav-link{{ ' active' if loop.first }}" type="button" role="tab"
+                        id="{{ mode }}Tab" data-bs-toggle="pill" data-bs-target="#{{ mode }}Conversion"
+                        aria-controls="{{ mode }}Conversion" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ label }}</button>
+                    {% endfor %}
                 </div>
-
-                <div id="manageAlert" class="alert alert-info d-none mb-3" role="alert"></div>
-
-                <div class="row g-3">
-                    <div class="col-xl-8 col-lg-12">
-                        <div class="card mb-3">
-                            <div class="card-body">
-                                <div class="d-flex align-items-center justify-content-between mb-3">
-                                    <div>
-                                        <h5 class="card-title mb-1">Maintenance</h5>
-                                        <div class="text-muted small">Organize and clean up your libraries.</div>
-                                    </div>
-                                </div>
-                                <div class="vstack gap-3">
-                                    <div class="border rounded p-3">
-                                        <div class="fw-semibold">Library organization</div>
-                                        <div class="text-muted small mb-2">Rename and organize identified content into structured folders.</div>
-                                        <div class="d-flex flex-wrap gap-3 align-items-center">
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="organizeDryRun" checked>
-                                                <label class="form-check-label" for="organizeDryRun">Dry run</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="organizeVerbose">
-                                                <label class="form-check-label" for="organizeVerbose">Verbose</label>
-                                            </div>
-                                            <button type="button" id="organizeLibraryBtn" class="btn btn-primary ms-auto"
-                                                onClick='organizeLibrary()'>Organize library</button>
-                                        </div>
-                                    </div>
-                                    <div class="border rounded p-3">
-                                        <div class="fw-semibold">Library scan</div>
-                                        <div class="text-muted small mb-2">Scan configured libraries for new files.</div>
-                                        <div class="d-flex flex-wrap gap-3 align-items-center">
-                                            <button type="button" id="scanLibraryBtn" class="btn btn-outline-primary ms-auto"
-                                                onClick='scanLibrary()'>Scan library</button>
-                                        </div>
-                                    </div>
-                                    <div class="border rounded p-3">
-                                        <div class="fw-semibold">Delete older updates</div>
-                                        <div class="text-muted small mb-2">Keep the latest owned update per title and remove older update files.</div>
-                                        <div class="d-flex flex-wrap gap-3 align-items-center">
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="deleteUpdatesDryRun" checked>
-                                                <label class="form-check-label" for="deleteUpdatesDryRun">Dry run</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="deleteUpdatesVerbose">
-                                                <label class="form-check-label" for="deleteUpdatesVerbose">Verbose</label>
-                                            </div>
-                                            <button type="button" id="deleteUpdatesBtn" class="btn btn-danger ms-auto"
-                                                onClick='promptDeleteOlderUpdates()'>Delete older updates</button>
-                                        </div>
-                                    </div>
-                                    <div class="border rounded p-3">
-                                        <div class="fw-semibold">Delete orphaned updates and DLC</div>
-                                        <div class="text-muted small mb-2">Remove owned updates and DLC files whose parent title has no owned base game.</div>
-                                        <div class="d-flex flex-wrap gap-3 align-items-center">
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="deleteOrphanedDryRun" checked>
-                                                <label class="form-check-label" for="deleteOrphanedDryRun">Dry run</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="deleteOrphanedVerbose">
-                                                <label class="form-check-label" for="deleteOrphanedVerbose">Verbose</label>
-                                            </div>
-                                            <button type="button" id="deleteOrphanedAddonsBtn" class="btn btn-danger ms-auto"
-                                                onClick='promptDeleteOrphanedAddons()'>Delete orphaned updates and DLC</button>
-                                        </div>
-                                    </div>
-                                    <div class="border rounded p-3">
-                                        <div class="fw-semibold">Delete duplicates</div>
-                                        <div class="text-muted small mb-2">Keep one owned file per app ID/version and remove duplicate file entries, even across different extensions.</div>
-                                        <div class="d-flex flex-wrap gap-3 align-items-center">
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="deleteDuplicatesDryRun" checked>
-                                                <label class="form-check-label" for="deleteDuplicatesDryRun">Dry run</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="deleteDuplicatesVerbose">
-                                                <label class="form-check-label" for="deleteDuplicatesVerbose">Verbose</label>
-                                            </div>
-                                            <button type="button" id="deleteDuplicatesBtn" class="btn btn-danger ms-auto"
-                                                onClick='promptDeleteDuplicates()'>Delete duplicates</button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
+                <label class="form-label small" for="convertLibrarySelect">Library</label>
+                <select class="form-select" id="convertLibrarySelect"></select>
+                <div class="tab-content">
+                    {% for mode, prefix in [('single', 'convertSingle'), ('batch', 'convert')] %}
+                    <div class="tab-pane{{ ' active' if loop.first }}" role="tabpanel"
+                        id="{{ mode }}Conversion" aria-labelledby="{{ mode }}Tab">
+                        {% if loop.first %}
+                        <label for="convertSingleSelect" class="form-label small mt-3">NSP or XCI file</label>
+                        <div class="input-group">
+                            <select class="form-select" id="convertSingleSelect">
+                                <option value="">Loading files...</option>
+                            </select>
+                            <button class="btn btn-outline-secondary" type="button" id="refreshConvertiblesBtn"
+                                onclick="loadConvertibleFiles()" aria-label="Refresh files" title="Refresh files">
+                                <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+                            </button>
                         </div>
-
-                        <div class="card mb-3">
-                            <div class="card-body">
-                                <div class="d-flex align-items-center justify-content-between mb-3">
-                                    <div>
-                                        <h5 class="card-title mb-1">Conversion</h5>
-                                        <div class="text-muted small">Convert NSP/XCI to NSZ using your configured tool.</div>
-                                    </div>
-                                </div>
-                                <div class="vstack gap-3">
-                                    <div class="border rounded p-3">
-                                        <label for="convertSingleSelect" class="form-label fw-semibold">Manual single-file conversion</label>
-                                        <div class="input-group">
-                                            <select class="form-select" id="convertSingleSelect">
-                                                <option value="">Loading files...</option>
-                                            </select>
-                                            <button class="btn btn-outline-secondary" type="button" id="refreshConvertiblesBtn"
-                                                onClick="loadConvertibleFiles()">Refresh</button>
-                                            <button class="btn btn-outline-warning" type="button" id="convertSingleBtn"
-                                                onClick="convertSingleFile()">Convert selected</button>
-                                        </div>
-                                        <div class="d-flex flex-wrap gap-3 align-items-center mt-2">
-                                            <div class="input-group" style="max-width: 180px;">
-                                                <span class="input-group-text">Threads</span>
-                                                <input type="number" min="1" class="form-control" id="convertSingleThreadsInput" placeholder="Auto">
-                                            </div>
-                                            <div class="input-group" style="max-width: 200px;">
-                                                <span class="input-group-text">Timeout</span>
-                                                <input type="number" min="1" class="form-control" id="convertSingleTimeoutInput" placeholder="sec">
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertSingleDeleteOriginal" checked>
-                                                <label class="form-check-label" for="convertSingleDeleteOriginal">Delete original</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertSingleDryRun" checked>
-                                                <label class="form-check-label" for="convertSingleDryRun">Dry run</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertSingleVerbose">
-                                                <label class="form-check-label" for="convertSingleVerbose">Verbose</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertSingleVerify" checked>
-                                                <label class="form-check-label" for="convertSingleVerify">Verify output</label>
-                                            </div>
-                                        </div>
-                                        <div class="form-text">Only NSP/XCI files are listed.</div>
-                                    </div>
-                                    <div class="border rounded p-3">
-                                        <div class="d-flex justify-content-between align-items-center mb-2">
-                                            <div class="fw-semibold mb-0">Batch conversion settings</div>
-                                            <button type="button" class="btn btn-sm btn-outline-secondary" id="convertBatchSettingsToggleBtn" data-bs-toggle="collapse" data-bs-target="#convertBatchSettingsCollapse" aria-expanded="false" aria-controls="convertBatchSettingsCollapse">
-                                                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em;">
-                                                    <path fill-rule="evenodd" d="M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z"/>
-                                                </svg>
-                                                Show
-                                            </button>
-                                        </div>
-                                        <div class="collapse" id="convertBatchSettingsCollapse">
-                                        <div class="d-flex flex-wrap gap-3 align-items-center">
-                                            <div class="input-group" style="max-width: 220px;">
-                                                <span class="input-group-text">Library</span>
-                                                <select class="form-select" id="convertLibrarySelect"></select>
-                                            </div>
-                                            <div class="input-group" style="max-width: 180px;">
-                                                <span class="input-group-text">Threads</span>
-                                                <input type="number" min="1" class="form-control" id="convertThreadsInput" placeholder="Auto">
-                                            </div>
-                                            <div class="input-group" style="max-width: 200px;">
-                                                <span class="input-group-text">Timeout</span>
-                                                <input type="number" min="1" class="form-control" id="convertTimeoutInput" placeholder="sec">
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertDeleteOriginal" checked>
-                                                <label class="form-check-label" for="convertDeleteOriginal">Delete original</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertDryRun" checked>
-                                                <label class="form-check-label" for="convertDryRun">Dry run</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertVerbose">
-                                                <label class="form-check-label" for="convertVerbose">Verbose</label>
-                                            </div>
-                                            <div class="form-check">
-                                                <input class="form-check-input" type="checkbox" id="convertVerify" checked>
-                                                <label class="form-check-label" for="convertVerify">Verify output</label>
-                                            </div>
-                                            <button type="button" id="convertNszBtn" class="btn btn-warning ms-auto"
-                                                onClick='convertToNsz()'>Start Library Conversion</button>
-                                        </div>
-                                        </div>
-                                    </div>
-                                </div>
+                        {% else %}
+                        <p class="small text-body-secondary mt-3">Convert all eligible NSP and XCI files in the selected libraries.</p>
+                        {% endif %}
+                        <div class="manage-options small my-3">
+                            <div>
+                                <label class="form-label" for="{{ prefix }}ThreadsInput">Threads</label>
+                                <input type="number" min="1" class="form-control" id="{{ prefix }}ThreadsInput" placeholder="Auto">
                             </div>
+                            <div>
+                                <label class="form-label" for="{{ prefix }}TimeoutInput">Timeout (seconds)</label>
+                                <input type="number" min="1" class="form-control" id="{{ prefix }}TimeoutInput">
+                            </div>
+                            {{ option(prefix ~ 'DryRun', 'Dry run', true) }}
+                            {{ option(prefix ~ 'Verbose', 'Verbose') }}
+                            {{ option(prefix ~ 'Verify', 'Verify output', true) }}
+                            {{ option(prefix ~ 'DeleteOriginal', 'Delete original', true) }}
                         </div>
+                        {% if loop.first %}
+                        <button class="btn btn-primary w-100" type="button" id="convertSingleBtn" onclick="convertSingleFile()">Convert selected file</button>
+                        {% else %}
+                        <button class="btn btn-warning w-100" type="button" id="convertNszBtn" onclick="convertToNsz()">Start batch conversion</button>
+                        {% endif %}
                     </div>
-                    <div class="col-xl-4 col-lg-12">
-                        <div class="card mb-3">
-                            <div class="card-body d-flex flex-column">
-                                <div class="d-flex align-items-center justify-content-between mb-2">
-                                    <h5 class="card-title mb-0">Task output</h5>
-                                    <div class="d-flex align-items-center gap-2">
-                                        <div class="form-check mb-0">
-                                            <input class="form-check-input" type="checkbox" id="manageHideSkippedOutputCheck">
-                                            <label class="form-check-label small" for="manageHideSkippedOutputCheck">Hide skipped lines</label>
-                                        </div>
-                                        <div class="btn-group">
-                                        <button class="btn btn-outline-secondary btn-sm" type="button" onClick="showManageOutput([])">Clear</button>
-                                        <button class="btn btn-outline-danger btn-sm" type="button" id="cancelJobBtn" onClick="promptCancelActiveJob()" disabled>Cancel</button>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="mb-2">
-                                    <div class="progress" style="height: 6px;">
-                                        <div id="manageProgressBar" class="progress-bar" role="progressbar" style="width: 0%;"></div>
-                                    </div>
-                                    <div id="manageProgressText" class="text-muted small mt-1"></div>
-                                    <div id="manageFileText" class="text-muted small"></div>
-                                    <div id="manageCompressionText" class="text-muted small"></div>
-                                </div>
-                                <pre id="manageOutput" class="mb-0 flex-grow-1"
-                                    style="max-height: 360px; overflow: auto;"></pre>
-                            </div>
-                        </div>
-                        <div class="card mb-3">
-                            <div class="card-body">
-                                <h5 class="card-title">Recent jobs</h5>
-                                <div id="manageJobHistory" class="small text-muted">No jobs yet.</div>
-                            </div>
-                        </div>
-                        <div class="card mb-3">
-                            <div class="card-body">
-                                <details id="manageDiagnosticsDetails">
-                                    <summary class="fw-semibold">Diagnostics</summary>
-                                    <div class="text-muted small mt-2 mb-2">Live memory and scan diagnostics.</div>
-                                    <div class="d-flex justify-content-end gap-2 mb-2">
-                                        <button class="btn btn-outline-secondary btn-sm" type="button" id="expandDiagnosticsBtn" onClick="toggleDiagnosticsExpand()">Expand</button>
-                                        <button class="btn btn-outline-secondary btn-sm" type="button" id="copyDiagnosticsBtn" onClick="copyDiagnostics()">Copy</button>
-                                    </div>
-                                    <div id="manageDiagnosticsResizeShell">
-                                        <pre id="manageDiagnostics" class="mb-0 small">Loading diagnostics...</pre>
-                                    </div>
-                                </details>
-                            </div>
-                        </div>
-                    </div>
+                    {% endfor %}
+                </div>
+            </section>
+        </div>
+
+        <section class="card manage-panel" id="manageTasks">
+            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+                <h2><i class="bi bi-terminal" aria-hidden="true"></i>Task output</h2>
+                <div class="d-flex gap-2">
+                    <button class="btn btn-outline-secondary btn-sm" type="button" onclick="showManageOutput([])">Clear</button>
+                    <button class="btn btn-outline-danger btn-sm" type="button" id="cancelJobBtn" onclick="promptCancelActiveJob()" disabled>Cancel</button>
                 </div>
             </div>
-        </div>
+            <div class="my-3 small">
+                <div class="progress mb-2" style="height: 6px;">
+                    <div id="manageProgressBar" class="progress-bar" role="progressbar" aria-label="Conversion progress" style="width: 0%;"></div>
+                </div>
+                <div id="manageProgressText"></div>
+                <div id="manageFileText" class="text-body-secondary"></div>
+                <div id="manageCompressionText" class="text-body-secondary"></div>
+            </div>
+            <pre id="manageOutput" class="mb-2"></pre>
+            <div class="small">{{ option('manageHideSkippedOutputCheck', 'Hide skipped lines') }}</div>
+        </section>
+
+        <section class="card manage-panel">
+            <h2><i class="bi bi-clock-history" aria-hidden="true"></i>Recent jobs</h2>
+            <div id="manageJobHistory" class="small text-body-secondary mt-3">No jobs yet.</div>
+        </section>
+
+        <details class="card manage-panel" id="manageDiagnosticsDetails">
+            <summary class="fw-semibold">Diagnostics</summary>
+            <div class="d-flex align-items-center flex-wrap gap-2 my-3">
+                <span class="text-body-secondary small me-auto">Live memory and scan diagnostics</span>
+                <button class="btn btn-outline-secondary btn-sm" type="button" id="expandDiagnosticsBtn" onclick="toggleDiagnosticsExpand()">Expand</button>
+                <button class="btn btn-outline-secondary btn-sm" type="button" id="copyDiagnosticsBtn" onclick="copyDiagnostics()">Copy</button>
+            </div>
+            <div id="manageDiagnosticsResizeShell">
+                <pre id="manageDiagnostics" class="mb-0 small">Loading diagnostics...</pre>
+            </div>
+        </details>
     </div>
-</div>
+</main>
+
 
 <div class="modal fade" id="manageConfirmModal" tabindex="-1" aria-labelledby="manageConfirmModalLabel" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
@@ -851,14 +856,16 @@
                 $('#manageJobHistory').text('No jobs yet.');
                 return;
             }
-            const lines = jobs.map(job => {
-                const status = job['status'];
-                const summary = job['summary'] || {};
-                const converted = summary['converted'] || 0;
-                const skipped = summary['skipped'] || 0;
-                return `${new Date(job['created_at'] * 1000).toLocaleString()} - ${status} (converted ${converted}, skipped ${skipped})`;
+            const list = $('<ul class="list-unstyled mb-0">');
+            jobs.forEach(job => {
+                const summary = job.summary || {};
+                const row = $('<li>').appendTo(list);
+                const header = $('<div class="d-flex flex-wrap justify-content-between gap-1">').appendTo(row);
+                $('<strong class="text-body text-capitalize">').text(job.status || 'Unknown').appendTo(header);
+                $('<span>').text(new Date(job.created_at * 1000).toLocaleString()).appendTo(header);
+                $('<div>').text(`${summary.converted || 0} converted · ${summary.skipped || 0} skipped`).appendTo(row);
             });
-            $('#manageJobHistory').text(lines.join('\n'));
+            $('#manageJobHistory').empty().append(list);
         });
     }
 
@@ -1169,12 +1176,6 @@
             } else if (!showVerboseOutput) {
                 $('#manageOutput').text('');
             }
-        });
-        $('#convertBatchSettingsCollapse').on('show.bs.collapse', function () {
-            $('#convertBatchSettingsToggleBtn').html('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em;"><path fill-rule="evenodd" d="M1.646 11.354a.5.5 0 0 0 .708 0L8 5.707l5.646 5.647a.5.5 0 0 0 .708-.708l-6-6a.5.5 0 0 0-.708 0l-6 6a.5.5 0 0 0 0 .708z"/></svg> Hide');
-        });
-        $('#convertBatchSettingsCollapse').on('hide.bs.collapse', function () {
-            $('#convertBatchSettingsToggleBtn').html('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em;"><path fill-rule="evenodd" d="M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z"/></svg> Show');
         });
         $.getJSON("/api/manage/jobs?limit=1", function (result) {
             if (!result['success']) {

@@ -13,6 +13,12 @@ import logging
 logger = logging.getLogger('main')
 
 
+def library_contains(directory, path):
+    root = os.path.normcase(os.path.normpath(directory))
+    candidate = os.path.normcase(os.path.normpath(path))
+    return candidate.startswith(os.path.join(root, ''))
+
+
 class Watcher:
     def __init__(self, callback):
         self.directories = set()  # Use a set to store directories
@@ -230,10 +236,11 @@ class Handler(FileSystemEventHandler):
         self._check_file_stability()
 
     def on_any_event(self, event):
-        for directory in self.directories:
-            if event.src_path.startswith(directory):
-                try:
-                    self.collect_event(event, directory)
-                except Exception:
-                    logger.exception('Failed to process library filesystem event: %s', event)
-                break
+        matches = [directory for directory in self.directories if library_contains(directory, event.src_path)]
+        if not matches:
+            return
+        directory = max(matches, key=lambda path: len(os.path.normpath(path)))
+        try:
+            self.collect_event(event, directory)
+        except Exception:
+            logger.exception('Failed to process library filesystem event: %s', event)

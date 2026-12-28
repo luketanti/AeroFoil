@@ -17,6 +17,7 @@ import datetime
 import threading
 import time
 import atexit
+import uuid
 from app.constants import *
 
 # Retrieve main logger
@@ -99,6 +100,11 @@ class Libraries(db.Model):
     last_scan = db.Column(db.DateTime)
 
 class Files(db.Model):
+    @classmethod
+    def nup_filter(cls):
+        name = func.lower(cls.filename)
+        return or_(name.endswith('.nup'), name.endswith('.nup.hdf'))
+
     id = db.Column(db.Integer, primary_key=True)
     library_id = db.Column(db.Integer, db.ForeignKey('libraries.id', ondelete="CASCADE"), nullable=False)
     filepath = db.Column(db.String, unique=True, nullable=False)
@@ -187,6 +193,7 @@ class User(UserMixin, db.Model):
     # ESRB age cap (TitleDB minimum-age int). NULL = unrestricted.
     max_rating = db.Column(db.Integer)
     client_uid = db.Column(db.String)
+    addon_key = db.Column(db.String(32), default=lambda: uuid.uuid4().hex)
     last_login_at = db.Column(db.DateTime)
     last_login_ip = db.Column(db.String)
     last_login_country = db.Column(db.String)
@@ -194,19 +201,19 @@ class User(UserMixin, db.Model):
 
     @property
     def is_admin(self):
-        return self.admin_access
+        return self.has_admin_access()
 
     def has_shop_access(self):
         return bool(self.shop_access) and not bool(self.frozen)
 
     def has_backup_access(self):
-        return self.backup_access
+        return bool(self.backup_access) and not bool(self.frozen)
 
     def has_cheat_access(self):
         return bool(self.cheat_access) and self.has_shop_access()
     
     def has_admin_access(self):
-        return self.admin_access
+        return bool(self.admin_access) and not bool(self.frozen)
 
     def has_access(self, access):
         if access == 'admin':
@@ -807,6 +814,7 @@ def get_all_apps():
             Apps.app_version.label('app_version'),
             Apps.app_type.label('app_type'),
             Apps.owned.label('owned'),
+            Apps.ignored.label('ignored'),
             func.coalesce(size_subquery.c.size, 0).label('size'),
         )
         .outerjoin(Titles, Apps.title_id == Titles.id)
@@ -827,6 +835,7 @@ def get_all_apps():
             "app_version": row.app_version,
             "app_type": row.app_type,
             "owned": row.owned,
+            "ignored": row.ignored,
             "size": int(row.size or 0),
         })
     if missing_title_refs:
@@ -843,7 +852,7 @@ def get_files_with_identification_from_library(library_id, identification_type):
     return Files.query.filter_by(library_id=library_id, identification_type=identification_type).all()
 
 def get_shop_files():
-    results = Files.query.all()
+    results = Files.query.filter(~Files.nup_filter()).all()
     shop_files = [{
         "id": file.id,
         "filename": file.filename,
@@ -854,9 +863,18 @@ def get_shop_files():
 def get_libraries():
     return Libraries.query.all()
 
+def library_available(path):
+    """Optionally require a marker on the backing volume, beyond the mount point."""
+    if not path or not os.path.isdir(path):
+        return False
+    required = os.getenv('AEROFOIL_REQUIRE_LIBRARY_MARKER', '').strip().lower() in ('1', 'true', 'yes')
+    return not required or os.path.isfile(os.path.join(path, '.aerofoil-library'))
+
+
 def get_libraries_path():
+    # Callers import into these or drop their missing files, so skip unavailable libraries.
     libraries = Libraries.query.all()
-    return [l.path for l in libraries]
+    return [l.path for l in libraries if library_available(l.path)]
 
 def add_library(library_path):
     stmt = insert(Libraries).values(path=library_path).on_conflict_do_nothing()
@@ -905,7 +923,10 @@ def iter_library_file_paths(library_id, batch_size=2000):
 
 def _files_to_identify_query(library_id, include_filename_retry=False, include_orphaned=False):
     query = db.session.query(Files.id).filter(Files.library_id == library_id)
-    predicates = [Files.identified.is_(False)]
+    # Revisit standalone packs indexed before merged-program detection once.
+    legacy_update = and_(Files.identification_type == 'nup', Files.nb_content == 1,
+                         Files.apps.any(Apps.app_type == APP_TYPE_UPD))
+    predicates = [Files.identified.is_(False), legacy_update]
     if include_filename_retry:
         predicates.append(Files.identification_type == 'filename')
     if include_orphaned:
@@ -975,6 +996,8 @@ def get_all_title_apps(title_id):
             Apps.app_version.label('app_version'),
             Apps.app_type.label('app_type'),
             Apps.owned.label('owned'),
+            (Apps.files.any(Files.nup_filter()) & ~Apps.files.any(~Files.nup_filter())).label('nup_only'),
+            Apps.ignored.label('ignored'),
             func.coalesce(size_subquery.c.size, 0).label('size'),
         )
         .join(Titles, Apps.title_id == Titles.id)
@@ -990,6 +1013,8 @@ def get_all_title_apps(title_id):
             'app_version': row.app_version,
             'app_type': row.app_type,
             'owned': row.owned,
+            'nup_only': row.nup_only,
+            'ignored': row.ignored,
             'size': int(row.size or 0),
         }
         for row in rows
@@ -1175,11 +1200,12 @@ def remove_missing_files_from_db():
         last_id = 0
         total_deleted = 0
         total_apps_updated = 0
+        roots = {lib.id: lib.path for lib in get_libraries() if library_available(lib.path)}
 
         while True:
             rows = (
-                db.session.query(Files.id, Files.filepath)
-                .filter(Files.id > last_id)
+                db.session.query(Files.id, Files.filepath, Files.library_id)
+                .filter(Files.id > last_id, Files.library_id.in_(roots))
                 .order_by(Files.id)
                 .limit(batch_size)
                 .all()
@@ -1188,22 +1214,13 @@ def remove_missing_files_from_db():
                 break
             last_id = rows[-1].id
 
-            ids_to_delete = []
-            for row in rows:
-                if not row.filepath or not os.path.exists(row.filepath):
-                    ids_to_delete.append(row.id)
-                    logger.debug(f"File not found, marking file for deletion: {row.filepath}")
-
-            if not ids_to_delete:
+            missing = [row for row in rows if row.filepath and not os.path.exists(row.filepath)]
+            # A network drive may have disappeared while checking this batch.
+            available = {i for i in {row.library_id for row in missing} if library_available(roots[i])}
+            filepaths_to_delete = [row.filepath for row in missing if row.library_id in available]
+            if not filepaths_to_delete:
                 db.session.expunge_all()
                 continue
-
-            ids_to_delete_set = set(ids_to_delete)
-            filepaths_to_delete = [
-                row.filepath
-                for row in rows
-                if row.id in ids_to_delete_set and row.filepath
-            ]
             deleted_count, apps_updated = delete_files_by_filepaths_batch(filepaths_to_delete, commit=True)
             total_deleted += deleted_count
             total_apps_updated += apps_updated

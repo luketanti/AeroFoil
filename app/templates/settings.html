@@ -25,6 +25,10 @@
         min-height: 0;
     }
 
+    .settings-sidebar-backdrop {
+        display: none;
+    }
+
     .settings-main-col {
         height: 100%;
         overflow: hidden;
@@ -242,8 +246,9 @@
             left: 0;
         }
 
-        body.sidebar-open::before {
-            content: "";
+        /* Keep the backdrop in the sidebar's stacking context, below its links. */
+        #settingsSidebar.show + .settings-sidebar-backdrop {
+            display: block;
             position: fixed;
             top: var(--settings-nav-h);
             left: 0;
@@ -256,6 +261,7 @@
 </style>
 
 <!-- Keep dialogs outside page stacking contexts and hidden settings sections. -->
+{% include 'addon_manager.html' %}
 <!-- Delete library path modal -->
                 <div class="modal fade" id="deletePathModal" tabindex="-1" aria-labelledby="deletePathModalLabel"
                     aria-hidden="true">
@@ -349,9 +355,20 @@
                         <span class="settings-nav-subtitle">Title information and update versions</span>
                     </span>
                 </a>
+                <a class="nav-link" href="#" data-section="notifications">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true" style="vertical-align: -0.125em; margin-right: 0.5rem;">
+                        <path d="M8 16a2 2 0 0 0 2-2H6a2 2 0 0 0 2 2zM8 1.918l-.797.161A4.002 4.002 0 0 0 4 6c0 .628-.134 2.197-.459 3.742-.16.767-.376 1.566-.663 2.258h10.244c-.287-.692-.502-1.49-.663-2.258C12.134 8.197 12 6.628 12 6a4.002 4.002 0 0 0-3.203-3.92L8 1.917zM14.22 12c.223.447.481.801.78 1H1c.299-.199.557-.553.78-1C2.68 10.2 3 6.88 3 6c0-2.42 1.72-4.44 4.005-4.901a1 1 0 1 1 1.99 0A5.002 5.002 0 0 1 13 6c0 .88.32 4.2 1.22 6z"/>
+                    </svg>
+                    <span class="settings-nav-copy">
+                        <span class="settings-nav-title">Notifications</span>
+                        <span class="settings-nav-subtitle">Telegram alerts when files are downloaded</span>
+                    </span>
+                </a>
             </nav>
         </div>
         
+        <div class="settings-sidebar-backdrop" aria-hidden="true"></div>
+
         <!-- Main Content Area -->
         <div class="col-md-9 col-xl-10 settings-main-col">
             <div class="settings-main-inner">
@@ -362,11 +379,14 @@
                             <div class="settings-page-subtitle">Configure AeroFoil library behavior, shop access, and download automation from a single workspace.</div>
                         </div>
                         <div class="settings-page-meta">
-                            <button class="btn btn-outline-secondary d-md-none" type="button" id="sidebarToggleMobile" aria-label="Toggle sidebar">
+                            <button class="btn btn-outline-secondary d-md-none" type="button" id="sidebarToggleMobile" aria-controls="settingsSidebar" aria-expanded="false" aria-label="Toggle sidebar">
                                 <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em; margin-right: 0.4rem;">
                                     <path fill-rule="evenodd" d="M2.5 12a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5zm0-4a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5zm0-4a.5.5 0 0 1 .5-.5h10a.5.5 0 0 1 0 1H3a.5.5 0 0 1-.5-.5z"/>
                                 </svg>
                                 Sections
+                            </button>
+                            <button type="button" class="btn btn-outline-primary btn-sm" data-bs-toggle="modal" data-bs-target="#addonManager">
+                                <i class="bi bi-puzzle me-1"></i>Add-ons
                             </button>
                             <span class="badge text-bg-secondary">Version {{ app_version }}</span>
                         </div>
@@ -436,7 +456,7 @@
                             <div class="d-flex flex-wrap align-items-start justify-content-between gap-3">
                                 <div>
                                     <h5 class="card-title">Maintenance</h5>
-                                    <div class="text-muted small">Control automatic organization, cleanup, and conversion staging.</div>
+                                    <div class="text-muted small">Control automatic organization, cleanup, and staging.</div>
                                 </div>
                                 <div class="form-check form-switch mb-0 mt-1">
                                     <input class="form-check-input" type="checkbox" id="libraryAutoMaintenanceCheck" onChange="submitLibrarySettings()">
@@ -478,7 +498,7 @@
 
                         <div class="border rounded p-3" id="libraryConversionStagingStatusCard">
                             <div class="d-flex align-items-center justify-content-between mb-1">
-                                <div class="fw-semibold">Conversion staging</div>
+                                <div class="fw-semibold">Upload and conversion staging</div>
                                 <span class="badge text-bg-secondary" id="libraryConversionStagingStatusBadge">Disabled</span>
                             </div>
                             <div class="small" id="libraryConversionStagingPathLabel">Not enabled</div>
@@ -561,6 +581,14 @@
                                     <div class="col-md-6">
                                         <label for="libraryTemplateDlcFilenameInput" class="form-label">DLC filename template</label>
                                         <input id="libraryTemplateDlcFilenameInput" class="form-control" type="text">
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label for="libraryTemplateNupFolderInput" class="form-label">NUP folder template</label>
+                                        <input id="libraryTemplateNupFolderInput" class="form-control" type="text">
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label for="libraryTemplateNupFilenameInput" class="form-label">NUP filename template</label>
+                                        <input id="libraryTemplateNupFilenameInput" class="form-control" type="text">
                                     </div>
                                     <div class="col-md-6">
                                         <label for="libraryTemplateOtherFolderInput" class="form-label">Other folder template</label>
@@ -686,6 +714,149 @@
                     </div>
                 </div>
 
+                <!-- Notifications Section -->
+                {% macro telegram_format(group, label) %}
+                            <details class="mb-2">
+                                <summary class="text-primary" aria-label="Customize {{ label }} message and image">Customize message and image</summary>
+                                <div class="mt-3">
+                                    <label for="telegram-{{ group }}-image" class="form-label">Image</label>
+                                    <select class="form-select" id="telegram-{{ group }}-image" style="max-width: 22rem;">
+                                        <option value="none">None (text only)</option>
+                                        <option value="icon">Icon (square)</option>
+                                        <option value="banner">Banner (wide)</option>
+                                    </select>
+                                    <div class="form-text">
+                                        {% if group == 'downloads' %}Use the downloaded title’s artwork, including DLC artwork when available.
+                                        {% else %}Use the first game’s artwork for the scan summary.{% endif %}
+                                        Telegram sends text only if artwork is missing or the caption exceeds 1024 characters. Test messages use the AeroFoil banner for either image choice.
+                                    </div>
+                                    <label for="telegram-{{ group }}-template" class="form-label mt-3">Message template</label>
+                                    <textarea class="form-control font-monospace" id="telegram-{{ group }}-template" rows="3"
+                                        maxlength="4096" aria-describedby="telegram-{{ group }}-help"></textarea>
+                                    <div id="telegram-{{ group }}-help" class="form-text">
+                                        {% if group == 'downloads' %}
+                                        <code>{username}</code>, <code>{title_name}</code>, <code>{title_id}</code>, <code>{app_id}</code>,
+                                        <code>{dlc_name}</code>, <code>{content_type}</code>, <code>{version}</code>, <code>{filename}</code>,
+                                        <code>{size}</code>, <code>{remote_addr}</code>, <code>{user_agent}</code>,
+                                        {% else %}
+                                        <code>{items}</code> lists the selected content. <code>{count}</code> gives the total.
+                                        {% endif %}
+                                        <code>{date}</code>, <code>{time}</code>, <code>{datetime}</code>.
+                                    </div>
+                                </div>
+                            </details>
+                            <div class="d-flex flex-wrap align-items-center gap-2 mb-4">
+                                <button type="button" class="btn btn-outline-secondary btn-sm telegram-test"
+                                    onclick="testTelegramNotification('{{ group }}')">Test {{ label }} message</button>
+                                <span class="form-text mt-0" role="status" id="telegram-{{ group }}-status"></span>
+                            </div>
+                {% endmacro %}
+                <div class="settings-section d-none" id="section-notifications" data-section="notifications">
+                    <div class="settings-section-header">
+                        <h3 class="mb-1">Notifications</h3>
+                        <div class="settings-section-subtitle">Choose which library changes and shop downloads to send to Telegram.</div>
+                    </div>
+                    <div class="settings-panel activity-section aerofoil-card">
+                        <div class="card-body">
+                            <div class="settings-panel-header">
+                                <h5 class="card-title">Telegram Bot</h5>
+                                <div class="text-muted small">Create a bot with <code>@BotFather</code>, add it to your chat or channel, then paste its token and the chat ID below.</div>
+                            </div>
+
+                            <div class="form-check form-switch mb-3">
+                                <input type="checkbox" class="form-check-input" id="telegramEnabledCheck">
+                                <label class="form-check-label" for="telegramEnabledCheck">Enable Telegram notifications</label>
+                                <div class="form-text">Choose individual alerts below. Turn this off to pause all alerts without changing your selections.</div>
+                            </div>
+
+                            <div class="row g-3 mb-3">
+                                <div class="col-lg-7">
+                                    <label for="telegramBotTokenInput" class="form-label">Bot token</label>
+                                    <div class="input-group">
+                                        <input type="password" class="form-control font-monospace" id="telegramBotTokenInput"
+                                            autocomplete="off" aria-describedby="telegramBotTokenHelp" placeholder="123456789:ABC...">
+                                        <button type="button" class="btn btn-outline-secondary" id="telegramClearTokenBtn">Clear</button>
+                                    </div>
+                                    <div id="telegramBotTokenHelp" class="form-text">The saved token is never displayed. Leave blank to keep the current one.</div>
+                                </div>
+                                <div class="col-lg-5">
+                                    <label for="telegramChatIdInput" class="form-label">Chat ID</label>
+                                    <input type="text" class="form-control font-monospace" id="telegramChatIdInput"
+                                        autocomplete="off" aria-describedby="telegramChatIdHelp" placeholder="-1001234567890 or @channel">
+                                    <div id="telegramChatIdHelp" class="form-text">Numeric user/group ID, or <code>@channelname</code> for public channels.</div>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <div class="form-check form-switch mb-2">
+                                    <input type="checkbox" class="form-check-input" id="telegramLibraryEnabledCheck" aria-controls="telegramLibraryTypes" aria-describedby="telegramLibraryHelp">
+                                    <label class="form-check-label" for="telegramLibraryEnabledCheck">Added to the library</label>
+                                </div>
+                                <fieldset id="telegramLibraryTypes" aria-label="Added to the library">
+                                    <div class="d-flex flex-wrap gap-3">
+                                        {% for value, label in [('base', 'Games'), ('update', 'Updates'), ('dlc', 'DLC')] %}
+                                        <div class="form-check">
+                                            <input type="checkbox" class="form-check-input telegram-library-type" id="telegramAdded-{{ value }}" value="{{ value }}">
+                                            <label class="form-check-label" for="telegramAdded-{{ value }}">{{ label }}</label>
+                                        </div>
+                                        {% endfor %}
+                                    </div>
+                                </fieldset>
+                                <div id="telegramLibraryHelp" class="form-text">Send a text summary when files are identified in your library. Duplicate copies are skipped.</div>
+                            </div>
+                            {{ telegram_format('library', 'library addition') }}
+
+                            <div class="mb-3">
+                                <div class="form-check form-switch mb-2">
+                                    <input type="checkbox" class="form-check-input" id="telegramAvailabilityEnabledCheck" aria-controls="telegramAvailabilityTypes" aria-describedby="telegramAvailabilityHelp">
+                                    <label class="form-check-label" for="telegramAvailabilityEnabledCheck">New content available</label>
+                                </div>
+                                <fieldset id="telegramAvailabilityTypes" aria-label="New content available">
+                                    <div class="d-flex flex-wrap gap-3">
+                                        {% for value, label in [('update', 'Game updates'), ('dlc', 'New DLC'), ('dlc_update', 'DLC updates')] %}
+                                        <div class="form-check">
+                                            <input type="checkbox" class="form-check-input telegram-availability-type" id="telegramAvailable-{{ value }}" value="{{ value }}">
+                                            <label class="form-check-label" for="telegramAvailable-{{ value }}">{{ label }}</label>
+                                        </div>
+                                        {% endfor %}
+                                    </div>
+                                </fieldset>
+                                <div id="telegramAvailabilityHelp" class="form-text">Send a text summary when a library scan finds new content for games you own. Previously known versions are skipped.</div>
+                            </div>
+                            {{ telegram_format('availability', 'availability') }}
+
+                            <div class="mb-3">
+                                <div class="form-check form-switch mb-2">
+                                    <input type="checkbox" class="form-check-input" id="telegramDownloadsEnabledCheck" aria-controls="telegramContentTypes" aria-describedby="telegramContentTypesHelp">
+                                    <label class="form-check-label" for="telegramDownloadsEnabledCheck">Game download notifications</label>
+                                </div>
+                                <div class="d-flex flex-wrap gap-3" id="telegramContentTypes" aria-describedby="telegramContentTypesHelp">
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeBaseCheck" value="base">
+                                        <label class="form-check-label" for="telegramTypeBaseCheck">Base games</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeUpdateCheck" value="update">
+                                        <label class="form-check-label" for="telegramTypeUpdateCheck">Updates</label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input type="checkbox" class="form-check-input telegram-content-type" id="telegramTypeDlcCheck" value="dlc">
+                                        <label class="form-check-label" for="telegramTypeDlcCheck">DLC</label>
+                                    </div>
+                                </div>
+                                <div id="telegramContentTypesHelp" class="form-text">Notify when someone starts downloading a selected file type from the shop. Unidentified files are skipped.</div>
+                            </div>
+
+                            {{ telegram_format('downloads', 'download') }}
+
+                            <div class="d-flex flex-wrap gap-2">
+                                <button type="button" id="submitTelegramSettingsBtn" class="btn btn-primary" onclick="submitTelegramSettings()">Save notification settings</button>
+                            </div>
+                            <div id="telegramStatus" class="form-text" role="status" aria-live="polite"></div>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="settings-section d-none" id="section-shop" data-section="shop">
                 <div class="settings-section-header">
                     <div class="d-flex flex-wrap align-items-start justify-content-between gap-3">
@@ -797,6 +968,46 @@
                                     (homebrew, unidentified files, or titles missing from TitleDB). Recommended for child accounts.
                                 </div>
                             </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="settings-panel activity-section aerofoil-card">
+                    <div class="card-body">
+                        <div class="settings-panel-header">
+                            <h5 class="card-title">Reverse Proxy</h5>
+                            <div class="text-muted small">Resolve the real client IP when AeroFoil runs behind a reverse proxy.</div>
+                        </div>
+                        <div class="form-check form-switch mb-1">
+                            <input type="checkbox" class="form-check-input" id="trustProxyHeadersCheck"
+                                aria-describedby="trustProxyHeadersHelp">
+                            <label class="form-check-label" for="trustProxyHeadersCheck">Trust forwarded client IP headers</label>
+                        </div>
+                        <div id="trustProxyHeadersHelp" class="form-text mb-1">
+                            Use <code>X-Forwarded-For</code>, <code>X-Real-IP</code>, and <code>CF-Connecting-IP</code>
+                            only when the request comes from a trusted proxy below. The resolved IP is used for activity,
+                            login lockout, IP blacklist, and country rules.
+                        </div>
+                        <div id="trustProxyHeadersEnvHint" class="form-text text-warning d-none mb-1">
+                            Set by the <code>AEROFOIL_TRUST_PROXY_HEADERS</code> environment variable. Remove it to edit here.
+                        </div>
+                        <div class="mt-3">
+                            <label for="trustedProxyEntryInput" class="form-label">Trusted proxies</label>
+                            <div class="input-group input-group-sm mb-2">
+                                <input type="text" class="form-control font-monospace" id="trustedProxyEntryInput"
+                                    placeholder="172.16.0.0/12" autocomplete="off">
+                                <button type="button" class="btn btn-outline-secondary" id="addTrustedProxyBtn">Add</button>
+                            </div>
+                            <div id="trustedProxiesError" class="form-text text-danger d-none"></div>
+                            <div id="trustedProxiesList" class="d-flex flex-wrap gap-2 mb-2"></div>
+                            <div class="form-text">
+                                IP addresses or CIDR ranges of your reverse proxy or Docker network. Only list proxies
+                                you control: any listed address can set the client IP AeroFoil sees.
+                            </div>
+                            <div id="trustedProxiesEnvHint" class="form-text text-warning d-none">
+                                Set by the <code>AEROFOIL_TRUSTED_PROXIES</code> environment variable. Remove it to edit here.
+                            </div>
+                            <div id="proxyRequestDiagnostics" class="form-text font-monospace d-none"></div>
                         </div>
                     </div>
                 </div>
@@ -1218,6 +1429,10 @@
             folder: "{title} [{title_id}]/DLC/{dlc_name} [{app_id}]",
             filename: "{title} - {dlc_name} [{app_id}] [DLC][v{version}].{ext}"
         },
+        nup: {
+            folder: "{title} [{title_id}]/NUP",
+            filename: "{title} [{title_id}] [NUP].{ext}"
+        },
         other: {
             folder: "{title} [{title_id}]/Other",
             filename: "{title} [{title_id}] [UNKNOWN].{ext}"
@@ -1239,6 +1454,7 @@
                 folder: ".",
                 filename: "{title} - {dlc_name} [{app_id}] [DLC][v{version}].{ext}"
             },
+            nup: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.nup, folder: "." },
             other: {
                 folder: ".",
                 filename: "{title} [{title_id}] [UNKNOWN].{ext}"
@@ -1257,6 +1473,7 @@
                 folder: "{title} [{title_id}]/DLC",
                 filename: "{title} [{title_id}] - {dlc_name} [{app_id}] [DLC][v{version}].{ext}"
             },
+            nup: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.nup },
             other: {
                 folder: "{title} [{title_id}]/Other",
                 filename: "{title} [{title_id}] [UNKNOWN].{ext}"
@@ -1273,6 +1490,7 @@
     let settingsNoticeQueue = [];
     let activeSettingsNoticeKey = null;
     let permanentIpBlacklistState = [];
+    let trustedProxiesState = [];
     let blockedCountryCodesState = [];
     let allowedCountryCodesState = [];
     const SETTINGS_NOTICE_SUPPRESS_KEY = 'aerofoil.settings.notice.suppressed';
@@ -1499,6 +1717,10 @@
                     folder: String(entry.dlc?.folder || DEFAULT_LIBRARY_NAMING_TEMPLATE.dlc.folder),
                     filename: String(entry.dlc?.filename || DEFAULT_LIBRARY_NAMING_TEMPLATE.dlc.filename),
                 },
+                nup: {
+                    folder: String(entry.nup?.folder || DEFAULT_LIBRARY_NAMING_TEMPLATE.nup.folder),
+                    filename: String(entry.nup?.filename || DEFAULT_LIBRARY_NAMING_TEMPLATE.nup.filename),
+                },
                 other: {
                     folder: String(entry.other?.folder || DEFAULT_LIBRARY_NAMING_TEMPLATE.other.folder),
                     filename: String(entry.other?.filename || DEFAULT_LIBRARY_NAMING_TEMPLATE.other.filename),
@@ -1520,6 +1742,8 @@
         setInputVal("libraryTemplateUpdateFilenameInput", t.update.filename);
         setInputVal("libraryTemplateDlcFolderInput", t.dlc.folder);
         setInputVal("libraryTemplateDlcFilenameInput", t.dlc.filename);
+        setInputVal("libraryTemplateNupFolderInput", t.nup.folder);
+        setInputVal("libraryTemplateNupFilenameInput", t.nup.filename);
         setInputVal("libraryTemplateOtherFolderInput", t.other.folder);
         setInputVal("libraryTemplateOtherFilenameInput", t.other.filename);
     }
@@ -1541,6 +1765,10 @@
             dlc: {
                 folder: getInputVal("libraryTemplateDlcFolderInput"),
                 filename: getInputVal("libraryTemplateDlcFilenameInput"),
+            },
+            nup: {
+                folder: getInputVal("libraryTemplateNupFolderInput"),
+                filename: getInputVal("libraryTemplateNupFilenameInput"),
             },
             other: {
                 folder: getInputVal("libraryTemplateOtherFolderInput"),
@@ -1772,6 +2000,141 @@
             },
             complete: function () {
                 $('#submitMetadataSourcesBtn').prop('disabled', false);
+            }
+        });
+    }
+
+    let telegramBotTokenSet = false;
+    let telegramClearTokenRequested = false;
+
+    const telegramGroups = [
+        { name: 'library', toggle: '#telegramLibraryEnabledCheck', enabled: 'library_enabled', types: 'library_types', choices: '.telegram-library-type' },
+        { name: 'availability', toggle: '#telegramAvailabilityEnabledCheck', enabled: 'availability_enabled', types: 'availability_types', choices: '.telegram-availability-type' },
+        { name: 'downloads', toggle: '#telegramDownloadsEnabledCheck', enabled: 'downloads_enabled', types: 'content_types', choices: '.telegram-content-type' },
+    ];
+
+    telegramGroups.forEach(group => {
+        $(group.toggle).on('change', function () {
+            $(group.choices).prop('disabled', !this.checked);
+        });
+    });
+
+    function fillTelegramSettings(notificationSettings) {
+        const telegram = (notificationSettings || {}).telegram || {};
+        $('#telegramEnabledCheck').prop('checked', !!telegram.enabled);
+        setInputVal('telegramBotTokenInput', '');
+        setInputVal('telegramChatIdInput', telegram.chat_id || '');
+        telegramGroups.forEach(group => {
+            const prefix = group.name === 'downloads' ? '' : group.name + '_';
+            const image = telegram[prefix + 'image'];
+            setInputVal('telegram-' + group.name + '-template', telegram[prefix + 'message_template'] || '');
+            setInputVal('telegram-' + group.name + '-image', ['icon', 'banner'].includes(image) ? image : 'none');
+            const selected = Array.isArray(telegram[group.types]) ? telegram[group.types] : [];
+            $(group.choices).each(function () {
+                this.checked = selected.includes(this.value);
+            });
+            $(group.toggle).prop('checked', telegram[group.enabled] !== false).trigger('change');
+        });
+        telegramBotTokenSet = !!telegram.bot_token_set;
+        telegramClearTokenRequested = false;
+        updateTelegramTokenPlaceholder();
+    }
+
+    function updateTelegramTokenPlaceholder() {
+        $('#telegramBotTokenInput').attr('placeholder',
+            telegramClearTokenRequested ? 'Token will be removed on save'
+                : (telegramBotTokenSet ? 'Saved token (hidden)' : '123456789:ABC...'));
+    }
+
+    function collectTelegramSettings(testGroup = null) {
+        const payload = {
+            bot_token: ($('#telegramBotTokenInput').val() || '').trim(),
+            chat_id: ($('#telegramChatIdInput').val() || '').trim(),
+        };
+        if (testGroup) {
+            payload.group = testGroup;
+        } else {
+            payload.enabled = $('#telegramEnabledCheck').is(':checked');
+            payload.clear_bot_token = telegramClearTokenRequested;
+        }
+        telegramGroups.forEach(group => {
+            if (testGroup && group.name !== testGroup) return;
+            const prefix = group.name === 'downloads' ? '' : group.name + '_';
+            payload[prefix + 'message_template'] = $('#telegram-' + group.name + '-template').val() || '';
+            payload[prefix + 'image'] = $('#telegram-' + group.name + '-image').val() || 'none';
+            if (!testGroup) {
+                payload[group.enabled] = $(group.toggle).is(':checked');
+                // Keep checked choices even when their section is paused.
+                payload[group.types] = $(group.choices).filter(':checked').map(function () { return this.value; }).get();
+            }
+        });
+        return payload;
+    }
+
+    function telegramErrorText(xhr, fallback) {
+        const result = xhr && xhr.responseJSON ? xhr.responseJSON : {};
+        if (result.error) return result.error;
+        if (Array.isArray(result.errors) && result.errors.length) {
+            return result.errors.map(e => (e && e.error) || '').filter(Boolean).join(' ');
+        }
+        return fallback;
+    }
+
+    $('#telegramClearTokenBtn').on('click', function () {
+        setInputVal('telegramBotTokenInput', '');
+        telegramClearTokenRequested = true;
+        updateTelegramTokenPlaceholder();
+    });
+
+    $('#telegramBotTokenInput').on('input', function () {
+        if (($(this).val() || '').trim()) {
+            telegramClearTokenRequested = false;
+            updateTelegramTokenPlaceholder();
+        }
+    });
+
+    function submitTelegramSettings() {
+        $('#submitTelegramSettingsBtn').prop('disabled', true);
+        $('#telegramStatus').removeClass('text-danger').text('Saving...');
+        $.ajax({
+            url: '/api/settings/notifications/telegram',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify(collectTelegramSettings()),
+            success: function (result) {
+                telegramBotTokenSet = !!(result && result.bot_token_set);
+                telegramClearTokenRequested = false;
+                setInputVal('telegramBotTokenInput', '');
+                updateTelegramTokenPlaceholder();
+                $('#telegramStatus').text((result && result.warning) || 'Notification settings saved.');
+            },
+            error: function (xhr) {
+                $('#telegramStatus').addClass('text-danger').text(telegramErrorText(xhr, 'Could not save notification settings.'));
+            },
+            complete: function () {
+                $('#submitTelegramSettingsBtn').prop('disabled', false);
+            }
+        });
+    }
+
+    function testTelegramNotification(group) {
+        const payload = collectTelegramSettings(group);
+        const status = $('#telegram-' + group + '-status');
+        $('.telegram-test').prop('disabled', true);
+        status.removeClass('text-danger').text('Sending test message...');
+        $.ajax({
+            url: '/api/settings/notifications/telegram/test',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify(payload),
+            success: function () {
+                status.text('Test message sent.');
+            },
+            error: function (xhr) {
+                status.addClass('text-danger').text(telegramErrorText(xhr, 'Could not send the test message.'));
+            },
+            complete: function () {
+                $('.telegram-test').prop('disabled', false);
             }
         });
     }
@@ -2018,6 +2381,8 @@
             auth_permanent_ip_blacklist: (permanentIpBlacklistState || []).slice(),
             auth_blocked_country_codes: (blockedCountryCodesState || []).slice(),
             auth_allowed_country_codes: (allowedCountryCodesState || []).slice(),
+            trust_proxy_headers: getCheckboxStatus("trustProxyHeadersCheck"),
+            trusted_proxies: (trustedProxiesState || []).slice(),
             public_key: getInputVal("shopPublicKeyInput"),
             motd_enabled: getCheckboxStatus("motdEnabledCheck"),
             motd: $('#motdTextArea').val(),
@@ -2032,6 +2397,7 @@
             success: function (result) {
                 if (!result['success']) {
                     renderSettingsErrors(result['errors']);
+                    renderTrustedProxiesServerError(result['errors']);
                 } else {
                     syncShopSecurityNotices({
                         host: data['host'],
@@ -2044,6 +2410,7 @@
             error: function (xhr) {
                 const result = xhr && xhr.responseJSON ? xhr.responseJSON : {};
                 renderSettingsErrors(result['errors']);
+                renderTrustedProxiesServerError(result['errors']);
                 $('#submitShopSettingsBtn').prop('disabled', false);
             }
         });
@@ -2285,6 +2652,130 @@
         }
     }
 
+    function setTrustedProxiesError(message) {
+        const el = $('#trustedProxiesError');
+        if (message) {
+            el.text(message).removeClass('d-none');
+        } else {
+            el.text('').addClass('d-none');
+        }
+    }
+
+    function renderTrustedProxiesServerError(errors) {
+        const match = (errors || []).find(error => error && error['path'] === 'security/trusted_proxies');
+        if (match) {
+            setTrustedProxiesError(match['error'] || 'Invalid trusted proxy list.');
+        }
+    }
+
+    function isTrustAllProxyToken(token) {
+        return /\/0$/.test(String(token || ''));
+    }
+
+    function renderTrustedProxies() {
+        const container = $('#trustedProxiesList');
+        const locked = !!$('#trustedProxyEntryInput').prop('disabled');
+        container.empty();
+        if (!Array.isArray(trustedProxiesState) || !trustedProxiesState.length) {
+            container.append('<span class="text-muted small">No trusted proxies configured.</span>');
+            return;
+        }
+        trustedProxiesState.forEach(token => {
+            const chip = $('<span class="badge text-bg-secondary d-inline-flex align-items-center gap-2"><span class="font-monospace"></span></span>');
+            chip.find('.font-monospace').text(token);
+            if (!locked) {
+                const removeBtn = $('<button type="button" class="btn-close btn-close-white btn-sm"></button>');
+                removeBtn.attr('aria-label', `Remove ${token}`);
+                removeBtn.on('click', function () {
+                    trustedProxiesState = trustedProxiesState.filter(item => item !== token);
+                    renderTrustedProxies();
+                });
+                chip.append(removeBtn);
+            }
+            container.append(chip);
+        });
+    }
+
+    function setTrustedProxies(entries) {
+        const seen = new Set();
+        const out = [];
+        (Array.isArray(entries) ? entries : []).forEach(raw => {
+            const normalized = normalizeIpEntryToken(raw);
+            // Keep unparsable values visible so saving does not silently drop them.
+            const token = normalized.ok ? normalized.token : String(raw || '').trim();
+            const key = token.toLowerCase();
+            if (!token || seen.has(key)) {
+                return;
+            }
+            seen.add(key);
+            out.push(token);
+        });
+        trustedProxiesState = out;
+        setTrustedProxiesError('');
+        renderTrustedProxies();
+    }
+
+    function addTrustedProxyFromInput() {
+        const input = $('#trustedProxyEntryInput');
+        const rawValue = String(input.val() || '');
+        const parts = rawValue.replaceAll('\r', '\n').replaceAll(',', '\n').split('\n');
+        let added = 0;
+        for (const raw of parts) {
+            if (!String(raw || '').trim()) {
+                continue;
+            }
+            const normalized = normalizeIpEntryToken(raw);
+            if (!normalized.ok) {
+                setTrustedProxiesError(normalized.error);
+                return;
+            }
+            if (isTrustAllProxyToken(normalized.token)) {
+                setTrustedProxiesError(`Trusting "${normalized.token}" would let any client spoof its IP address.`);
+                return;
+            }
+            const key = normalized.token.toLowerCase();
+            if (trustedProxiesState.some(item => item.toLowerCase() === key)) {
+                continue;
+            }
+            trustedProxiesState.push(normalized.token);
+            added += 1;
+        }
+        if (!rawValue.trim()) {
+            setTrustedProxiesError('Enter an IP or CIDR value.');
+            return;
+        }
+        setTrustedProxiesError(added ? '' : 'Entry already exists.');
+        input.val('');
+        renderTrustedProxies();
+    }
+
+    function applyProxySettingsUi(security) {
+        const envOverrides = (security && security['env_overrides']) || {};
+        const headersLocked = !!envOverrides['trust_proxy_headers'];
+        const proxiesLocked = !!envOverrides['trusted_proxies'];
+        $('#trustProxyHeadersCheck')
+            .prop('checked', !!(security && security['trust_proxy_headers']))
+            .prop('disabled', headersLocked);
+        $('#trustProxyHeadersEnvHint').toggleClass('d-none', !headersLocked);
+        $('#trustedProxyEntryInput').prop('disabled', proxiesLocked);
+        $('#addTrustedProxyBtn').prop('disabled', proxiesLocked);
+        $('#trustedProxiesEnvHint').toggleClass('d-none', !proxiesLocked);
+        setTrustedProxies((security && security['trusted_proxies']) || []);
+
+        const diagnostics = (security && security['request_diagnostics']) || {};
+        const diagnosticsEl = $('#proxyRequestDiagnostics');
+        const peer = String(diagnostics['peer_addr'] || '').trim();
+        if (!peer) {
+            diagnosticsEl.addClass('d-none').text('');
+            return;
+        }
+        const xff = String(diagnostics['x_forwarded_for'] || '').trim();
+        const effective = String(diagnostics['effective_client_ip'] || '').trim();
+        diagnosticsEl
+            .text(`This request: peer=${peer}, X-Forwarded-For=${xff || 'none'}, resolved client=${effective || peer}`)
+            .removeClass('d-none');
+    }
+
     function parseCountryCodeList(value) {
         if (!value) {
             return [];
@@ -2365,7 +2856,7 @@
             const lower = code.toLowerCase();
             const chip = $(`
                 <span class="badge text-bg-secondary d-inline-flex align-items-center gap-2">
-                    <img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${lower}.svg" alt="" class="settings-flag-icon" loading="lazy" />
+                    <img src="${countryFlagUrl(lower)}" alt="" class="settings-flag-icon" loading="lazy" />
                     <span class="font-monospace">${code}</span>
                     <button type="button" class="btn-close btn-close-white btn-sm" aria-label="Remove ${code}"></button>
                 </span>
@@ -2420,7 +2911,7 @@
             const lower = code.toLowerCase();
             const chip = $(`
                 <span class="badge text-bg-success d-inline-flex align-items-center gap-2">
-                    <img src="https://cdn.jsdelivr.net/npm/flag-icons@7.2.3/flags/4x3/${lower}.svg" alt="" class="settings-flag-icon" loading="lazy" />
+                    <img src="${countryFlagUrl(lower)}" alt="" class="settings-flag-icon" loading="lazy" />
                     <span class="font-monospace">${code}</span>
                     <button type="button" class="btn-close btn-close-white btn-sm" aria-label="Remove ${code}"></button>
                 </span>
@@ -2639,10 +3130,10 @@
         let requiredHint = `Required fields for ${clientType}: Client URL`;
         if (clientType === 'nzbget' || clientType === 'downloadstation') {
             requiredHint += ", Username, Password";
-        } else if (clientType === 'nzbvortex' || clientType === 'sabnzbd') {
-            requiredHint += ", API Key";
         } else if (clientType === 'pneumatic') {
             requiredHint += " (watch folder path)";
+        } else {
+            requiredHint += ", API Key";
         }
         $('#usenetClientRequirementsHint').text(requiredHint + '.');
     }
@@ -2827,7 +3318,7 @@
             card.removeClass('bg-body-tertiary text-muted');
             badge.removeClass('text-bg-secondary').addClass('text-bg-success').text('Enabled');
             pathLabel.text(rawPath).removeClass('text-muted');
-            hint.html('Temporary conversion output is staged here before files are finalized into library paths.');
+            hint.html('Uploads, archive extraction and conversions use this directory before completed files move to the library.');
             return;
         }
 
@@ -2987,45 +3478,36 @@
         window.location.hash = sectionName;
         
         // Close sidebar on mobile after selection
-        if (window.innerWidth < 768) {
-            $('#settingsSidebar').removeClass('show');
-            $('body').removeClass('sidebar-open');
-        }
+        setSettingsSidebarOpen(false);
     }
     
     // Handle navigation clicks
-    $('#settingsNav .nav-link').on('click', function(e) {
+    $('#settingsNav').on('click', '.nav-link', function(e) {
         e.preventDefault();
         const section = $(this).data('section');
         showSettingsSection(section);
     });
     
-    // Handle sidebar toggle on mobile
-    $('#sidebarToggle, #sidebarToggleMobile').on('click', function(e) {
-        e.stopPropagation();
-        $('#settingsSidebar').toggleClass('show');
-        $('body').toggleClass('sidebar-open');
+    function setSettingsSidebarOpen(open) {
+        $('#settingsSidebar').toggleClass('show', open);
+        $('#sidebarToggleMobile').attr('aria-expanded', String(open));
+    }
+
+    $('#sidebarToggleMobile').on('click', function () {
+        setSettingsSidebarOpen(true);
     });
 
-    // Close sidebar when clicking outside on mobile
-    $(document).on('click', function(e) {
-        if ($(window).width() < 768 && $('#settingsSidebar').hasClass('show')) {
-            if (!$(e.target).closest('#settingsSidebar').length && 
-                !$(e.target).is('#sidebarToggle') && 
-                !$(e.target).is('#sidebarToggleMobile') &&
-                !$(e.target).closest('#sidebarToggleMobile').length) {
-                $('#settingsSidebar').removeClass('show');
-                $('body').removeClass('sidebar-open');
-            }
-        }
+    $('#sidebarToggle, .settings-sidebar-backdrop').on('click', function () {
+        setSettingsSidebarOpen(false);
     });
-    
+
     // Handle URL hash for direct navigation
     function handleHashNavigation() {
         const hash = window.location.hash.substring(1);
-        if (['library', 'shop', 'downloads', 'metadata-sources'].includes(hash)) {
+        if (/^[a-z0-9_-]+$/.test(hash) && document.getElementById('section-' + hash)) {
             showSettingsSection(hash);
         } else {
+            if (/^addon-[a-z0-9_]+$/.test(hash) && {{ (addon_tabs|default([]))|length }}) return;
             // Default to library if no hash
             showSettingsSection('library');
         }
@@ -3050,7 +3532,7 @@
         $("#usenetClientTypeSelect").on("change", updateUsenetClientFieldState);
         $("#torrentClientRemoveOnFinishCheck").on("change", updateTorrentHardlinkFieldState);
         $("#tinfoilOnlyModeCheck").on("change", syncTinfoilOnlyModeControls);
-        $('#libraryTemplateBaseFolderInput, #libraryTemplateBaseFilenameInput, #libraryTemplateUpdateFolderInput, #libraryTemplateUpdateFilenameInput, #libraryTemplateDlcFolderInput, #libraryTemplateDlcFilenameInput, #libraryTemplateOtherFolderInput, #libraryTemplateOtherFilenameInput')
+        $('#libraryTemplateBaseFolderInput, #libraryTemplateBaseFilenameInput, #libraryTemplateUpdateFolderInput, #libraryTemplateUpdateFilenameInput, #libraryTemplateDlcFolderInput, #libraryTemplateDlcFilenameInput, #libraryTemplateNupFolderInput, #libraryTemplateNupFilenameInput, #libraryTemplateOtherFolderInput, #libraryTemplateOtherFilenameInput')
             .on('change', function () { submitLibrarySettings(); });
 
         initTooltips();
@@ -3063,6 +3545,15 @@
         $('#shopPublicKeyCollapse').on('hide.bs.collapse', function () {
             const btn = $(this).closest('.mb-3').find('[data-bs-toggle="collapse"]');
             btn.html('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: -0.125em;"><path fill-rule="evenodd" d="M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z"/></svg> Show');
+        });
+        $('#addTrustedProxyBtn').on('click', function () {
+            addTrustedProxyFromInput();
+        });
+        $('#trustedProxyEntryInput').on('keydown', function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                addTrustedProxyFromInput();
+            }
         });
         $('#addPermanentIpBlacklistEntryBtn').on('click', function () {
             addPermanentIpBlacklistEntryFromInput();
@@ -3111,7 +3602,7 @@
             $('#selectRegion').on('change', function () {
                 $('#selectLanguage').empty()
                 region = $(this).find(":selected").val();
-                availableLanguages = languages[region];
+                const availableLanguages = Array.isArray(languages[region]) ? languages[region] : [];
                 availableLanguages.forEach(function (key) {
                     $('#selectLanguage').append(`<option value="${key}">${key}</option>`);
                 });
@@ -3141,6 +3632,7 @@
             titlesSettings = result['titles'];
             $('#nxVersionsEnabledCheck').prop('checked', !!(result.metadata_sources || {}).nx_versions_enabled);
             fillMetadataSourceStatus(result.metadata_source_status);
+            fillTelegramSettings(result.notifications);
 
             // Fill region and language
             setInputVal("selectRegion", titlesSettings['region']);
@@ -3176,6 +3668,7 @@
             setPermanentIpBlacklistEntries(securitySettings['auth_permanent_ip_blacklist'] || []);
             setBlockedCountryCodes(securitySettings['auth_blocked_country_codes'] || []);
             setAllowedCountryCodes(securitySettings['auth_allowed_country_codes'] || []);
+            applyProxySettingsUi(securitySettings);
             syncShopSecurityNotices(shopSettings);
             // Downloads settings
             downloadsSettings = result['downloads'] || {};

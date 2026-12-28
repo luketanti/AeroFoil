@@ -1,5 +1,7 @@
 import logging
 
+from app.addons import addons
+
 from app.db import db, TitleRequests, TitleRequestUsers, Titles, is_migration_needed, create_db_backup, get_alembic_cfg, command
 from sqlalchemy.orm import joinedload
 from sqlalchemy import inspect
@@ -57,6 +59,7 @@ def create_title_request(user_id, title_id, title_name=None):
         req = TitleRequests(user_id=user_id, title_id=title_id, title_name=title_name, status='open')
         db.session.add(req)
         db.session.commit()
+        addons.emit('requests.created', {'request_id': req.id, 'title_id': title_id})
         return True, 'Request created.', req
 
     existing = TitleRequests.query.filter_by(title_id=title_id).order_by(TitleRequests.created_at.desc()).first()
@@ -64,6 +67,7 @@ def create_title_request(user_id, title_id, title_name=None):
         if not TitleRequestUsers.query.filter_by(user_id=user_id, request_id=existing.id).first():
             db.session.add(TitleRequestUsers(user_id=user_id, request_id=existing.id))
             db.session.commit()
+            addons.emit('requests.joined', {'request_id': existing.id, 'title_id': title_id})
         return True, 'Request already exists.', existing
 
     req = TitleRequests(user_id=user_id, title_id=title_id, title_name=title_name, status='open')
@@ -71,6 +75,7 @@ def create_title_request(user_id, title_id, title_name=None):
     db.session.flush()
     db.session.add(TitleRequestUsers(user_id=user_id, request_id=req.id))
     db.session.commit()
+    addons.emit('requests.created', {'request_id': req.id, 'title_id': title_id})
     return True, 'Request created.', req
 
 
