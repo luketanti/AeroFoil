@@ -78,6 +78,11 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return json.loads(completed.stdout)
 
+    def test_python_meets_nut_filelock_requirement(self):
+        setup = next(s for s in self.steps if s.get('uses', '').startswith('actions/setup-python@'))
+        version = tuple(map(int, setup['with']['python-version'].split('.')))
+        self.assertGreaterEqual(version, (3, 11))
+
     def test_unchanged_sources_skip_build(self):
         result = self.run_check()
         self.assertEqual(result['outputs']['build'], 'false')
