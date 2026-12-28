@@ -22,7 +22,8 @@ ALEMBIC_DIR = os.path.join(APP_DIR, 'migrations')
 ALEMBIC_CONF = os.path.join(ALEMBIC_DIR, 'alembic.ini')
 TITLEDB_DIR = os.path.join(DATA_DIR, 'titledb')
 TITLEDB_URL = 'https://github.com/blawar/titledb.git'
-TITLEDB_ARTEFACTS_URL = 'https://nightly.link/luketanti/aerofoil/workflows/region_titles/master/titledb.zip'
+#TITLEDB_ARTEFACTS_URL = 'https://nightly.link/luketanti/aerofoil/workflows/region_titles/master/titledb.zip'
+TITLEDB_ARTEFACTS_URL = 'https://nightly.link/luketanti/AeroFoil/workflows/223232240/master/titledb.zip'
 TITLEDB_DEFAULT_FILES = [
     'cnmts.json',
     'versions.json',
