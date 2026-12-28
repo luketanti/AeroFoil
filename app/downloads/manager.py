@@ -8,6 +8,7 @@ import time
 import uuid
 import unicodedata
 import json
+from pathlib import Path
 
 from flask import has_app_context
 
@@ -2052,13 +2053,15 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     match = _match_completed_item(info, bucket["items"])
     if not match:
         return []
+    # Claim the item before any early return, or the untracked handler would import
+    # it again in the same poll.
+    matched_id = match.get("id") or match.get("hash")
+    if matched_id:
+        bucket["matched_ids"].add(matched_id)
     if not force and _import_retry_pending(info):
         return []
 
     _update_pending_live_metadata(info, item=match, status="completed")
-    matched_id = match.get("id") or match.get("hash")
-    if matched_id:
-        bucket["matched_ids"].add(matched_id)
     move_info = _resolve_completed_update_info(info, match)
     retain_torrent = (
         str(info.get("protocol") or "").strip().lower() == "torrent"
@@ -2137,9 +2140,14 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     return moved_match_paths
 
 
-def _process_untracked_completed_bucket_locked(protocol, bucket):
+def _process_untracked_completed_bucket_locked(protocol, bucket, force=False):
     unmatched_count = 0
     moved_paths = []
+    # Untracked items have no pending entry to hold their backoff. Keep it in memory,
+    # and only for items the client still lists.
+    all_retries = _state.setdefault("untracked_retries", {})
+    previous_retries = all_retries.get(protocol) or {}
+    retries = all_retries[protocol] = {}
     for item in bucket["items"]:
         item_id = item.get("id") or item.get("hash")
         if item_id and item_id in bucket["matched_ids"]:
@@ -2147,6 +2155,12 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
         if item_id and _get_pending_identity(item) in _get_completed_identities_locked():
             continue
         if protocol == "torrent":
+            unmatched_count += 1
+            continue
+        identity = _get_pending_identity(item)
+        retry_info = previous_retries.get(identity) or {}
+        if not force and _import_retry_pending(retry_info):
+            retries[identity] = retry_info
             unmatched_count += 1
             continue
         moved_item_paths = _coerce_moved_paths(_adopt_untracked_completed_item(item))
@@ -2160,6 +2174,9 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
                     logger.warning("Failed to remove adopted %s item %s: %s", protocol, matched_id, message)
             moved_paths.extend(moved_item_paths)
             continue
+        if identity:
+            _schedule_import_retry(retry_info, "import failed")
+            retries[identity] = retry_info
         unmatched_count += 1
     return moved_paths, unmatched_count
 
@@ -2196,7 +2213,7 @@ def _check_completed(downloads, scan_cb=None, post_cb=None, force=False):
         _persist_downloads_state_locked()
 
         for protocol, bucket in completed_by_protocol.items():
-            moved_item_paths, unmatched_count = _process_untracked_completed_bucket_locked(protocol, bucket)
+            moved_item_paths, unmatched_count = _process_untracked_completed_bucket_locked(protocol, bucket, force=force)
             if moved_item_paths:
                 moved_paths.extend(moved_item_paths)
                 newly_completed = True
@@ -2449,15 +2466,19 @@ def _ignored_automatic_paths(paths, ignored_versions, ignored_dlc):
     return excluded
 
 
-def _archive_staging_dir(src_path):
-    # Stage next to the download (not inside it, so the torrent's file set stays intact,
-    # and not inside the library, so the watcher never sees half-extracted files).
+def _archive_staging_dir(src_path, library_paths):
+    # Stage next to the download (not inside it, so the torrent's file set stays intact).
+    # Never stage inside a library: the watcher would pick the files up, and the importer
+    # would take them for content that is already in place.
     parent = os.path.dirname(os.path.abspath(src_path).rstrip("\\/"))
+    resolved_parent = Path(parent).resolve()
+    if any(resolved_parent.is_relative_to(Path(path).resolve()) for path in library_paths):
+        parent = os.path.join(DATA_DIR, "tmp")
     return os.path.join(parent, f".aerofoil-extract-{uuid.uuid4().hex}")
 
 
-def _import_extracted_archives(item, src_path, archive_paths, dest_root, update_info, copy_files):
-    staging_dir = _archive_staging_dir(src_path)
+def _import_extracted_archives(item, src_path, archive_paths, library_paths, update_info, copy_files):
+    staging_dir = _archive_staging_dir(src_path, library_paths)
     try:
         extracted_ok, extract_reason = extract_archives(archive_paths, staging_dir)
         if not extracted_ok:
@@ -2475,10 +2496,17 @@ def _import_extracted_archives(item, src_path, archive_paths, dest_root, update_
             resolved_info,
             extract_archives_first=False,
         )
+        # An ignored pack left in staging exists nowhere else, so keep its archives.
+        has_unimported_pack = any(
+            get_supported_content_extension(path) == "nup" for path in _iter_completed_files(staging_dir)
+        )
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
     if moved_result and not copy_files:
-        _cleanup_download_path(src_path, dest_root)
+        if has_unimported_pack:
+            logger.info("Keeping archives with unimported NUP content: %s", src_path)
+        else:
+            _cleanup_download_path(src_path, library_paths[0])
     return moved_result, move_reason
 
 
@@ -2496,7 +2524,7 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
     if extract_archives_first and not _iter_importable_download_files(src_path):
         archive_paths = find_archive_entrypoints(src_path)
         if archive_paths:
-            return _import_extracted_archives(item, src_path, archive_paths, dest_root, update_info, copy_files)
+            return _import_extracted_archives(item, src_path, archive_paths, library_paths, update_info, copy_files)
 
     if (
         update_info

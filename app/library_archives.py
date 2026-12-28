@@ -19,6 +19,10 @@ class ArchiveError(Exception):
     """Safe upload feedback for the administrator."""
 
 
+class NoPackagesError(ArchiveError):
+    """The archive is readable but holds nothing to import."""
+
+
 def _package_name(name):
     parts = name.replace("\\", "/").split("/")
     leaf = parts[-1]
@@ -132,7 +136,7 @@ def _seven_entries(tool, path, cancelled, suffix, volumes):
             raise ArchiveError("Archive directory is too large.")
     header, _, members = listing.decode("utf8").replace("\r\n", "\n").partition("\n----------\n")
     details = dict(line.split(" = ", 1) for line in header.splitlines() if " = " in line)
-    formats = ("zip",) if suffix == ".zip" else ("rar", "rar5")
+    formats = {".zip": ("zip",), ".7z": ("7z",)}.get(suffix, ("rar", "rar5"))
     if details.get("Type", "").lower() not in formats or details.get("Volumes", "1") != str(volumes):
         raise ArchiveError("Archive format or volume count mismatch. Select the complete set.")
     for block in members.split("\n\n"):
@@ -162,7 +166,7 @@ def extract(path, suffix, directory, progress, cancelled, *, volumes=1):
                 raise ArchiveError("Install 7-Zip with support for this archive on the server.")
             entries = list(_seven_entries(tool, path, cancelled, suffix, volumes))
         if not 1 <= len(entries) <= 128:
-            raise ArchiveError("Choose an archive containing 1 to 128 supported packages.")
+            raise (ArchiveError if entries else NoPackagesError)("Choose an archive containing 1 to 128 supported packages.")
         if len({name.casefold() for name, _, _ in entries}) != len(entries):
             raise ArchiveError("Duplicate package names in archive.")
         total = sum(size for _, size, _ in entries)
