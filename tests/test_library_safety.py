@@ -146,6 +146,16 @@ class OrganizeDuplicateTests(LibraryDbTestCase):
         self.assertTrue(os.path.isfile(self.source_path))
         self.assertEqual(db.session.get(Files, source_id).filepath, self.source_path)
 
+    def test_duplicate_failure_keeps_original_and_logs_details_privately(self):
+        source_id = self.add_source([self.base_app_id])
+        signatures = {self.source_path: {BASE_SIG}, self.dest_path: {BASE_SIG}}
+        with patch.object(os, "remove", side_effect=PermissionError("fixture failure")), self.assertLogs("main", "ERROR"):
+            result = self.run_organize(library.organize_library, signatures, verbose=True)
+        self.assertFalse(result["success"])
+        self.assertNotIn("fixture failure", str(result))
+        self.assertTrue(os.path.isfile(self.source_path))
+        self.assertEqual(db.session.get(Files, source_id).filepath, self.source_path)
+
     def test_change_during_flush_rolls_back_duplicate_cleanup(self):
         source_id = self.add_source([self.base_app_id])
         signatures = {self.source_path: {BASE_SIG}, self.dest_path: {BASE_SIG}}
@@ -378,6 +388,12 @@ class UnavailableLibraryTests(LibraryDbTestCase):
         with patch.object(library, "library_available", side_effect=[True, False]):
             library.scan_library_path(self.library_root)
         self.assertEqual(Files.query.count(), 2)
+
+    def test_unregistered_scan_never_touches_disk_or_logs_raw_request(self):
+        with patch.object(library, "library_available") as available, self.assertLogs("main", "WARNING") as logs:
+            library.scan_library_path("unregistered\\nExample")
+        available.assert_not_called()
+        self.assertNotIn("Example", str(logs.output))
 
     def test_partial_walk_keeps_database_entries(self):
         self.add_file(os.path.join(self.library_root, "Example.nsp"), [], create=False)

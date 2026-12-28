@@ -145,11 +145,11 @@ def add_library_complete(app, watcher, path):
         # Add to database
         add_library(path)
         
-        # Add to watchdog
-        if library_available(path):
-            watcher.add_directory(path)
-        
-        logger.info(f"Successfully added library: {path}")
+        registered = Libraries.query.filter_by(path=path).one()
+        if library_available(registered.path):
+            watcher.add_directory(registered.path)
+
+        logger.info("Successfully added library ID %s", registered.id)
         return True, []
 
 def remove_library_complete(app, watcher, path):
@@ -255,16 +255,17 @@ def add_files_to_library(library, files, check_existing=True):
 
 def scan_library_path(library_path):
     phase = 'scan_library_path'
-    _diag_phase_start(phase, library_path=library_path)
-    library_id = get_library_id(library_path)
-    logger.info(f'Scanning library path {library_path} ...')
-    if library_id is None:
-        _diag_phase_end(phase, reason='library_not_found')
-        logger.warning(f'Library path {library_path} is not registered in database.')
+    # Resolve an exact registered root before using a scan request on disk.
+    registered = Libraries.query.filter_by(path=library_path).first()
+    if registered is None:
+        logger.warning("Skipping scan of an unregistered library.")
         return
+    library_id, library_path = registered.id, registered.path
+    _diag_phase_start(phase, library_path=library_path)
+    logger.info("Scanning library ID %s", library_id)
     if not library_available(library_path):
         _diag_phase_end(phase, reason='path_missing', library_id=library_id)
-        logger.warning(f'Library path {library_path} is unavailable.')
+        logger.warning("Library ID %s is unavailable.", library_id)
         return
 
     total_seen = 0
@@ -297,7 +298,7 @@ def scan_library_path(library_path):
         missing_count = len(missing_paths)
         for n in range(0, missing_count, _SCAN_DELETE_PROGRESS_INTERVAL):
             if not library_available(library_path):
-                logger.warning("Library became unavailable during scan of %s; retaining remaining rows.", library_path)
+                logger.warning("Library ID %s became unavailable during scan; retaining remaining rows.", library_id)
                 return
             batch_paths = missing_paths[n:n + _SCAN_DELETE_PROGRESS_INTERVAL]
             delete_files_by_filepaths_batch(batch_paths, commit=True)
@@ -1874,10 +1875,11 @@ def _organize_duplicate(entry, root, target, dry_run, results, add_detail):
         db.session.commit()
         results['mutated'] = True
         add_detail(f"Skip duplicate; kept existing: {target}.")
-    except Exception as exc:
+    except Exception:
         db.session.rollback()
-        results['errors'].append(str(exc))
-        add_detail(f"Error handling duplicate {source}: {exc}.")
+        logger.exception("Could not reconcile duplicate %r", source)
+        results['errors'].append("Duplicate cleanup failed. Check the server log.")
+        add_detail(f"Error handling duplicate {source}.")
     return True
 
 
@@ -2033,8 +2035,8 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         add_detail(f"Moved: {old_path} -> {dest_path}.")
                     except Exception as e:
                         logger.error(f"Failed to move {file_entry.filepath}: {e}")
-                        results['errors'].append(str(e))
-                        add_detail(f"Error moving {file_entry.filepath}: {e}.")
+                        results['errors'].append('File move failed. Check the server log.')
+                        add_detail(f"Error moving {file_entry.filepath}.")
                 else:
                     results['moved'] += 1
                     add_detail(f"Plan move: {file_entry.filepath} -> {dest_path}.")
@@ -2160,8 +2162,8 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                     add_detail(f"Moved: {old_path} -> {dest_path}.")
                 except Exception as e:
                     logger.error(f"Failed to move {file_entry.filepath}: {e}")
-                    results['errors'].append(str(e))
-                    add_detail(f"Error moving {file_entry.filepath}: {e}.")
+                    results['errors'].append('File move failed. Check the server log.')
+                    add_detail(f"Error moving {file_entry.filepath}.")
             else:
                 results['moved'] += 1
                 add_detail(f"Plan move: {file_entry.filepath} -> {dest_path}.")
