@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shlex
+import stat
 import shutil
 import subprocess
 import sys
@@ -122,7 +123,11 @@ def get_memory_diagnostics():
 
 def _iter_library_files(library_path):
     """Yield supported files under a library path without building a full list in memory."""
-    for root, _, filenames in os.walk(library_path):
+    def scan_error(error):
+        # A partial traversal must never be treated as a complete inventory.
+        raise error
+
+    for root, _, filenames in os.walk(library_path, onerror=scan_error):
         for filename in filenames:
             if is_supported_content_path(filename):
                 yield os.path.join(root, filename)
@@ -140,10 +145,11 @@ def add_library_complete(app, watcher, path):
         # Add to database
         add_library(path)
         
-        # Add to watchdog
-        watcher.add_directory(path)
-        
-        logger.info(f"Successfully added library: {path}")
+        registered = Libraries.query.filter_by(path=path).one()
+        if library_available(registered.path):
+            watcher.add_directory(registered.path)
+
+        logger.info("Successfully added library ID %s", registered.id)
         return True, []
 
 def remove_library_complete(app, watcher, path):
@@ -189,20 +195,19 @@ def init_libraries(app, watcher, paths):
         for library in get_libraries():
             path = library.path
             if not os.path.exists(path):
+                if path in paths:
+                    # Usually a mount that is not ready yet; only an admin removes configured libraries.
+                    logger.warning(f"Library {path} is not available. Keeping its settings and database entries.")
+                    continue
                 logger.warning(f"Library {path} no longer exists, deleting from database.")
                 # Use the complete removal function for consistency
                 remove_library_complete(app, watcher, path)
 
         # add libraries and start watchdog
         for path in paths:
-            # Check if library already exists in database
-            existing_library = Libraries.query.filter_by(path=path).first()
-            if not existing_library:
-                # add library paths to watchdog if necessary
-                watcher.add_directory(path)
+            if not Libraries.query.filter_by(path=path).first():
                 add_library(path)
-            else:
-                # Ensure watchdog is monitoring existing library
+            if library_available(path):
                 watcher.add_directory(path)
 
 def add_files_to_library(library, files, check_existing=True):
@@ -250,16 +255,17 @@ def add_files_to_library(library, files, check_existing=True):
 
 def scan_library_path(library_path):
     phase = 'scan_library_path'
-    _diag_phase_start(phase, library_path=library_path)
-    library_id = get_library_id(library_path)
-    logger.info(f'Scanning library path {library_path} ...')
-    if library_id is None:
-        _diag_phase_end(phase, reason='library_not_found')
-        logger.warning(f'Library path {library_path} is not registered in database.')
+    # Resolve an exact registered root before using a scan request on disk.
+    registered = Libraries.query.filter_by(path=library_path).first()
+    if registered is None:
+        logger.warning("Skipping scan of an unregistered library.")
         return
-    if not os.path.isdir(library_path):
+    library_id, library_path = registered.id, registered.path
+    _diag_phase_start(phase, library_path=library_path)
+    logger.info("Scanning library ID %s", library_id)
+    if not library_available(library_path):
         _diag_phase_end(phase, reason='path_missing', library_id=library_id)
-        logger.warning(f'Library path {library_path} does not exists.')
+        logger.warning("Library ID %s is unavailable.", library_id)
         return
 
     total_seen = 0
@@ -291,6 +297,9 @@ def scan_library_path(library_path):
         missing_paths = list(existing_filepaths)
         missing_count = len(missing_paths)
         for n in range(0, missing_count, _SCAN_DELETE_PROGRESS_INTERVAL):
+            if not library_available(library_path):
+                logger.warning("Library ID %s became unavailable during scan; retaining remaining rows.", library_id)
+                return
             batch_paths = missing_paths[n:n + _SCAN_DELETE_PROGRESS_INTERVAL]
             delete_files_by_filepaths_batch(batch_paths, commit=True)
             if n % _SCAN_DELETE_PROGRESS_INTERVAL == 0:
@@ -404,6 +413,9 @@ def identify_library_files(library):
 
                 try:
                     if not filepath or not os.path.exists(filepath):
+                        if not library_available(library_path):
+                            logger.warning("Library became unavailable during identification: %s", library_path)
+                            return
                         logger.warning(
                             f'Identifying file ({processed + 1}/{nb_to_identify}): {filename} no longer exists, deleting from database.'
                         )
@@ -757,9 +769,8 @@ def process_library_identification(app):
         )
     try:
         with app.app_context():
-            libraries = get_libraries()
-            for library in libraries:
-                identify_library_files(library.path)
+            for library_path in get_libraries_path():
+                identify_library_files(library_path)
 
     except Exception as e:
         logger.error(f"Error during library identification process: {e}")
@@ -1246,16 +1257,33 @@ def _format_version_txt(value):
     patch = num & 0xFF
     return f"{major}.{minor}.{patch}"
 
-def _ensure_unique_path(path):
+def _ensure_unique_path(path, current_path=None):
     if not os.path.exists(path):
         return path
     base, ext = os.path.splitext(path)
     counter = 1
     while True:
         candidate = f"{base} ({counter}){ext}"
-        if not os.path.exists(candidate):
+        if candidate == current_path or not os.path.exists(candidate):
             return candidate
         counter += 1
+
+def _is_same_entry(path, other_path):
+    """Whether both paths name one directory entry, as spellings do on a case-insensitive disk.
+
+    Hard links share an inode but are separate entries, so samefile() alone is not enough.
+    """
+    if not os.path.exists(other_path) or not os.path.samefile(path, other_path):
+        return False
+    folder, name = os.path.split(path)
+    other_folder, other_name = os.path.split(other_path)
+    if not os.path.samefile(folder, other_folder):
+        return False
+    if name == other_name:
+        return True
+    # Either row can carry the non-canonical spelling.
+    names = os.listdir(folder)
+    return name not in names or other_name not in names
 
 def _get_file_signature(filepath):
     # Sharing a single app/version does not make two NUP packs interchangeable.
@@ -1775,6 +1803,104 @@ def _build_destination(library_path, file_entry, app, title_name, dlc_name, acti
             filename = current
     return folder, filename
 
+def _copy_state(path, expected_size=None):
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+        return None
+    if expected_size is not None and info.st_size != expected_size:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _usable_copy(entry):
+    return (entry.identified and entry.filepath
+            and get_supported_content_extension(entry.filepath) != 'nup'
+            and library_available(entry.library.path)
+            and _copy_state(entry.filepath, entry.size) is not None)
+
+
+def _can_replace(source_path, keeper):
+    try:
+        return not _is_same_entry(source_path, keeper.filepath) and _usable_copy(keeper)
+    except OSError:
+        return False
+
+
+def _organize_duplicate(entry, root, target, dry_run, results, add_detail):
+    """Only discard a source whose full content is present in a stable destination."""
+    source = entry.filepath
+    source_state = _copy_state(source, entry.size)
+    target_state = _copy_state(target)
+    if not source_state or not target_state:
+        return False
+    source_apps = _get_file_signature(source)
+    target_apps = _get_file_signature(target) if source_apps else None
+    if not target_apps or not source_apps <= target_apps:
+        return False
+
+    def unchanged():
+        return (library_available(root) and _copy_state(source) == source_state
+                and _copy_state(target) == target_state)
+
+    existing = Files.query.filter_by(filepath=target).first()
+    if not unchanged() or (existing and existing.size not in (None, target_state[2])):
+        add_detail(f"Skip duplicate cleanup; file changed: {target}.")
+        return True
+    if dry_run:
+        add_detail(f"Plan delete duplicate: {source} (already at {target}).")
+        return True
+
+    try:
+        if existing:
+            for app in list(entry.apps):
+                if existing not in app.files:
+                    app.files.append(existing)
+                app.files.remove(entry)
+                app.owned = True
+            db.session.delete(entry)
+        else:
+            entry.filepath = target
+            entry.filename = os.path.basename(target)
+            entry.folder = _compute_relative_folder(root, target)
+            entry.size = target_state[2]
+        db.session.flush()
+        if not unchanged():
+            db.session.rollback()
+            add_detail(f"Skip duplicate cleanup; file changed: {target}.")
+            return True
+        os.remove(source)
+        db.session.commit()
+        results['mutated'] = True
+        add_detail(f"Skip duplicate; kept existing: {target}.")
+    except Exception:
+        db.session.rollback()
+        logger.exception("Could not reconcile duplicate %r", source)
+        results['errors'].append("Duplicate cleanup failed. Check the server log.")
+        add_detail(f"Error handling duplicate {source}.")
+    return True
+
+
+def _organize_destination(file_entry, library_path, dest_path, dry_run, results, add_detail):
+    """Return a move target, or handle a duplicate without moving the source."""
+    old_path = file_entry.filepath
+    if os.path.normpath(dest_path) != os.path.normpath(old_path):
+        if _is_same_entry(old_path, dest_path):
+            dest_path = os.path.join(os.path.dirname(old_path), os.path.basename(dest_path))
+        elif os.path.exists(dest_path):
+            if _organize_duplicate(file_entry, library_path, dest_path, dry_run, results, add_detail):
+                results['skipped'] += 1
+                return None
+            dest_path = _ensure_unique_path(dest_path, old_path)
+    if os.path.normpath(dest_path) == os.path.normpath(old_path):
+        results['skipped'] += 1
+        add_detail(f"Skip already organized: {old_path}.")
+        return None
+    return dest_path
+
+
 def organize_library(dry_run=False, verbose=False, detail_limit=200):
     results = {
         'success': True,
@@ -1861,7 +1987,7 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                     add_detail('Skip missing file path.')
                     continue
                 library_path = get_library_path(file_entry.library_id)
-                if not library_path:
+                if not library_available(library_path):
                     results['skipped'] += 1
                     add_detail(f"Skip missing library for {file_entry.filepath}.")
                     continue
@@ -1892,46 +2018,11 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                     dlc_name,
                     active_template=active_template,
                 )
-                dest_path = os.path.join(dest_dir, dest_filename)
-                if os.path.normpath(dest_path) == os.path.normpath(file_entry.filepath):
-                    results['skipped'] += 1
-                    add_detail(f"Skip already organized: {file_entry.filepath}.")
+                dest_path = _organize_destination(
+                    file_entry, library_path, os.path.join(dest_dir, dest_filename), dry_run, results, add_detail
+                )
+                if dest_path is None:
                     continue
-                if os.path.exists(dest_path):
-                    old_path = file_entry.filepath
-                    signature_match = False
-                    old_signature = _get_file_signature(old_path)
-                    dest_signature = _get_file_signature(dest_path)
-                    if old_signature and dest_signature:
-                        signature_match = bool(old_signature.intersection(dest_signature))
-                    try:
-                        old_size = os.path.getsize(old_path) if os.path.exists(old_path) else None
-                        dest_size = os.path.getsize(dest_path)
-                    except OSError:
-                        old_size = None
-                        dest_size = None
-
-                    if signature_match:
-                        existing_entry = Files.query.filter_by(filepath=dest_path).first()
-                        if existing_entry:
-                            for app in list(file_entry.apps):
-                                if existing_entry not in app.files:
-                                    app.files.append(existing_entry)
-                                if file_entry in app.files:
-                                    app.files.remove(file_entry)
-                                app.owned = len(app.files) > 0
-                            db.session.delete(file_entry)
-                            db.session.commit()
-                            results['mutated'] = True
-                        else:
-                            update_file_path(library_path, old_path, dest_path)
-                        if os.path.exists(old_path) and os.path.normpath(old_path) != os.path.normpath(dest_path):
-                            os.remove(old_path)
-                            results['mutated'] = True
-                        results['skipped'] += 1
-                        add_detail(f"Skip duplicate; kept existing: {dest_path}.")
-                        continue
-                dest_path = _ensure_unique_path(dest_path)
 
                 if not dry_run:
                     try:
@@ -1944,8 +2035,8 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         add_detail(f"Moved: {old_path} -> {dest_path}.")
                     except Exception as e:
                         logger.error(f"Failed to move {file_entry.filepath}: {e}")
-                        results['errors'].append(str(e))
-                        add_detail(f"Error moving {file_entry.filepath}: {e}.")
+                        results['errors'].append('File move failed. Check the server log.')
+                        add_detail(f"Error moving {file_entry.filepath}.")
                 else:
                     results['moved'] += 1
                     add_detail(f"Plan move: {file_entry.filepath} -> {dest_path}.")
@@ -1953,7 +2044,7 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
 
     # Cleanup: delete empty folders created or left behind after organizing.
     try:
-        library_roots = [lib.path for lib in get_libraries() if lib and lib.path]
+        library_roots = get_libraries_path()
     except Exception:
         library_roots = []
 
@@ -2024,7 +2115,7 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                 add_detail(f"Skip not identified: {file_entry.filepath}.")
                 continue
             library_path = get_library_path(file_entry.library_id)
-            if not library_path:
+            if not library_available(library_path):
                 results['skipped'] += 1
                 add_detail(f"Skip missing library for {file_entry.filepath}.")
                 continue
@@ -2055,44 +2146,11 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                 dlc_name,
                 active_template=active_template,
             )
-            dest_path = os.path.join(dest_dir, dest_filename)
-            if os.path.normpath(dest_path) == os.path.normpath(file_entry.filepath):
-                results['skipped'] += 1
-                add_detail(f"Skip already organized: {file_entry.filepath}.")
+            dest_path = _organize_destination(
+                file_entry, library_path, os.path.join(dest_dir, dest_filename), dry_run, results, add_detail
+            )
+            if dest_path is None:
                 continue
-            if os.path.exists(dest_path):
-                old_path = file_entry.filepath
-                signature_match = False
-                old_signature = _get_file_signature(old_path)
-                dest_signature = _get_file_signature(dest_path)
-                if old_signature and dest_signature:
-                    signature_match = bool(old_signature.intersection(dest_signature))
-                try:
-                    old_size = os.path.getsize(old_path) if os.path.exists(old_path) else None
-                    dest_size = os.path.getsize(dest_path)
-                except OSError:
-                    old_size = None
-                    dest_size = None
-
-                if signature_match:
-                    existing_entry = Files.query.filter_by(filepath=dest_path).first()
-                    if existing_entry:
-                        for app in list(file_entry.apps):
-                            if existing_entry not in app.files:
-                                app.files.append(existing_entry)
-                            if file_entry in app.files:
-                                app.files.remove(file_entry)
-                            app.owned = len(app.files) > 0
-                        db.session.delete(file_entry)
-                        db.session.commit()
-                    else:
-                        update_file_path(library_path, old_path, dest_path)
-                    if os.path.exists(old_path) and os.path.normpath(old_path) != os.path.normpath(dest_path):
-                        os.remove(old_path)
-                    results['skipped'] += 1
-                    add_detail(f"Skip duplicate; kept existing: {dest_path}.")
-                    continue
-            dest_path = _ensure_unique_path(dest_path)
 
             if not dry_run:
                 try:
@@ -2104,8 +2162,8 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                     add_detail(f"Moved: {old_path} -> {dest_path}.")
                 except Exception as e:
                     logger.error(f"Failed to move {file_entry.filepath}: {e}")
-                    results['errors'].append(str(e))
-                    add_detail(f"Error moving {file_entry.filepath}: {e}.")
+                    results['errors'].append('File move failed. Check the server log.')
+                    add_detail(f"Error moving {file_entry.filepath}.")
             else:
                 results['moved'] += 1
                 add_detail(f"Plan move: {file_entry.filepath} -> {dest_path}.")
@@ -2241,7 +2299,7 @@ def _resolve_delete_targets(scope, title_id=None, app_id=None, app_type=None, ve
     raise ValueError(f'Unsupported delete scope: {scope}')
 
 def _delete_target_apps(target_apps, dry_run=False, verbose=False, detail_limit=200, include_skip_details=True, count_skips=True,
-                        preserve_nup=False):
+                        preserve_nup=False, replacement_files=None):
     results = _new_delete_results()
     detail_count = 0
 
@@ -2277,6 +2335,8 @@ def _delete_target_apps(target_apps, dry_run=False, verbose=False, detail_limit=
             processed_file_ids.add(file_id)
 
             filepath = str(getattr(file_entry, 'filepath', '') or '')
+            if replacement_files is not None and not _usable_copy(file_entry):
+                continue
             if preserve_nup and get_supported_content_extension(filepath) == 'nup':
                 continue
             linked_apps = [linked for linked in list(getattr(file_entry, 'apps', []) or []) if linked is not None]
@@ -2300,6 +2360,9 @@ def _delete_target_apps(target_apps, dry_run=False, verbose=False, detail_limit=
         return results
 
     for filepath in unique_filepaths:
+        if replacement_files is not None and not any(_can_replace(filepath, f) for f in replacement_files):
+            add_detail(f"Skip delete: no usable replacement for {filepath}.")
+            continue
         if dry_run:
             results['deleted'] += 1
             add_detail(f"Plan delete: {filepath}.")
@@ -2392,6 +2455,8 @@ def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
             app_type=APP_TYPE_UPD,
             owned=True
         ).filter(Apps.files.any(~Files.nup_filter())).all()
+        # A stale row or a NUP pack must not cost the only installable copy.
+        update_apps = [app for app in update_apps if any(_usable_copy(f) for f in app.files)]
         if len(update_apps) <= 1:
             continue
 
@@ -2408,6 +2473,7 @@ def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
                 include_skip_details=False,
                 count_skips=False,
                 preserve_nup=True,
+                replacement_files=latest_app.files,
             )
             _merge_delete_results(results, partial_results, add_detail=add_detail)
 
@@ -2455,8 +2521,9 @@ def delete_duplicates(dry_run=False, verbose=False, detail_limit=200):
 
     apps = Apps.query.filter(Apps.owned.is_(True)).all()
     for app in apps:
-        app_files_list = [f for f in list(app.files or []) if f and f.filepath
-                          and get_supported_content_extension(f.filepath) != 'nup']
+        if len(app.files) < 2:
+            continue
+        app_files_list = [f for f in app.files if _usable_copy(f)]
         if len(app_files_list) <= 1:
             continue
 
@@ -2471,11 +2538,7 @@ def delete_duplicates(dry_run=False, verbose=False, detail_limit=200):
             dup_filepath = str(getattr(dup, 'filepath', '') or '')
             dup_ext = str(getattr(dup, 'extension', '') or '')
             dup_size = _safe_int(getattr(dup, 'size', 0))
-            try:
-                linked_apps_count = len(list(dup.apps or []))
-            except Exception:
-                linked_apps_count = 0
-            if linked_apps_count > 1:
+            if len(dup.apps) > 1 or not _can_replace(dup_filepath, keeper):
                 continue
 
             if dry_run:

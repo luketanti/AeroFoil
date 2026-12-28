@@ -592,7 +592,8 @@ class LibraryHelperTests(unittest.TestCase):
             newer_file.filepath: 100,
         }[path]
 
-        result = delete_duplicates(dry_run=True, verbose=True)
+        with patch("app.library._usable_copy", return_value=True), patch("app.library._is_same_entry", return_value=False):
+            result = delete_duplicates(dry_run=True, verbose=True)
 
         self.assertTrue(result["success"])
         self.assertEqual(result["deleted"], 1)
@@ -624,7 +625,8 @@ class LibraryHelperTests(unittest.TestCase):
             other_file.filepath: 200,
         }[path]
 
-        result = delete_duplicates(dry_run=True, verbose=True)
+        with patch("app.library._usable_copy", return_value=True), patch("app.library._is_same_entry", return_value=False):
+            result = delete_duplicates(dry_run=True, verbose=True)
 
         self.assertTrue(result["success"])
         self.assertEqual(result["deleted"], 1)

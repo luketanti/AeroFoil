@@ -863,9 +863,18 @@ def get_shop_files():
 def get_libraries():
     return Libraries.query.all()
 
+def library_available(path):
+    """Optionally require a marker on the backing volume, beyond the mount point."""
+    if not path or not os.path.isdir(path):
+        return False
+    required = os.getenv('AEROFOIL_REQUIRE_LIBRARY_MARKER', '').strip().lower() in ('1', 'true', 'yes')
+    return not required or os.path.isfile(os.path.join(path, '.aerofoil-library'))
+
+
 def get_libraries_path():
+    # Callers import into these or drop their missing files, so skip unavailable libraries.
     libraries = Libraries.query.all()
-    return [l.path for l in libraries]
+    return [l.path for l in libraries if library_available(l.path)]
 
 def add_library(library_path):
     stmt = insert(Libraries).values(path=library_path).on_conflict_do_nothing()
@@ -1191,11 +1200,12 @@ def remove_missing_files_from_db():
         last_id = 0
         total_deleted = 0
         total_apps_updated = 0
+        roots = {lib.id: lib.path for lib in get_libraries() if library_available(lib.path)}
 
         while True:
             rows = (
-                db.session.query(Files.id, Files.filepath)
-                .filter(Files.id > last_id)
+                db.session.query(Files.id, Files.filepath, Files.library_id)
+                .filter(Files.id > last_id, Files.library_id.in_(roots))
                 .order_by(Files.id)
                 .limit(batch_size)
                 .all()
@@ -1204,22 +1214,13 @@ def remove_missing_files_from_db():
                 break
             last_id = rows[-1].id
 
-            ids_to_delete = []
-            for row in rows:
-                if not row.filepath or not os.path.exists(row.filepath):
-                    ids_to_delete.append(row.id)
-                    logger.debug(f"File not found, marking file for deletion: {row.filepath}")
-
-            if not ids_to_delete:
+            missing = [row for row in rows if row.filepath and not os.path.exists(row.filepath)]
+            # A network drive may have disappeared while checking this batch.
+            available = {i for i in {row.library_id for row in missing} if library_available(roots[i])}
+            filepaths_to_delete = [row.filepath for row in missing if row.library_id in available]
+            if not filepaths_to_delete:
                 db.session.expunge_all()
                 continue
-
-            ids_to_delete_set = set(ids_to_delete)
-            filepaths_to_delete = [
-                row.filepath
-                for row in rows
-                if row.id in ids_to_delete_set and row.filepath
-            ]
             deleted_count, apps_updated = delete_files_by_filepaths_batch(filepaths_to_delete, commit=True)
             total_deleted += deleted_count
             total_apps_updated += apps_updated

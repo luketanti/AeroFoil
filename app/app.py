@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.healthcheck import server_address
 from app.scheduler import init_scheduler
 from functools import wraps
-from app.file_watcher import Watcher
+from app.file_watcher import Watcher, library_contains
 import threading
 import logging
 import copy
@@ -2513,13 +2513,15 @@ def on_library_change(events):
     # TODO refactor: group modified and created together
     with app.app_context():
         has_changes = False
+        available = {root for root in {event.directory for event in events} if library_available(root)}
+        events = [event for event in events if event.directory in available]
         created_events = [e for e in events if e.type == 'created']
         modified_events = [e for e in events if e.type != 'created']
 
         deleted_paths = []
         for event in modified_events:
             if event.type == 'moved':
-                moved_outside_library = not event.dest_path or not event.dest_path.startswith(event.directory)
+                moved_outside_library = not event.dest_path or not library_contains(event.directory, event.dest_path)
                 if moved_outside_library:
                     deleted_paths.append(event.src_path)
                     continue
@@ -6360,17 +6362,16 @@ def upload_library_files():
         _set_upload_job_stage(upload_id, 'failed', 'No library path configured.', status='failed')
         return jsonify({'success': False, 'message': 'No library path configured.', 'uploaded': 0, 'skipped': 0, 'errors': [], 'upload_id': upload_id}), 400
 
-    try:
-        os.makedirs(library_path, exist_ok=True)
-    except Exception as e:
-        logger.error("Unable to create/access library path %s: %s", library_path, e)
+    # Creating a missing library would write into the mount point of an unmounted drive.
+    if not library_available(library_path):
+        logger.error("Library path %s is not available", library_path)
         _set_upload_job_stage(upload_id, 'failed', f'Cannot access library path: {library_path}', status='failed')
         return jsonify({
             'success': False,
             'message': f'Cannot access library path: {library_path}',
             'uploaded': 0,
             'skipped': len(files),
-            'errors': [str(e)],
+            'errors': [],
             'upload_id': upload_id,
         }), 500
 
@@ -8405,9 +8406,20 @@ def scan_library_api():
 
 def scan_library():
     logger.info(f'Scanning whole library ...')
-    libraries = get_libraries()
-    for library in libraries:
-        scan_library_path(library.path) # Only scan, identification will be done globally
+    # Snapshot strings before scans commit and detach the ORM objects.
+    failures = []
+    for path in [lib.path for lib in get_libraries()]:
+        if not library_available(path):
+            watcher.remove_directory(path)
+            continue
+        watcher.add_directory(path)  # Idempotent; retry after a mount or registration failure.
+        try:
+            scan_library_path(path)
+        except OSError as exc:
+            logger.warning("Incomplete library scan of %s: %s", path, exc)
+            failures.append(str(exc))
+    if failures:
+        raise OSError("; ".join(failures))
 
 
 def _addon_title_allowed(title_id):

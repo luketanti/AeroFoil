@@ -11,6 +11,7 @@ New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still acc
 - `PUID` / `PGID`: control the user ID/group ID inside the container (default `1000:1000`).
 - `USER_ADMIN_NAME` / `USER_ADMIN_PASSWORD`: create or update an admin user at startup (default: unset).
 - `USER_GUEST_NAME` / `USER_GUEST_PASSWORD`: create or update a regular user at startup (default: unset).
+- `AEROFOIL_REQUIRE_LIBRARY_MARKER` (default `false`): set to `true` for storage that can leave an empty mount directory after disconnecting. First create an empty file named `.aerofoil-library` in **each mounted library root**, on the actual volume. AeroFoil never creates this file. Without it, that library is skipped during scans, missing-file cleanup, imports and uploads. The next full scan retries watcher registration once the volume returns. Automatic imports use the first available library.
 - `AEROFOIL_DB_FILE`: override SQLite database file path (legacy `OWNFOIL_DB_FILE` also supported).
 - `AEROFOIL_VERSION`: override app version label (legacy `OWNFOIL_VERSION` and `APP_VERSION` also supported).
 - `AEROFOIL_SECRET_KEY`: Flask secret key used for sessions/cookies. Recommended to set a long random value in production (default: auto-generated at startup).
