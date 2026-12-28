@@ -1,4 +1,4 @@
-from flask import Blueprint, render_template, redirect, url_for, request, jsonify
+from flask import Blueprint, g, render_template, redirect, url_for, request, jsonify
 from flask_login import login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
@@ -9,6 +9,7 @@ from app.utils import lookup_geoip
 import hashlib
 
 import logging
+import secrets
 import threading
 import time
 from urllib.parse import unquote
@@ -27,6 +28,10 @@ _AUTH_FAILURE_BURST_WINDOW_S = 1.5
 _admin_exists_cache_lock = threading.Lock()
 _admin_exists_cache = {'value': None, 'ts': 0.0}
 _ADMIN_EXISTS_CACHE_TTL_S = 30
+# Clients must not learn whether the username or the password was wrong. Unknown
+# users are checked against a dummy hash so that both failures take as long.
+_BAD_CREDENTIALS = 'Invalid username or password.'
+_DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(16), method='scrypt')
 
 
 def _invalidate_admin_exists_cache():
@@ -381,7 +386,9 @@ def admin_account_created():
             _admin_exists_cache['ts'] = time.time()
         return bool(exists)
     except Exception:
-        return False
+        # Fail closed: a database error must not reopen unauthenticated setup.
+        logger.exception('Could not check for an admin account; assuming one exists.')
+        return True
 
 
 def _setup_complete(settings: dict) -> bool:
@@ -627,6 +634,8 @@ def roles_required(roles: list, require_all=False):
     return _roles_required
 
 def basic_auth(request):
+    # Set once the password verifies, even if the account is then denied access.
+    g.basic_auth_user = None
     success = True
     error = ''
     is_admin = False
@@ -657,20 +666,22 @@ def basic_auth(request):
         return success, error, is_admin
 
     username = auth.username
-    password = auth.password
+    password = auth.password or ''
     user = User.query.filter_by(user=username).first()
+    password_ok = check_password_hash(user.password if user else _DUMMY_PASSWORD_HASH, password)
+    g.basic_auth_user = user if password_ok else None
     if user is None:
         success = False
-        error = f'Unknown user "{username}".'
+        error = _BAD_CREDENTIALS
         _log_login_event('shop_auth_failed_unknown_user', username=username, ok=False, status_code=401, window_s=30)
         if _should_count_failure(client_ip, username=username, password=password):
             lockout_triggered, _ = _record_auth_failure(client_ip, auth_config)
             if lockout_triggered:
                 _log_login_event('shop_auth_lockout_activated', username=username, ok=False, status_code=429, window_s=10)
     
-    elif not check_password_hash(user.password, password):
+    elif not password_ok:
         success = False
-        error = f'Incorrect password for user "{username}".'
+        error = _BAD_CREDENTIALS
         _log_login_event('shop_auth_failed_bad_password', username=username, ok=False, status_code=401, window_s=30)
         if _should_count_failure(client_ip, username=username, password=password):
             lockout_triggered, _ = _record_auth_failure(client_ip, auth_config)
@@ -808,7 +819,7 @@ def login():
         
     # login code goes here
     username = request.form.get('user')
-    password = request.form.get('password')
+    password = request.form.get('password') or ''
     remember = bool(request.form.get('remember'))
     next_url = request.form.get('next', '')
     settings = {}
@@ -830,6 +841,7 @@ def login():
         return redirect(url_for('auth.login'))
 
     user = User.query.filter_by(user=username).first()
+    password_ok = check_password_hash(user.password if user else _DUMMY_PASSWORD_HASH, password)
 
     # check if the user actually exists
     # take the user-supplied password, hash it, and compare it to the hashed password in the database
@@ -843,7 +855,7 @@ def login():
         return redirect(url_for('auth.login')) # if the user doesn't exist or password is wrong, reload the page
 
     # take the user-supplied password, hash it, and compare it to the hashed password in the database
-    if not check_password_hash(user.password, password):
+    if not password_ok:
         logger.warning(f'Incorrect login for user {username}')
         _log_login_event('login_failed_bad_password', username=username, ok=False, status_code=401, window_s=15)
         if _should_count_failure(client_ip, username=username, password=password):
@@ -1203,10 +1215,9 @@ def signup_post():
 
     user = User.query.filter_by(user=username).first() # if this returns a user, then the user already exists in database
     
-    if user: # if a user is found, we want to redirect back to signup page so user can try again
+    if user:
         logger.error(f'Error creating user {username}, user already exists')
-        # Todo redirect to incoming page or return success: false
-        return redirect(url_for('auth.signup'))
+        return jsonify({'success': False, 'error': 'Username already exists.'}), 409
     
     existing_admin = admin_account_created()
     if not existing_admin and not admin_access:
