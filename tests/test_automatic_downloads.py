@@ -16,6 +16,7 @@ class AutomaticDownloadTests(unittest.TestCase):
     DLC = "0100000000002001"
 
     def setUp(self):
+        self.enterContext(patch.object(manager, "load_settings", return_value={}))
         app = Flask(__name__)
         app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite://"
         library.db.init_app(app)
