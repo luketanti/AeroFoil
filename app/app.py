@@ -1929,16 +1929,33 @@ def _resolve_save_sync_user():
     return user, None, None
 
 
-def _save_sync_user_dir(user):
-    user_name = str(getattr(user, 'user', '') or '').strip()
-    user_key = secure_filename(user_name)
-    user_id = getattr(user, 'id', None)
-    if not user_key and user_id is not None:
-        user_key = secure_filename(str(user_id))
-    if not user_key:
-        user_key = 'unknown'
+def _save_sync_user_key(user):
+    return secure_filename(user.user or '') or str(user.id)
 
-    return os.path.join(SAVE_SYNC_DIR, user_key)
+
+def _save_sync_user_dir(user):
+    user_key = _save_sync_user_key(user)
+    shared_dir = os.path.join(SAVE_SYNC_DIR, user_key)
+    if user_key == user.user:
+        return shared_dir
+
+    # Different usernames can sanitize to the same key, so tell them apart by a digest of the real name.
+    digest = hashlib.sha256((user.user or '').encode('utf-8')).hexdigest()[:12]
+    user_dir = f'{shared_dir}-{digest}'
+    if os.path.isdir(user_dir) or not os.path.isdir(shared_dir):
+        return user_dir
+
+    # Saves stored before the digest was added move along unless another user shares the folder.
+    if any(other.id != user.id and _save_sync_user_key(other) == user_key for other in User.query.all()):
+        logger.warning('Save folder "%s" is shared by several users; not moving it for user id %s.', user_key, user.id)
+        return user_dir
+    try:
+        os.rename(shared_dir, user_dir)
+    except OSError as e:
+        if not os.path.isdir(user_dir):
+            logger.warning('Could not move save folder "%s": %s', user_key, e)
+            return shared_dir
+    return user_dir
 
 
 def _normalize_save_id(raw_save_id):

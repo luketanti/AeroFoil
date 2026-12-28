@@ -1,0 +1,70 @@
+"""Each user's saves stay in a folder of their own."""
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_save_sync_types import ROOT, TITLE, load_save_routes
+
+
+class SaveFolderTests(unittest.TestCase):
+    def setUp(self):
+        scratch_root = ROOT / '.tmp'
+        scratch_root.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix='save-folders-', dir=scratch_root)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.users = []
+        self.ns = load_save_routes()
+        self.ns.update(SAVE_SYNC_DIR=scratch.name, hashlib=hashlib,
+                       User=SimpleNamespace(query=SimpleNamespace(all=lambda: self.users)))
+
+    def add_user(self, name, user_id):
+        user = SimpleNamespace(user=name, id=user_id)
+        self.users.append(user)
+        return user
+
+    def user_dir(self, user):
+        return Path(self.ns['_save_sync_user_dir'](user))
+
+    def add_save(self, folder):
+        path = self.root / folder / TITLE / 'example.zip'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'save')
+        return path
+
+    def test_plain_username_keeps_its_folder(self):
+        self.assertEqual(self.user_dir(self.add_user('example-user', 1)), self.root / 'example-user')
+
+    def test_names_that_sanitize_alike_get_separate_folders(self):
+        for first, second in (('Example User', 'Example_User'), ('', '1'), ('\u0418\u04321', '\u041e\u043b1')):
+            with self.subTest(names=(first, second)):
+                self.assertNotEqual(self.user_dir(self.add_user(first, 1)), self.user_dir(self.add_user(second, 2)))
+
+    def test_existing_saves_follow_their_only_owner(self):
+        user = self.add_user('Example User', 1)
+        self.add_save('Example_User')
+        self.assertTrue((self.user_dir(user) / TITLE / 'example.zip').is_file())
+        self.assertFalse((self.root / 'Example_User').exists())
+
+    def test_existing_saves_of_several_users_are_not_moved(self):
+        user = self.add_user('Example User', 1)
+        other = self.add_user('Example_User', 2)
+        save = self.add_save('Example_User')
+        with self.assertLogs(level='WARNING'):
+            self.assertNotEqual(self.user_dir(user), self.root / 'Example_User')
+        self.assertTrue(save.is_file())
+        self.assertEqual(self.user_dir(other), self.root / 'Example_User')
+
+    def test_failed_move_keeps_using_the_existing_folder(self):
+        user = self.add_user('Example User', 1)
+        self.add_save('Example_User')
+        with patch.object(os, 'rename', side_effect=PermissionError('denied')), self.assertLogs(level='WARNING'):
+            self.assertEqual(self.user_dir(user), self.root / 'Example_User')
+
+
+if __name__ == '__main__':
+    unittest.main()

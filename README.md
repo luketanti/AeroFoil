@@ -267,7 +267,7 @@ Cheat management is admin-only. In **Users**, enable the **Cheats** permission f
 
 AeroFoil supports per-user save backup management when the user has the **Backup** flag enabled:
 
-- Save archives are stored per user under `data/saves/<username>/`.
+- Save archives are stored per user under `data/saves/<username>/`. Usernames with spaces or other characters that are unsafe in folder names use `<sanitized name>-<digest>`.
 - Multiple backup versions per title and save type are supported. Account saves and shared device saves have separate histories, extracted `latest/` directories, and `_latest.zip` caches.
 - Typed backups use `data/saves/<username>/<title_id>/<account|device>/`. Existing untyped files remain in their original locations and are reported as `unknown`; no database migration or automatic type guessing is performed.
 - In the web upload form, select Account, Device (shared), or Unknown / legacy. To classify an old backup, download it and reupload it with the correct type. CyberFoil will not restore an untyped backup automatically.
