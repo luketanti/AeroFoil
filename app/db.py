@@ -864,8 +864,9 @@ def get_libraries():
     return Libraries.query.all()
 
 def get_libraries_path():
+    # Callers import into these or drop their missing files, so skip unavailable libraries.
     libraries = Libraries.query.all()
-    return [l.path for l in libraries]
+    return [l.path for l in libraries if os.path.isdir(l.path)]
 
 def add_library(library_path):
     stmt = insert(Libraries).values(path=library_path).on_conflict_do_nothing()
@@ -1191,11 +1192,12 @@ def remove_missing_files_from_db():
         last_id = 0
         total_deleted = 0
         total_apps_updated = 0
+        unavailable = [library.id for library in get_libraries() if not os.path.isdir(library.path)]
 
         while True:
             rows = (
                 db.session.query(Files.id, Files.filepath)
-                .filter(Files.id > last_id)
+                .filter(Files.id > last_id, Files.library_id.notin_(unavailable))
                 .order_by(Files.id)
                 .limit(batch_size)
                 .all()

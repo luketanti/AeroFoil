@@ -6324,17 +6324,16 @@ def upload_library_files():
         _set_upload_job_stage(upload_id, 'failed', 'No library path configured.', status='failed')
         return jsonify({'success': False, 'message': 'No library path configured.', 'uploaded': 0, 'skipped': 0, 'errors': [], 'upload_id': upload_id}), 400
 
-    try:
-        os.makedirs(library_path, exist_ok=True)
-    except Exception as e:
-        logger.error("Unable to create/access library path %s: %s", library_path, e)
+    # Creating a missing library would write into the mount point of an unmounted drive.
+    if not os.path.isdir(library_path):
+        logger.error("Library path %s is not available", library_path)
         _set_upload_job_stage(upload_id, 'failed', f'Cannot access library path: {library_path}', status='failed')
         return jsonify({
             'success': False,
             'message': f'Cannot access library path: {library_path}',
             'uploaded': 0,
             'skipped': len(files),
-            'errors': [str(e)],
+            'errors': [],
             'upload_id': upload_id,
         }), 500
 
@@ -8369,9 +8368,8 @@ def scan_library_api():
 
 def scan_library():
     logger.info(f'Scanning whole library ...')
-    libraries = get_libraries()
-    for library in libraries:
-        scan_library_path(library.path) # Only scan, identification will be done globally
+    for library_path in get_libraries_path():
+        scan_library_path(library_path) # Only scan, identification will be done globally
 
 
 def _addon_title_allowed(title_id):

@@ -189,6 +189,10 @@ def init_libraries(app, watcher, paths):
         for library in get_libraries():
             path = library.path
             if not os.path.exists(path):
+                if path in paths:
+                    # Usually a mount that is not ready yet; only an admin removes configured libraries.
+                    logger.warning(f"Library {path} is not available. Keeping its settings and database entries.")
+                    continue
                 logger.warning(f"Library {path} no longer exists, deleting from database.")
                 # Use the complete removal function for consistency
                 remove_library_complete(app, watcher, path)
@@ -757,9 +761,8 @@ def process_library_identification(app):
         )
     try:
         with app.app_context():
-            libraries = get_libraries()
-            for library in libraries:
-                identify_library_files(library.path)
+            for library_path in get_libraries_path():
+                identify_library_files(library_path)
 
     except Exception as e:
         logger.error(f"Error during library identification process: {e}")
@@ -1246,16 +1249,27 @@ def _format_version_txt(value):
     patch = num & 0xFF
     return f"{major}.{minor}.{patch}"
 
-def _ensure_unique_path(path):
+def _ensure_unique_path(path, current_path=None):
     if not os.path.exists(path):
         return path
     base, ext = os.path.splitext(path)
     counter = 1
     while True:
         candidate = f"{base} ({counter}){ext}"
-        if not os.path.exists(candidate):
+        if candidate == current_path or not os.path.exists(candidate):
             return candidate
         counter += 1
+
+def _is_same_entry(path, other_path):
+    """Whether both paths name one directory entry, as spellings do on a case-insensitive disk.
+
+    Hard links share an inode but are separate entries, so samefile() alone is not enough.
+    """
+    if not os.path.exists(other_path) or not os.path.samefile(path, other_path):
+        return False
+    folder, name = os.path.split(path)
+    other_folder, other_name = os.path.split(other_path)
+    return os.path.samefile(folder, other_folder) and (name == other_name or other_name not in os.listdir(folder))
 
 def _get_file_signature(filepath):
     # Sharing a single app/version does not make two NUP packs interchangeable.
@@ -1907,13 +1921,16 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                     results['skipped'] += 1
                     add_detail(f"Skip already organized: {file_entry.filepath}.")
                     continue
-                if os.path.exists(dest_path):
+                if _is_same_entry(file_entry.filepath, dest_path):
+                    # Not a duplicate: only the name needs its new spelling.
+                    dest_path = os.path.join(os.path.dirname(file_entry.filepath), dest_filename)
+                elif os.path.exists(dest_path):
                     old_path = file_entry.filepath
                     signature_match = False
                     old_signature = _get_file_signature(old_path)
                     dest_signature = _get_file_signature(dest_path)
                     if old_signature and dest_signature:
-                        signature_match = bool(old_signature.intersection(dest_signature))
+                        signature_match = old_signature <= dest_signature
                     try:
                         old_size = os.path.getsize(old_path) if os.path.exists(old_path) else None
                         dest_size = os.path.getsize(dest_path)
@@ -1921,6 +1938,10 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         old_size = None
                         dest_size = None
 
+                    if signature_match and dry_run:
+                        results['skipped'] += 1
+                        add_detail(f"Plan delete duplicate: {old_path} (already at {dest_path}).")
+                        continue
                     if signature_match:
                         existing_entry = Files.query.filter_by(filepath=dest_path).first()
                         if existing_entry:
@@ -1941,7 +1962,11 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         results['skipped'] += 1
                         add_detail(f"Skip duplicate; kept existing: {dest_path}.")
                         continue
-                dest_path = _ensure_unique_path(dest_path)
+                    dest_path = _ensure_unique_path(dest_path, file_entry.filepath)
+                if dest_path == file_entry.filepath:
+                    results['skipped'] += 1
+                    add_detail(f"Skip already organized: {file_entry.filepath}.")
+                    continue
 
                 if not dry_run:
                     try:
@@ -2070,13 +2095,16 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                 results['skipped'] += 1
                 add_detail(f"Skip already organized: {file_entry.filepath}.")
                 continue
-            if os.path.exists(dest_path):
+            if _is_same_entry(file_entry.filepath, dest_path):
+                # Not a duplicate: only the name needs its new spelling.
+                dest_path = os.path.join(os.path.dirname(file_entry.filepath), dest_filename)
+            elif os.path.exists(dest_path):
                 old_path = file_entry.filepath
                 signature_match = False
                 old_signature = _get_file_signature(old_path)
                 dest_signature = _get_file_signature(dest_path)
                 if old_signature and dest_signature:
-                    signature_match = bool(old_signature.intersection(dest_signature))
+                    signature_match = old_signature <= dest_signature
                 try:
                     old_size = os.path.getsize(old_path) if os.path.exists(old_path) else None
                     dest_size = os.path.getsize(dest_path)
@@ -2084,6 +2112,10 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                     old_size = None
                     dest_size = None
 
+                if signature_match and dry_run:
+                    results['skipped'] += 1
+                    add_detail(f"Plan delete duplicate: {old_path} (already at {dest_path}).")
+                    continue
                 if signature_match:
                     existing_entry = Files.query.filter_by(filepath=dest_path).first()
                     if existing_entry:
@@ -2102,7 +2134,11 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                     results['skipped'] += 1
                     add_detail(f"Skip duplicate; kept existing: {dest_path}.")
                     continue
-            dest_path = _ensure_unique_path(dest_path)
+                dest_path = _ensure_unique_path(dest_path, file_entry.filepath)
+            if dest_path == file_entry.filepath:
+                results['skipped'] += 1
+                add_detail(f"Skip already organized: {file_entry.filepath}.")
+                continue
 
             if not dry_run:
                 try:
@@ -2402,6 +2438,10 @@ def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
             app_type=APP_TYPE_UPD,
             owned=True
         ).filter(Apps.files.any(~Files.nup_filter())).all()
+        # A stale row or a NUP pack must not cost the only installable copy.
+        update_apps = [app for app in update_apps if any(
+            get_supported_content_extension(f.filepath) != 'nup' and os.path.exists(f.filepath) for f in app.files
+        )]
         if len(update_apps) <= 1:
             continue
 
@@ -2466,7 +2506,8 @@ def delete_duplicates(dry_run=False, verbose=False, detail_limit=200):
     apps = Apps.query.filter(Apps.owned.is_(True)).all()
     for app in apps:
         app_files_list = [f for f in list(app.files or []) if f and f.filepath
-                          and get_supported_content_extension(f.filepath) != 'nup']
+                          and get_supported_content_extension(f.filepath) != 'nup'
+                          and os.path.exists(f.filepath)]
         if len(app_files_list) <= 1:
             continue
 

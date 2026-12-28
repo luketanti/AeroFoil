@@ -231,7 +231,7 @@ class Handler(FileSystemEventHandler):
 
     def on_any_event(self, event):
         for directory in self.directories:
-            if event.src_path.startswith(directory):
+            if event.src_path.startswith(os.path.join(directory, '')):
                 try:
                     self.collect_event(event, directory)
                 except Exception:
