@@ -1910,10 +1910,10 @@ def _resolve_save_sync_user():
         if not auth or not auth.username or not auth.password:
             return None, 'Save sync requires username/password authentication.', 401
 
-        _, error, _ = basic_auth(request)
-        user = g.basic_auth_user
-        if user is None:
-            return None, error, 401
+        success, error, _ = basic_auth(request, save_sync=True)
+        if not success:
+            return None, error, 403 if g.basic_auth_user is not None else 401
+        return g.basic_auth_user, None, None
 
     if bool(getattr(user, 'frozen', False)):
         message = (getattr(user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
@@ -2772,14 +2772,16 @@ def _get_frozen_request_user():
     """Frozen account making this request. A basic-auth username only counts once its password verifies."""
     if current_user.is_authenticated:
         return current_user if current_user.frozen else None
-    username = _get_request_user()
-    user = User.query.filter_by(user=username).first() if username else None
-    if user is None or not user.frozen:
-        return None
-    # Public shops do not check credentials beforehand.
+    # A cached None means credentials were already checked and rejected.
     if 'basic_auth_user' not in g:
+        # Public shops only need to verify credentials for a frozen notice.
+        username = _get_request_user()
+        user = User.query.filter_by(user=username).first() if username else None
+        if user is None or not user.frozen:
+            return None
         basic_auth(request)
-    return g.basic_auth_user
+    user = g.basic_auth_user
+    return user if user is not None and user.frozen else None
 
 
 # --- ESRB / age content filter ---------------------------------------------

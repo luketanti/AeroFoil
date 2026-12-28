@@ -633,7 +633,8 @@ def roles_required(roles: list, require_all=False):
 
     return _roles_required
 
-def basic_auth(request):
+def basic_auth(request, *, save_sync=False):
+    event_prefix = 'save_sync_auth' if save_sync else 'shop_auth'
     # Set once the password verifies, even if the account is then denied access.
     g.basic_auth_user = None
     success = True
@@ -652,17 +653,17 @@ def basic_auth(request):
         success = False
         if block_reason == 'permanent':
             error = 'Access blocked for this client IP.'
-            _log_login_event('shop_auth_blocked_permanent_ip', username=None, ok=False, status_code=403, window_s=30)
+            _log_login_event(f'{event_prefix}_blocked_permanent_ip', username=None, ok=False, status_code=403, window_s=30)
         else:
             error = f'Too many failed attempts from this client IP. Try again in {int(remaining_s)}s.'
-            _log_login_event('shop_auth_blocked_temporary_ip', username=None, ok=False, status_code=429, window_s=15)
+            _log_login_event(f'{event_prefix}_blocked_temporary_ip', username=None, ok=False, status_code=429, window_s=15)
         return success, error, is_admin
 
     auth = request.authorization
     if auth is None:
         success = False
         error = 'Shop requires authentication.'
-        _log_login_event('shop_auth_missing', username=None, ok=False, status_code=401, window_s=30)
+        _log_login_event(f'{event_prefix}_missing', username=None, ok=False, status_code=401, window_s=30)
         return success, error, is_admin
 
     username = auth.username
@@ -673,37 +674,43 @@ def basic_auth(request):
     if user is None:
         success = False
         error = _BAD_CREDENTIALS
-        _log_login_event('shop_auth_failed_unknown_user', username=username, ok=False, status_code=401, window_s=30)
+        _log_login_event(f'{event_prefix}_failed_unknown_user', username=username, ok=False, status_code=401, window_s=30)
         if _should_count_failure(client_ip, username=username, password=password):
             lockout_triggered, _ = _record_auth_failure(client_ip, auth_config)
             if lockout_triggered:
-                _log_login_event('shop_auth_lockout_activated', username=username, ok=False, status_code=429, window_s=10)
+                _log_login_event(f'{event_prefix}_lockout_activated', username=username, ok=False, status_code=429, window_s=10)
     
     elif not password_ok:
         success = False
         error = _BAD_CREDENTIALS
-        _log_login_event('shop_auth_failed_bad_password', username=username, ok=False, status_code=401, window_s=30)
+        _log_login_event(f'{event_prefix}_failed_bad_password', username=username, ok=False, status_code=401, window_s=30)
         if _should_count_failure(client_ip, username=username, password=password):
             lockout_triggered, _ = _record_auth_failure(client_ip, auth_config)
             if lockout_triggered:
-                _log_login_event('shop_auth_lockout_activated', username=username, ok=False, status_code=429, window_s=10)
+                _log_login_event(f'{event_prefix}_lockout_activated', username=username, ok=False, status_code=429, window_s=10)
 
     elif getattr(user, 'frozen', False):
         success = False
         message = (getattr(user, 'frozen_message', None) or '').strip()
         error = message if message else 'Account is frozen.'
-        _log_login_event('shop_auth_denied_frozen', username=username, ok=False, status_code=403, window_s=60)
+        _log_login_event(f'{event_prefix}_denied_frozen', username=username, ok=False, status_code=403, window_s=60)
 
     elif not user.has_shop_access():
         success = False
         error = f'User "{username}" does not have access to the shop.'
-        _log_login_event('shop_auth_denied_no_access', username=username, ok=False, status_code=403, window_s=60)
+        _log_login_event(f'{event_prefix}_denied_no_access', username=username, ok=False, status_code=403, window_s=60)
+
+    elif save_sync and not user.backup_access:
+        success = False
+        error = 'Backup access is required for save sync.'
+        _clear_auth_failures(client_ip)
+        _log_login_event('save_sync_auth_denied_no_backup', username=username, ok=False, status_code=403, window_s=60)
 
     else:
         is_admin = user.has_admin_access()
         _clear_auth_failures(client_ip)
         # Basic auth may be sent on every request; dedupe to avoid log spam.
-        _log_login_event('shop_auth_success', username=username, ok=True, status_code=200, window_s=60)
+        _log_login_event(f'{event_prefix}_success', username=username, ok=True, status_code=200, window_s=60)
     return success, error, is_admin
 
 auth_blueprint = Blueprint('auth', __name__)

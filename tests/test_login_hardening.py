@@ -125,6 +125,24 @@ class SaveSyncAuthTests(LoginHardeningTestCase):
             with patch('app.app.current_user', _AnonymousUser()):
                 return appmod._resolve_save_sync_user()
 
+    def test_save_sync_events_are_distinct_from_shop_events(self):
+        self.use_users(_make_user())
+        with patch('app.auth._log_login_event') as log:
+            self.resolve('example-user', 'wrong-password')
+            self.resolve('example-user', PASSWORD)
+            with self.request_context(headers=_basic_header('example-user', PASSWORD)):
+                authmod.basic_auth(appmod.request)
+        self.assertEqual([event.args[0] for event in log.call_args_list], [
+            'save_sync_auth_failed_bad_password', 'save_sync_auth_success', 'shop_auth_success',
+        ])
+
+    def test_backup_denial_is_not_logged_as_success(self):
+        self.use_users(_make_user(backup=False))
+        with patch('app.auth._log_login_event') as log:
+            self.assertEqual(self.resolve('example-user', PASSWORD)[2], 403)
+        log.assert_called_once_with('save_sync_auth_denied_no_backup', username='example-user',
+                                    ok=False, status_code=403, window_s=60)
+
     def test_wrong_password_and_unknown_user_get_identical_401(self):
         self.use_users(_make_user(frozen=True, frozen_message='Frozen notice'))
         wrong = self.resolve('example-user', 'wrong-password')
@@ -176,6 +194,23 @@ class FrozenDisclosureTests(LoginHardeningTestCase):
         shop = {'public': public, 'encrypt': False}
         with patch('app.app.app_settings', {'shop': shop}), self.request_context(headers=headers):
             return endpoint().get_json()
+
+    def test_frozen_check_reuses_verified_and_rejected_basic_auth_results(self):
+        for frozen, password, expected in [
+            (True, PASSWORD, True),
+            (False, PASSWORD, False),
+            (True, 'wrong-password', False),
+        ]:
+            user = _make_user(frozen=frozen)
+            with (
+                self.subTest(frozen=frozen, expected=expected),
+                self.request_context(headers=_basic_header(user.user, password)),
+                patch('app.auth.User', _user_model(user)),
+                patch('app.app.User') as model,
+            ):
+                authmod.basic_auth(appmod.request)
+                self.assertIs(appmod._get_frozen_request_user(), user if expected else None)
+                model.query.filter_by.assert_not_called()
 
     def test_wrong_password_does_not_reveal_frozen_state(self):
         self.assertEqual(self.call_shop('wrong-password', public=False), {'error': 'Invalid username or password.'})

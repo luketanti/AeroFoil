@@ -938,6 +938,12 @@
         $.ajax({
             url: "/api/user/signup",
             type: 'POST',
+            error: function (xhr) {
+                if (xhr.status === 409) {
+                    $('#newUserNameFeedback').text(xhr.responseJSON?.error || 'Username already exists.');
+                    $('#inputNewUser').addClass('is-invalid').trigger('focus');
+                }
+            },
             data: JSON.stringify(data),
             contentType: "application/json",
             success: function (result) {
