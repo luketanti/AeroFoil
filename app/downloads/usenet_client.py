@@ -6,7 +6,7 @@ import base64
 
 import requests
 
-from app.downloads.constants import DOWNLOADS_USER_AGENT
+from app.downloads.constants import DOWNLOADS_USER_AGENT, DownloadClientError
 from app.downloads.update_selection import (
     NZB_DLC_SELECTION_ERROR,
     NZB_UPDATE_SELECTION_ERROR,
@@ -17,9 +17,23 @@ from app.downloads.update_selection import (
 
 logger = logging.getLogger("downloads.sabnzbd")
 
-NZBGET_GROUP_STATUS_DOWNLOADING = ("DOWNLOADING", "PAUSED", "QUEUED", "LOADING")
-NZBGET_GROUP_STATUS_COMPLETED = ("SUCCESS", "WARNING")
-NZBGET_GROUP_STATUS_FAILED = ("FAILURE", "DELETED")
+# Every listgroups entry is still in progress: besides QUEUED/PAUSED/DOWNLOADING,
+# NZBGet reports FETCHING and post-processing states (PP_QUEUED, LOADING_PARS,
+# REPAIRING, UNPACKING, MOVING, ...) until the item moves to history.
+# History statuses are compound, e.g. SUCCESS/UNPACK, WARNING/SCRIPT, DELETED/COPY.
+NZBGET_HISTORY_SUCCESS_PREFIX = "SUCCESS/"
+# Warnings that still leave a usable payload; the others mean unpack or repair failed.
+NZBGET_HISTORY_USABLE_WARNINGS = ("WARNING/SCRIPT", "WARNING/HEALTH")
+NZBGET_HISTORY_FAILED_PREFIXES = ("FAILURE/", "DELETED/", "WARNING/")
+
+
+def _classify_nzbget_history_status(status):
+    status = str(status or "").strip().upper()
+    if status.startswith(NZBGET_HISTORY_SUCCESS_PREFIX) or status in NZBGET_HISTORY_USABLE_WARNINGS:
+        return "completed"
+    if status.startswith(NZBGET_HISTORY_FAILED_PREFIXES):
+        return "failed"
+    return None
 
 def test_sabnzbd(url, api_key, timeout_seconds=10):
     if not url:
@@ -119,8 +133,8 @@ def list_active(url, api_key, category=None, timeout_seconds=15):
             mode="queue",
             timeout_seconds=timeout_seconds,
         )
-    except Exception:
-        return []
+    except Exception as exc:
+        raise DownloadClientError(f"SABnzbd queue request failed: {exc}") from exc
     queue = payload.get("queue") if isinstance(payload, dict) else {}
     raw_slots = queue.get("slots") or []
     queue_speed = _bytes_per_second(queue.get("kbpersec"))
@@ -178,8 +192,8 @@ def list_history(url, api_key, category=None, timeout_seconds=15):
             mode="history",
             timeout_seconds=timeout_seconds,
         )
-    except Exception:
-        return []
+    except Exception as exc:
+        raise DownloadClientError(f"SABnzbd history request failed: {exc}") from exc
     history = payload.get("history") if isinstance(payload, dict) else {}
     slots = history.get("slots") or []
     completed_dir = _normalize_completed_root(
@@ -581,9 +595,9 @@ def list_active_nzbget(url, username, password, category=None, timeout_seconds=1
     if not url or not username or password is None:
         return []
     try:
-        groups = _nzbget_request(url, username, password, "listgroups", timeout_seconds=timeout_seconds)
-    except Exception:
-        return []
+        groups = _nzbget_request(url, username, password, "listgroups", timeout_seconds=timeout_seconds, params=[0])
+    except Exception as exc:
+        raise DownloadClientError(f"NZBGet queue request failed: {exc}") from exc
     out = []
     for item in (groups or []):
         if not isinstance(item, dict):
@@ -592,8 +606,6 @@ def list_active_nzbget(url, username, password, category=None, timeout_seconds=1
         if category and cat != category:
             continue
         status = str(item.get("Status") or "").strip().upper()
-        if status not in NZBGET_GROUP_STATUS_DOWNLOADING:
-            continue
         total_size = _to_int(item.get("FileSizeMB"), 0) * 1024 * 1024
         remaining_mb = _to_int(item.get("RemainingSizeMB"), 0)
         remaining = max(remaining_mb, 0) * 1024 * 1024
@@ -625,8 +637,8 @@ def list_history_nzbget(url, username, password, category=None, timeout_seconds=
         return []
     try:
         history = _nzbget_request(url, username, password, "history", timeout_seconds=timeout_seconds)
-    except Exception:
-        return []
+    except Exception as exc:
+        raise DownloadClientError(f"NZBGet history request failed: {exc}") from exc
     groups = []
     if isinstance(history, dict):
         groups = history.get("History") or history.get("history") or []
@@ -639,12 +651,11 @@ def list_history_nzbget(url, username, password, category=None, timeout_seconds=
         cat = str(item.get("Category") or "").strip()
         if category and cat != category:
             continue
+        # Hidden duplicate records (Kind=DUP) have no files of their own.
+        if str(item.get("Kind") or "NZB").strip().upper() == "DUP":
+            continue
         status = str(item.get("Status") or "").strip().upper()
-        terminal_state = None
-        if status in NZBGET_GROUP_STATUS_COMPLETED:
-            terminal_state = "completed"
-        elif status in NZBGET_GROUP_STATUS_FAILED:
-            terminal_state = "failed"
+        terminal_state = _classify_nzbget_history_status(status)
         if not terminal_state:
             continue
         out.append({
@@ -889,12 +900,10 @@ def list_downloadstation(url, username, password, category=None, timeout_seconds
     _ = category
     ok, error, sid = _downloadstation_auth(url, username, password, timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load Download Station queue: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Download Station queue: {error}")
     ok, error, data = _downloadstation_task(url, sid, "list", timeout_seconds=timeout_seconds, extra={"additional": "detail,transfer"})
     if not ok:
-        logger.warning("Failed to load Download Station queue: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load Download Station queue: {error}")
     out = []
     for item in (data.get("tasks") or []):
         if str(item.get("type") or "").lower() not in ("nzb", "http", "ftp"):
@@ -1015,16 +1024,14 @@ def add_nzbvortex(url, api_key, download_url, category=None, timeout_seconds=15)
 def list_nzbvortex(url, api_key, category=None, timeout_seconds=15):
     ok, error, sid = _nzbvortex_login(url, api_key, timeout_seconds=timeout_seconds)
     if not ok:
-        logger.warning("Failed to load NZBVortex queue: %s", error)
-        return []
+        raise DownloadClientError(f"Failed to load NZBVortex queue: {error}")
     api = _nzbvortex_api_url(url)
     params = {"sessionid": sid, "limitDone": 200}
     if category:
         params["groupName"] = category
     resp = requests.get(f"{api}/nzb", params=params, timeout=timeout_seconds, headers={"User-Agent": DOWNLOADS_USER_AGENT})
     if resp.status_code != 200:
-        logger.warning("Failed to load NZBVortex queue: status %s", resp.status_code)
-        return []
+        raise DownloadClientError(f"NZBVortex returned {resp.status_code} listing its queue.")
     payload = resp.json() if resp.content else {}
     out = []
     for item in payload.get("items") or []:

@@ -772,6 +772,15 @@ def extract_local_metadata(filepath, scripts_dir=None, preferred_language=None, 
     if not os.path.isfile(filepath):
         return {}
 
+    if filepath.lower().endswith((".nup", ".nup.hdf")):
+        from app.nup import read_metadata
+        try:
+            with open(filepath, "rb") as stream:
+                return read_metadata(stream, preferred_language, preferred_region)
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot read NUP metadata for %s: %s", filepath, exc)
+            return {}
+
     cached = _load_persistent_metadata_cache(filepath)
     if isinstance(cached, dict):
         logger.debug("Local metadata parse: cache hit for %s", filepath)

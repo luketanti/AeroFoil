@@ -1,0 +1,12 @@
+{
+    "id": "minimal",
+    "version": "1.0.0",
+    "api": 1,
+    "settings": {
+        "message": {
+            "type": "text",
+            "label": "Welcome message",
+            "default": "Welcome to AeroFoil!"
+        }
+    }
+}

@@ -14,6 +14,7 @@ class JobScheduler:
         self.app = app
         self._lock = threading.RLock()
         self.scheduled_jobs: Dict[str, Dict[str, Any]] = {}
+        self._active_recurring_ids = set()
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self._running = True
         self._sleep_time = 1  # seconds
@@ -41,7 +42,11 @@ class JobScheduler:
         with self._lock:
             for job_id, job in list(self.scheduled_jobs.items()):
                 if job['next_run'] <= now:
-                    self._execute_job(job)
+                    if not job['run_once'] and job_id in self._active_recurring_ids:
+                        logger.debug("Skipping job %s because its previous run is queued or running.", job_id)
+                    else:
+                        self._execute_job(job)
+                    # Advance missed ticks instead of building a backlog.
                     self._reschedule(job)
 
     def _execute_job(self, job: Dict[str, Any]):
@@ -72,7 +77,18 @@ class JobScheduler:
                     schedule_info = f" Next run at {job['next_run']}" if not job.get('run_once') else ""
                     logger.error(f"Job {job['id']} failed: {e}.{schedule_info}")
 
-        self.executor.submit(job_wrapper)
+        future = self.executor.submit(job_wrapper)
+        if not job['run_once']:
+            # _check_jobs holds the lock through submission and registration.
+            # Track by ID so replacing the schedule cannot bypass an active run.
+            job_id = job['id']
+            self._active_recurring_ids.add(job_id)
+
+            def release_job(_future):
+                with self._lock:
+                    self._active_recurring_ids.discard(job_id)
+
+            future.add_done_callback(release_job)
 
     def _reschedule(self, job: Dict[str, Any]):
         if job.get('run_once'):

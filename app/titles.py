@@ -12,7 +12,9 @@ import shutil
 from contextlib import contextmanager
 
 from app import titledb
+from app import media_cache
 from app import metadata_sources
+from app.addons import addons
 from app.constants import *
 from app.utils import *
 from app.settings import *
@@ -827,6 +829,8 @@ def get_file_size(filepath):
 def get_file_info(filepath):
     filedir, filename = os.path.split(filepath)
     extension = filename.split('.')[-1]
+    if get_supported_content_extension(filename) == 'nup':
+        extension = 'nup'
     
     compressed = False
     if extension in ['nsz', 'xcz']:
@@ -1218,12 +1222,57 @@ def _identify_file_from_local_metadata(filepath):
         app_type = APP_TYPE_BASE
     return [(title_id, app_type, app_id, version)]
 
+def _identify_nup(filepath):
+    from app.nup import read_packages
+
+    with open(filepath, 'rb') as stream:
+        packages = read_packages(stream)
+    base = next((p.title_id for p in packages if p.kind == APP_TYPE_BASE), None)
+    contents = []
+    seen = {}
+    for package in packages:
+        app_id = package.title_id
+        kind = package.kind
+        if kind == APP_TYPE_BASE:
+            title_id = app_id
+        elif kind == APP_TYPE_UPD:
+            # Unpacked programs can carry the base ID instead of the patch ID.
+            title_id = base or get_title_id_from_app_id(app_id, kind)
+            if app_id == title_id:
+                app_id = title_id[:-3] + '800'
+        elif base:
+            title_id = base
+        else:
+            title_id, known_kind = identify_appId(app_id)
+            if not title_id or known_kind != kind:
+                title_id = get_title_id_from_app_id(app_id, kind)
+        if not re.fullmatch(r'[0-9A-F]{16}', title_id):
+            raise ValueError('Invalid NUP application ID')
+        # Multiple content indexes can represent the same DLC version.
+        key = (app_id, package.version)
+        if key in seen:
+            if kind == seen[key] == APP_TYPE_DLC:
+                continue
+            raise ValueError('Duplicate NUP application')
+        seen[key] = kind
+        contents.append((title_id, kind, app_id, package.version))
+        if package.inferred_base:
+            contents.append((title_id, APP_TYPE_BASE, title_id, 0))
+    return contents
+
+
 def identify_file(filepath):
     filename = os.path.split(filepath)[-1]
     contents = []
     success = True
     error = ''
-    if keys_loaded():
+    if get_supported_content_extension(filename) == 'nup':
+        identification = 'nup'
+        try:
+            contents = _identify_nup(filepath)
+        except (OSError, ValueError) as exc:
+            return identification, False, [], str(exc)
+    elif keys_loaded():
         identification = 'cnmt'
         try:
             cnmt_contents = identify_file_from_cnmt(filepath)
@@ -1292,6 +1341,7 @@ def _get_manual_title_override(title_id):
 
 def _apply_manual_title_override(title_id, info):
     out = dict(info or {})
+    addons.enrich_metadata(title_id, out)
     override = _get_manual_title_override(title_id)
     if not isinstance(override, dict) or not override:
         return out
@@ -1427,7 +1477,7 @@ def _candidate_paths_for_local_metadata_lookup(lookup_id):
 
     seen = set()
     out = []
-    preferred_exts = {".nsp", ".xci", ".nsz", ".xcz"}
+    preferred_exts = {f".{ext}" for ext in ALLOWED_EXTENSIONS}
     for row in rows:
         filepath = str(getattr(row, "filepath", "") or "").strip()
         if not filepath or filepath in seen:
@@ -1481,8 +1531,9 @@ def _cache_local_media(title_key, icon_bytes):
         icon_dir = os.path.join(CACHE_DIR, "icons")
         os.makedirs(icon_dir, exist_ok=True)
         icon_path = os.path.join(icon_dir, f"{safe_key}.jpg")
-        with open(icon_path, "wb") as handle:
-            handle.write(icon_bytes)
+        with media_cache.atomic_path(icon_path) as temporary:
+            with open(temporary, "wb") as handle:
+                handle.write(icon_bytes)
         icon_cached = True
     except Exception:
         icon_cached = False
@@ -1527,7 +1578,8 @@ def _alias_cached_media(source_key, target_key):
         try:
             os.makedirs(cache_dir, exist_ok=True)
             if os.path.abspath(source_path) != os.path.abspath(target_path):
-                shutil.copy2(source_path, target_path)
+                with media_cache.atomic_path(target_path) as temporary:
+                    shutil.copy2(source_path, temporary)
             if media_kind == "icons":
                 icon_ok = True
             else:

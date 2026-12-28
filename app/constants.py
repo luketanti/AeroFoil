@@ -93,6 +93,10 @@ DEFAULT_SETTINGS = {
                         "folder": "{title} [{title_id}]/DLC/{dlc_name} [{app_id}]",
                         "filename": "{title} - {dlc_name} [{app_id}] [DLC][v{version}].{ext}",
                     },
+                    "nup": {
+                        "folder": "{title} [{title_id}]/NUP",
+                        "filename": "{title} [{title_id}] [NUP].{ext}",
+                    },
                     "other": {
                         "folder": "{title} [{title_id}]/Other",
                         "filename": "{title} [{title_id}] [UNKNOWN].{ext}",
@@ -180,8 +184,38 @@ DEFAULT_SETTINGS = {
         # that have no known rating (homebrew, unidentified files, or titles
         # missing from TitleDB). True = fail-closed (safest for child accounts).
         "block_unrated": True,
-    }
+    },
+    "notifications": {
+        "telegram": {
+            "enabled": False,
+            "bot_token": "",
+            "chat_id": "",
+            "message_template": (
+                "{username} started downloading {title_name} ({content_type} v{version})\n"
+                "File: {filename} ({size})"
+            ),
+            # Which content types trigger a notification: base, update, dlc.
+            "downloads_enabled": True,
+            "content_types": ["base", "update", "dlc"],
+            "library_message_template": "Added to the library\n{items}",
+            "library_image": "none",
+            "availability_message_template": "New content available\n{items}",
+            "availability_image": "none",
+            "availability_enabled": True,
+            "availability_types": [],
+            "library_enabled": True,
+            "library_types": [],
+            # Game image attached to the message: none, icon or banner.
+            "image": "none",
+        },
+    },
 }
+
+# Content types that can trigger download notifications.
+NOTIFICATION_CONTENT_TYPES = ('base', 'update', 'dlc')
+NOTIFICATION_AVAILABILITY_TYPES = ('update', 'dlc', 'dlc_update')
+# Game image choices for download notifications.
+NOTIFICATION_IMAGE_TYPES = ('none', 'icon', 'banner')
 
 BUILTIN_TITLE_MANUAL_OVERRIDES = {
     "018FCC923D8D0000": {
@@ -251,6 +285,7 @@ ALLOWED_EXTENSIONS = [
     'nsz',
     'xci',
     'xcz',
+    'nup',
 ]
 
 APP_TYPE_BASE = 'BASE'

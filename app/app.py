@@ -6,13 +6,15 @@ PROJECT_DIR = os.path.dirname(APP_DIR)
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-from flask import Flask, render_template, request, redirect, url_for, jsonify, send_from_directory, Response, has_app_context, has_request_context, g
+from flask import Flask, abort, render_template, request, redirect, url_for, jsonify, send_from_directory, Response, has_app_context, has_request_context, g
 from flask_login import LoginManager, current_user
 from werkzeug.utils import secure_filename
 from werkzeug.security import check_password_hash
 from werkzeug.exceptions import RequestEntityTooLarge
 from sqlalchemy import func, and_, or_, case, literal
 from sqlalchemy import inspect
+from sqlalchemy.exc import SQLAlchemyError
+from app.healthcheck import server_address
 from app.scheduler import init_scheduler
 from functools import wraps
 from app.file_watcher import Watcher
@@ -26,6 +28,12 @@ from datetime import timedelta, datetime
 flask.cli.show_server_banner = lambda *args: None
 from app.constants import *
 from app.settings import *
+from app.addons import addons, load_addons
+from app.addon_api import dlc_status
+from app import library_uploads
+from app.addon_ui import routes as addon_ui_routes
+from app.addon_admin import installed, routes as addon_routes
+from app.downloads.search import has_search_provider, search_client
 from app.downloads import ProwlarrClient, filter_results, test_download_client, get_supported_download_clients, get_download_client_capabilities, get_download_client_diagnostics, run_downloads_job, manual_search_update, queue_download_url, search_update_options, check_completed_downloads, get_downloads_state, get_active_downloads, get_download_ui_visibility, filter_download_search_results, sort_download_search_results, remove_pending_download, remove_duplicate_download, dismiss_duplicate_download
 from app.library import organize_library, delete_older_updates, delete_duplicates, delete_library_content, delete_orphaned_addons
 from app.db import *
@@ -56,6 +64,8 @@ from urllib.parse import quote
 
 from app import discovery
 from app import compressed_stream
+from app import notifications
+from app import media_cache
 
 from app.db import add_access_event, get_access_events
 
@@ -78,8 +88,6 @@ _media_cache_index = {
     'banner': {}, # title_id -> filename
 }
 _media_cache_last_reset = 0
-
-_media_resize_lock = threading.Lock()
 
 _ICON_SIZE = (300, 300)
 _BANNER_SIZE = (920, 520)
@@ -165,15 +173,11 @@ def _resize_image_to_path(src_path, dest_path, size, quality=85):
             im = ImageOps.exif_transpose(im)
             fitted = ImageOps.fit(im, size, method=Image.Resampling.LANCZOS)
 
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-
-            if _is_jpeg_name(dest_path):
-                if fitted.mode not in ('RGB',):
-                    fitted = fitted.convert('RGB')
-                fitted.save(dest_path, format='JPEG', quality=quality, optimize=True, progressive=True)
-            else:
-                # PNG etc.
-                fitted.save(dest_path, optimize=True)
+            with media_cache.atomic_path(dest_path) as temporary:
+                if _is_jpeg_name(dest_path):
+                    fitted.convert('RGB').save(temporary, format='JPEG', quality=quality, optimize=True, progressive=True)
+                else:
+                    fitted.save(temporary, optimize=True)
         return True
     except Exception as e:
         logger.error(f"Failed to resize image from {src_path} to {dest_path}: {e}")
@@ -222,14 +226,14 @@ def _get_cached_media_filename(cache_dir, title_id, media_kind='icon'):
             cached_name = _media_cache_index.get(media_kind, {}).get(title_id)
         if cached_name:
             path = os.path.join(cache_dir, cached_name)
-            if os.path.exists(path):
+            if _has_media_file(path):
                 return cached_name
             with _media_cache_lock:
                 _media_cache_index.get(media_kind, {}).pop(title_id, None)
 
     try:
         for name in os.listdir(cache_dir):
-            if name.startswith(f"{title_id}."):
+            if name.startswith(f"{title_id}.") and _has_media_file(os.path.join(cache_dir, name)):
                 if cache_enabled:
                     with _media_cache_lock:
                         _media_cache_index.setdefault(media_kind, {})[title_id] = name
@@ -248,20 +252,63 @@ def _remember_cached_media_filename(title_id, filename, media_kind='icon'):
     with _media_cache_lock:
         _media_cache_index.setdefault(media_kind, {})[title_id] = filename
 
-def _ensure_cached_media_file(cache_dir, title_id, remote_url):
-    """Compute local cache name/path from remote_url."""
-    if not remote_url:
-        return None, None
-    url = remote_url
+def _has_media_file(path):
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _cached_artwork(cache_dir, title_id, kind, url):
+    """Share the original between shop requests, prefetch and all size variants."""
     if url.startswith('//'):
         url = 'https:' + url
-    clean_url = url.split('?', 1)[0]
-    _, ext = os.path.splitext(clean_url)
-    if not ext:
-        ext = '.jpg'
-    cache_name = f"{title_id.upper()}{ext}"
-    cache_path = os.path.join(cache_dir, cache_name)
-    return cache_name, cache_path
+    extension = os.path.splitext(url.split('?', 1)[0].split('#', 1)[0])[1] or '.jpg'
+    name = f"{title_id}{extension}"
+    path = os.path.join(cache_dir, name)
+    fetched = False
+
+    def download():
+        nonlocal fetched
+        # A previous request may have finished between the initial miss and here.
+        if _has_media_file(path):
+            return name, None
+        response = requests.get(url, timeout=10, headers={'User-Agent': 'AeroFoil/1.0'})
+        if response.status_code != 200:
+            return None, response.status_code
+        with media_cache.atomic_path(path) as temporary:
+            with open(temporary, 'wb') as handle:
+                handle.write(response.content)
+            # Do not let an empty, truncated or non-image response poison the cache.
+            with Image.open(temporary) as image:
+                image.load()
+        _remember_cached_media_filename(title_id, name, media_kind=kind)
+        fetched = True
+        return name, None
+
+    cached, status = media_cache.coalesce(('artwork', cache_dir, title_id), download)
+    return cached, fetched, status
+
+
+def _media_directory(cache_dir, name, kind, size_override=None):
+    """Use the original if a current rendition cannot be produced."""
+    src = os.path.join(cache_dir, name)
+    size, directory, path = _get_variant_path(cache_dir, name, kind, size_override)
+
+    def fresh():
+        try:
+            return _has_media_file(path) and os.stat(path).st_mtime_ns >= os.stat(src).st_mtime_ns
+        except OSError:
+            return False
+
+    def resize():
+        return fresh() or _resize_image_to_path(src, path, size)
+
+    if fresh() or media_cache.coalesce(('resize', path), resize):
+        return directory
+    return cache_dir
+
+
 import json
 
 def init():
@@ -285,6 +332,9 @@ def init():
     # Initialize job scheduler
     logger.info('Initializing Scheduler...')
     init_scheduler(app)
+    addons.bind_scheduler(app.scheduler)
+    app.scheduler.add_job(job_id="expire_library_transfers", func=library_uploads.expire_transfers,
+                          interval=timedelta(hours=1))
 
     def downloads_job():
         run_downloads_job(scan_cb=scan_library, post_cb=post_library_change)
@@ -801,6 +851,7 @@ def _store_titles_sorted(cache_key, order):
             for key, value in ordered:
                 titles_sorted_cache[key] = value
 
+
 def _build_enriched_shop_files():
     """Build the shop file list annotated with each file's ESRB rating.
 
@@ -819,6 +870,7 @@ def _build_enriched_shop_files():
         .outerjoin(app_files, app_files.c.file_id == Files.id)
         .outerjoin(Apps, Apps.id == app_files.c.app_id)
         .outerjoin(Titles, Titles.id == Apps.title_id)
+        .filter(~Files.nup_filter())
         .all()
     )
 
@@ -1443,6 +1495,7 @@ def _build_shop_sections_payload(limit, full_catalog=False):
             ).label('row_rank')
         )
         .join(Files, Files.id == app_files.c.file_id)
+        .filter(~Files.nup_filter())
         .subquery()
     )
     best_files = (
@@ -2521,7 +2574,11 @@ def inject_static_asset_version():
         version = os.stat(os.path.join(app.static_folder, 'style.css')).st_mtime_ns
     except OSError:
         version = None
-    return {'static_asset_version': version}
+    try:
+        upload_version = os.stat(os.path.join(app.static_folder, 'library-upload.js')).st_mtime_ns
+    except OSError:
+        upload_version = version
+    return {'static_asset_version': version, 'upload_asset_version': upload_version}
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -2532,8 +2589,30 @@ def handle_request_entity_too_large(_error):
     )
 
 
+# Public container probes expose no diagnostics and must not depend on sessions,
+# settings, GeoIP or the activity recorder. Admin diagnostics stay protected.
+_PROBE_ENDPOINTS = {'healthz', 'readyz'}
+
+
+@app.get('/healthz')
+def healthz():
+    return jsonify(status='ok'), 200, {'Cache-Control': 'no-store'}
+
+
+@app.get('/readyz')
+def readyz():
+    # A real table read also detects an unmigrated database. An empty library is ready.
+    try:
+        db.session.query(Titles.id).first()
+    except SQLAlchemyError:
+        return jsonify(status='not_ready'), 503, {'Cache-Control': 'no-store'}
+    return jsonify(status='ready'), 200, {'Cache-Control': 'no-store'}
+
+
 @app.before_request
 def _block_permanent_blacklist_requests():
+    if request.endpoint in _PROBE_ENDPOINTS:
+        return None
     try:
         settings = {}
         try:
@@ -2629,6 +2708,8 @@ def _block_permanent_blacklist_requests():
 @app.before_request
 def _block_frozen_web_ui():
     """Frozen accounts should only see the MOTD page in the web UI."""
+    if request.endpoint in _PROBE_ENDPOINTS:
+        return None
     try:
         # Let Tinfoil/Cyberfoil flows be handled by tinfoil_access.
         if _is_shop_client_request():
@@ -3312,8 +3393,129 @@ def _transfer_session_start(user, remote_addr, user_agent, title_id, file_id, fi
             remote_addr=remote_addr,
             user_agent=user_agent,
         )
+        _maybe_notify_download_started(
+            user=user,
+            remote_addr=remote_addr,
+            user_agent=user_agent,
+            title_id=title_id,
+            file_id=file_id,
+            filename=filename,
+            resp_status_code=resp_status_code,
+        )
 
     return key
+
+
+def _resolve_notification_image(image_kind, title_id, app_id, content_type, infos):
+    """Pick the game image for a notification as ``{'path': ..., 'url': ...}``.
+
+    Prefers the shop media cache, then the TitleDB URL. DLC icons use the DLC's
+    own artwork when known, otherwise the base title's.
+    """
+    media_dir = os.path.join(CACHE_DIR, 'icons' if image_kind == 'icon' else 'banners')
+    url_key = 'iconUrl' if image_kind == 'icon' else 'bannerUrl'
+    candidates = []
+    if content_type == 'dlc' and app_id:
+        candidates.append(app_id)
+    if title_id:
+        candidates.append(title_id)
+    for candidate in candidates:
+        if os.path.isdir(media_dir):
+            cached_name = _get_cached_media_filename(media_dir, candidate, media_kind=image_kind)
+            if cached_name:
+                return {'path': os.path.join(media_dir, cached_name)}
+        url = str((infos.get(candidate) or {}).get(url_key) or '').strip()
+        # Unknown IDs get relative shop URLs (/api/shop/...) or placeholders:
+        # skip them so the next candidate (the base title) can be used.
+        if url.lower().startswith(('http://', 'https://', '//')) and 'placehold.it' not in url:
+            return {'url': url}
+    return None
+
+
+def _maybe_notify_download_started(user, remote_addr, user_agent, title_id, file_id, filename, resp_status_code=None):
+    """Queue a Telegram notification for a new download session, if configured.
+
+    Called once per transfer session, so sequential range requests for the same
+    file by the same client only notify once.
+    """
+    try:
+        if resp_status_code is not None and int(resp_status_code) >= 400:
+            return
+        config = notifications.get_telegram_config(app_settings)
+        if not notifications.download_notifications_enabled(config):
+            return
+        rows = (
+            db.session.query(
+                Apps.app_type.label('app_type'),
+                Apps.app_id.label('app_id'),
+                Apps.app_version.label('app_version'),
+                Files.size.label('size'),
+            )
+            .select_from(Files)
+            .outerjoin(app_files, app_files.c.file_id == Files.id)
+            .outerjoin(Apps, Apps.id == app_files.c.app_id)
+            .filter(Files.id == file_id)
+            .all()
+        )
+        apps = [
+            {'app_type': row.app_type, 'app_id': row.app_id, 'app_version': row.app_version}
+            for row in rows
+            if row.app_type
+        ]
+        if not notifications.should_notify(config, apps):
+            return
+        primary = notifications.select_primary_app(apps, config.get('content_types')) or {}
+        content_type = notifications.content_type_from_app_type(primary.get('app_type'))
+        app_id = str(primary.get('app_id') or '').strip().upper() or None
+        size = next((row.size for row in rows if row.size is not None), None)
+
+        image_kind = config.get('image') if config.get('image') in ('icon', 'banner') else None
+
+        def _build_event():
+            title_name = None
+            dlc_name = None
+            infos = {}
+            try:
+                with app.app_context():
+                    with titles.titledb_session():
+                        if title_id:
+                            infos[title_id] = titles.get_game_info(title_id) or {}
+                            title_name = infos[title_id].get('name')
+                        if content_type == 'dlc' and app_id:
+                            infos[app_id] = titles.get_game_info(app_id) or {}
+                            dlc_name = infos[app_id].get('name')
+                # Unknown DLC IDs fall back to the base title (or "Unrecognized").
+                if dlc_name in (title_name, 'Unrecognized'):
+                    dlc_name = None
+            except Exception:
+                logger.debug('Could not resolve title names for download notification', exc_info=True)
+            image = None
+            if image_kind:
+                try:
+                    image = _resolve_notification_image(image_kind, title_id, app_id, content_type, infos)
+                except Exception:
+                    logger.debug('Could not resolve image for download notification', exc_info=True)
+            return {
+                'image': image,
+                'username': user,
+                'title_name': title_name,
+                'title_id': title_id,
+                'app_id': app_id,
+                'dlc_name': dlc_name,
+                'content_type': content_type,
+                'version': primary.get('app_version'),
+                'filename': filename,
+                'size': size,
+                'remote_addr': remote_addr,
+                'user_agent': user_agent,
+            }
+
+        notifications.dispatch_download_notification(config, _build_event)
+    except Exception:
+        try:
+            logger.exception('Failed to queue download notification')
+        except Exception:
+            pass
 
 
 def _transfer_session_progress(key, bytes_sent):
@@ -3450,6 +3652,8 @@ def _prune_stale_active_transfers(now=None, stale_after_s=None):
 @app.before_request
 def _activity_before_request():
     # Track recent clients in-memory for the admin activity page.
+    if request.endpoint in _PROBE_ENDPOINTS:
+        return None
     try:
         _touch_client()
     except Exception:
@@ -3744,11 +3948,12 @@ def tinfoil_access(f):
                 # Try authentication, if an admin user is logging in then set the hauth
                 auth_success, auth_error, auth_is_admin =  basic_auth(request)
                 if auth_success and auth_is_admin:
-                    shop_settings = app_settings['shop']
-                    shop_settings['hauth'] = request_hauth
-                    set_shop_settings(shop_settings)
-                    logger.info(f"Successfully set Hauth value for host {request_host}.")
-                    hauth_success = True
+                    hauth_success = initialize_shop_hauth(request_host, request_hauth)
+                    reload_conf()
+                    if hauth_success:
+                        logger.info(f"Successfully set Hauth value for host {request_host}.")
+                    else:
+                        error = "Shop settings changed. Please retry the request."
                 else:
                     logger.warning(f"Hauth value not set for host {request_host}, Host verification is disabled. Connect to the shop from Tinfoil with an admin account to set it.")
 
@@ -4444,6 +4649,7 @@ def admin_delete_request_api():
 
         db.session.delete(req)
         db.session.commit()
+        addons.emit('requests.deleted', {'request_id': req_id})
         return jsonify({'success': True})
     except Exception as e:
         db.session.rollback()
@@ -4468,6 +4674,7 @@ def admin_deny_request_api():
 
         req.status = 'denied'
         db.session.commit()
+        addons.emit('requests.denied', {'request_id': req_id})
         return jsonify({'success': True, 'message': 'Request denied.'})
     except Exception as e:
         db.session.rollback()
@@ -4557,7 +4764,7 @@ def request_prowlarr_search_api():
     settings = load_settings()
     downloads = settings.get('downloads', {})
     prowlarr_cfg = downloads.get('prowlarr', {})
-    if not prowlarr_cfg.get('url') or not prowlarr_cfg.get('api_key'):
+    if not has_search_provider(prowlarr_cfg):
         return jsonify({'success': False, 'message': 'Prowlarr is not configured.', 'results': []})
 
     # Prefer TitleDB name if we can resolve it.
@@ -4583,8 +4790,8 @@ def request_prowlarr_search_api():
             timeout_seconds = 15
         timeout_seconds = max(5, min(timeout_seconds, 180))
         search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
-        client = ProwlarrClient(prowlarr_cfg['url'], prowlarr_cfg['api_key'], timeout_seconds=timeout_seconds)
-        logger.info(f'Prowlarr search (requests page): "{full_query}" (title {title_id or "-"})')
+        client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
+        logger.info(f'Download search (requests page): "{full_query}" (title {title_id or "-"})')
         results = client.search(
             full_query,
             indexer_ids=prowlarr_cfg.get('indexer_ids') or [],
@@ -4799,11 +5006,43 @@ def admin_clients_history_clear_api():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
+def _json_options(*boolean_fields):
+    """Validate request flags before a route can start work or apply defaults."""
+    def invalid(message):
+        response = jsonify(success=False, error=message, errors=[{'error': message}])
+        response.status_code = 400
+        abort(response)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        invalid('Expected a JSON object.')
+    data = payload.copy()
+    for field in boolean_fields:
+        if field not in data:
+            continue
+        value = data[field]
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value in (0, 1):
+            data[field] = bool(value)
+            continue
+        if isinstance(value, str):
+            token = value.strip().lower()
+            if token in ('true', '1', 'yes', 'on'):
+                data[field] = True
+                continue
+            if token in ('false', '0', 'no', 'off'):
+                data[field] = False
+                continue
+        invalid(f'{field} must be a boolean.')
+    return data
+
+
 @app.post('/api/admin/access-history/clear')
 @access_required('admin')
 def admin_access_history_clear_api():
-    data = request.json or {}
-    include_clients = bool(data.get('include_clients', False))
+    data = _json_options('include_clients')
+    include_clients = data.get('include_clients', False)
     try:
         if include_clients:
             ok = delete_access_events()
@@ -4825,13 +5064,7 @@ def admin_blacklist_ip_api():
     if not ip_value:
         return jsonify({'success': False, 'error': 'Missing IP.'}), 400
     try:
-        settings = load_settings(force_reload=True)
-        security = settings.get('security') or {}
-        existing = security.get('auth_permanent_ip_blacklist') or []
-        entries = [str(item).strip() for item in existing if str(item).strip()]
-        if ip_value not in entries:
-            entries.append(ip_value)
-        set_security_settings({'auth_permanent_ip_blacklist': entries})
+        entries = add_permanent_ip_blacklist_entry(ip_value)
         reload_conf()
         return jsonify({'success': True, 'blacklist': entries})
     except Exception as e:
@@ -4853,6 +5086,14 @@ def get_settings_api():
 
     # Surface the effective public key in the UI even if it isn't in settings.yaml yet.
     settings['shop']['public_key'] = settings['shop'].get('public_key') or TINFOIL_PUBLIC_KEY
+    settings.setdefault('security', {})
+    settings['security']['env_overrides'] = get_security_env_overrides()
+    # Help admins identify which address their reverse proxy connects from.
+    settings['security']['request_diagnostics'] = {
+        'peer_addr': (request.remote_addr or '').strip(),
+        'x_forwarded_for': (request.headers.get('X-Forwarded-For') or '').strip(),
+        'effective_client_ip': _effective_client_ip(app_settings),
+    }
     try:
         scheduler = getattr(app, 'scheduler', None)
         if scheduler:
@@ -4865,13 +5106,155 @@ def get_settings_api():
     settings.setdefault('downloads', {})
     settings['downloads']['client_capabilities'] = get_supported_download_clients()
     settings['metadata_source_status'] = metadata_sources.get_metadata_source_status()
+    # Never echo the Telegram bot token back to the browser.
+    telegram_settings = (settings.setdefault('notifications', {})).setdefault('telegram', {})
+    telegram_settings['bot_token_set'] = bool(telegram_settings.get('bot_token'))
+    telegram_settings['bot_token'] = ''
+    # Keep the original download-only list for existing API clients.
+    telegram_settings['template_variables'] = list(notifications.TEMPLATE_VARIABLES)
+    telegram_settings['template_variables_by_group'] = {
+        'downloads': list(notifications.TEMPLATE_VARIABLES),
+        'library': list(notifications.SUMMARY_TEMPLATE_VARIABLES),
+        'availability': list(notifications.SUMMARY_TEMPLATE_VARIABLES),
+    }
     return jsonify(settings)
+
+
+def _parse_telegram_settings_payload(data):
+    """Validate a Telegram settings payload. Returns ``(updates, errors)``."""
+    updates = {}
+    errors = []
+    for key in ('enabled', 'clear_bot_token', 'downloads_enabled', 'library_enabled', 'availability_enabled'):
+        if key not in data:
+            continue
+        if isinstance(data[key], bool):
+            updates[key] = data[key]
+        else:
+            errors.append({'path': f'notifications/telegram/{key}', 'error': f'{key} must be a boolean.'})
+    if 'bot_token' in data:
+        token = str(data.get('bot_token') or '').strip()
+        if token and not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token):
+            errors.append({'path': 'notifications/telegram/bot_token',
+                           'error': 'Bot token format looks invalid (expected <id>:<secret>).'})
+        updates['bot_token'] = token
+    if 'chat_id' in data:
+        chat_id = str(data.get('chat_id') or '').strip()
+        if chat_id and not re.fullmatch(r'-?\d+|@[A-Za-z0-9_]{5,}', chat_id):
+            errors.append({'path': 'notifications/telegram/chat_id',
+                           'error': 'Chat ID must be a numeric ID or an @channel username.'})
+        updates['chat_id'] = chat_id
+    for prefix in ('', 'library_', 'availability_'):
+        key = prefix + 'message_template'
+        if key in data:
+            template = data[key]
+            if not isinstance(template, str) or not template.strip():
+                errors.append({'path': f'notifications/telegram/{key}', 'error': 'Message template cannot be empty.'})
+            elif len(template) > notifications.TELEGRAM_MAX_MESSAGE_LENGTH:
+                errors.append({'path': f'notifications/telegram/{key}', 'error': 'Message template is too long.'})
+            else:
+                updates[key] = template
+        key = prefix + 'image'
+        if key in data:
+            image = str(data[key] or '').strip().lower()
+            if image not in NOTIFICATION_IMAGE_TYPES:
+                errors.append({'path': f'notifications/telegram/{key}',
+                               'error': 'Image must be one of: ' + ', '.join(NOTIFICATION_IMAGE_TYPES) + '.'})
+            else:
+                updates[key] = image
+    for key, allowed in (
+        ('content_types', NOTIFICATION_CONTENT_TYPES),
+        ('availability_types', NOTIFICATION_AVAILABILITY_TYPES),
+        ('library_types', NOTIFICATION_CONTENT_TYPES),
+    ):
+        if key not in data:
+            continue
+        raw_types = data[key]
+        path = f'notifications/telegram/{key}'
+        if not isinstance(raw_types, list):
+            errors.append({'path': path, 'error': f'{key} must be a list.'})
+            continue
+        values = [str(item or '').strip().lower() for item in raw_types]
+        invalid = [value for value in values if value not in allowed]
+        if invalid:
+            errors.append({'path': path, 'error': 'Unknown content types: ' + ', '.join(invalid)})
+        else:
+            updates[key] = values
+    return updates, errors
+
+
+@app.post('/api/settings/notifications/telegram')
+@access_required('admin')
+def set_telegram_notification_settings_api():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'errors': [{'path': 'notifications/telegram', 'error': 'Invalid payload.'}]}), 400
+    updates, errors = _parse_telegram_settings_payload(data)
+    if errors:
+        return jsonify({'success': False, 'errors': errors}), 400
+    set_telegram_notification_settings(updates)
+    reload_conf()
+    config = notifications.get_telegram_config(app_settings)
+    if config.get('enabled') and not (config.get('bot_token') and config.get('chat_id')):
+        return jsonify({'success': True, 'errors': [],
+                        'warning': 'Notifications are enabled but the bot token or chat ID is missing.',
+                        'bot_token_set': bool(config.get('bot_token'))})
+    return jsonify({'success': True, 'errors': [], 'bot_token_set': bool(config.get('bot_token'))})
+
+
+@app.post('/api/settings/notifications/telegram/test')
+@access_required('admin')
+def test_telegram_notification_api():
+    """Send a sample message using the form values (falls back to saved ones)."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+    updates, errors = _parse_telegram_settings_payload(data)
+    if errors:
+        return jsonify({'success': False, 'errors': errors}), 400
+    saved = notifications.get_telegram_config(app_settings)
+    bot_token = updates.get('bot_token') or saved.get('bot_token')
+    chat_id = updates.get('chat_id') or saved.get('chat_id')
+    group = data.get('group', 'downloads')
+    if group not in ('downloads', 'library', 'availability'):
+        return jsonify({'success': False, 'error': 'Unknown notification group.'}), 400
+    config = {**saved, **updates}
+    sample_event = {
+        'username': _get_request_user() or 'admin',
+        'title_name': 'Example Title',
+        'title_id': '0100000000010000',
+        'app_id': '0100000000010000',
+        'content_type': 'base',
+        'version': '0',
+        'filename': 'Example Title [0100000000010000][v0].nsp',
+        'size': 1610612736,
+        'remote_addr': _effective_remote_addr(),
+        'user_agent': request.headers.get('User-Agent') or '',
+    }
+    if group == 'downloads':
+        text = notifications.render_template(config.get('message_template'), notifications.build_template_values(sample_event))
+        image_choice = config.get('image')
+    else:
+        sample = 'Game: Example Title' if group == 'library' else 'Game update: Example Title v65536'
+        text = notifications.render_library_summary(config, group, [sample])
+        image_choice = config.get(group + '_image')
+    image = None
+    if image_choice in ('icon', 'banner'):
+        # No real title here: use the AeroFoil banner as the sample picture.
+        image = notifications.load_image(path=os.path.join(app.static_folder, 'banner-400.png'))
+    if image and len(text) <= notifications.TELEGRAM_MAX_CAPTION_LENGTH:
+        # Report photo errors directly instead of silently falling back to text.
+        ok, error = notifications.send_telegram_photo(bot_token, chat_id, image[0], image[1], caption=text)
+    else:
+        ok, error = notifications.send_telegram_notification(bot_token, chat_id, text, image=image)
+    if not ok:
+        return jsonify({'success': False, 'error': error}), 400
+    return jsonify({'success': True})
 
 @app.post('/api/settings/content-filter')
 @access_required('admin')
 def set_content_filter_settings_api():
-    data = request.json or {}
-    block_unrated = bool(data.get('block_unrated'))
+    data = _json_options('block_unrated')
+    block_unrated = data.get('block_unrated', False)
     set_content_filter_settings({'block_unrated': block_unrated})
     reload_conf()
     # Encrypted shop payloads vary by filter; drop caches so changes apply now.
@@ -4887,6 +5270,7 @@ def set_metadata_sources_settings_api():
         return jsonify({'success': False, 'errors': [{'error': 'nx_versions_enabled must be a boolean.'}]}), 400
     set_metadata_sources_settings(data)
     reload_conf()
+    addons.emit('settings.changed', {'section': 'metadata_sources'})
     warning = metadata_sources.update_metadata_sources(app_settings)
     post_library_change()
     return jsonify({'success': True, 'errors': [], 'warning': warning,
@@ -4896,10 +5280,10 @@ def set_metadata_sources_settings_api():
 @app.post('/api/settings/titles')
 @access_required('admin')
 def set_titles_settings_api():
-    settings = request.json
+    settings = _json_options('prefer_english_metadata')
     region = settings['region']
     language = settings['language']
-    prefer_english_metadata = bool(settings.get('prefer_english_metadata'))
+    prefer_english_metadata = settings.get('prefer_english_metadata', False)
     languages_file = os.path.join(TITLEDB_DIR, 'languages.json')
     if os.path.exists(languages_file):
         with open(languages_file) as f:
@@ -4947,6 +5331,8 @@ def set_shop_settings_api():
         'auth_permanent_ip_blacklist',
         'auth_blocked_country_codes',
         'auth_allowed_country_codes',
+        'trust_proxy_headers',
+        'trusted_proxies',
     }
     shop_data = dict(data)
     security_data = {}
@@ -4954,17 +5340,25 @@ def set_shop_settings_api():
         if key in security_fields:
             security_data[key] = shop_data.pop(key)
 
+    # Environment variables take precedence over settings.yaml; ignore UI edits
+    # for proxy trust values that are pinned by the environment.
+    for key, env_locked in get_security_env_overrides().items():
+        if env_locked:
+            security_data.pop(key, None)
+
     shop_data.setdefault('host', '')
     current_settings = load_settings(force_reload=True)
     merged_shop = dict(current_settings.get('shop', {}))
     merged_shop.update(shop_data)
     success, errors = verify_settings('shop', merged_shop)
-    if not success:
-        return jsonify({'success': False, 'errors': errors}), 400
-    set_shop_settings(shop_data)
-    discovery.reconcile()
+    security_success, security_errors = verify_settings('security', security_data)
+    if not (success and security_success):
+        return jsonify({'success': False, 'errors': errors + security_errors}), 400
     if security_data:
-        set_security_settings(security_data)
+        set_shop_settings(shop_data, security_data=security_data)
+    else:
+        set_shop_settings(shop_data)
+    discovery.reconcile()
     reload_conf()
     _invalidate_shop_root_cache()
     resp = {
@@ -4979,6 +5373,7 @@ def set_download_settings_api():
     data = request.json or {}
     set_download_settings(data)
     reload_conf()
+    addons.emit('settings.changed', {'section': 'download'})
     resp = {
         'success': True,
         'errors': []
@@ -4998,6 +5393,7 @@ def set_library_settings_api():
         return jsonify({'success': False, 'errors': errors}), 400
     set_library_settings(data)
     reload_conf()
+    addons.emit('settings.changed', {'section': 'library'})
     _reschedule_library_maintenance(app)
     resp = {
         'success': True,
@@ -5019,6 +5415,8 @@ def refresh_media_cache_api():
             return 0
         removed = 0
         for filename in os.listdir(cache_dir):
+            if filename.startswith('.media-'):
+                continue
             path = os.path.join(cache_dir, filename)
             if os.path.isfile(path):
                 try:
@@ -5060,155 +5458,47 @@ def _get_media_prefetch_ids():
 @app.post('/api/settings/media-cache/prefetch-icons')
 @access_required('admin')
 def prefetch_media_icons_api():
-    prefetch_ids = _get_media_prefetch_ids()
-    cache_dir = os.path.join(CACHE_DIR, 'icons')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    fetched = 0
-    skipped = 0
-    missing = 0
-    failed = 0
-    failures = []
-    headers = {'User-Agent': 'AeroFoil/1.0'}
-
-    titles.load_titledb()
-    try:
-        for title_id in prefetch_ids:
-            if not title_id:
-                missing += 1
-                continue
-            info = titles.get_game_info(title_id)
-            icon_url = (info or {}).get('iconUrl') or ''
-            if not icon_url:
-                missing += 1
-                continue
-            if icon_url.startswith('//'):
-                icon_url = 'https:' + icon_url
-            clean_url = icon_url.split('?', 1)[0]
-            _, ext = os.path.splitext(clean_url)
-            if not ext:
-                ext = '.jpg'
-            cache_name = f"{title_id}{ext}"
-            cache_path = os.path.join(cache_dir, cache_name)
-            if os.path.exists(cache_path):
-                skipped += 1
-                continue
-            try:
-                response = requests.get(icon_url, timeout=10, headers=headers)
-                if response.status_code == 200:
-                    with open(cache_path, 'wb') as handle:
-                        handle.write(response.content)
-                    # Generate a smaller variant for faster web UI loads.
-                    size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='icon')
-                    if variant_path:
-                        with _media_resize_lock:
-                            _resize_image_to_path(cache_path, variant_path, size=size)
-                    fetched += 1
-                else:
-                    failed += 1
-                    if len(failures) < 5:
-                        failures.append({
-                            'title_id': title_id,
-                            'status': response.status_code,
-                            'url': icon_url
-                        })
-            except Exception as e:
-                failed += 1
-                if len(failures) < 5:
-                    failures.append({
-                        'title_id': title_id,
-                        'status': 'error',
-                        'url': icon_url,
-                        'message': str(e)
-                    })
-    finally:
-        titles.release_titledb()
-
-    return jsonify({
-        'success': True,
-        'fetched': fetched,
-        'skipped': skipped,
-        'missing': missing,
-        'failed': failed,
-        'failures': failures
-    })
+    return _prefetch_media('icon')
 
 
 @app.post('/api/settings/media-cache/prefetch-banners')
 @access_required('admin')
 def prefetch_media_banners_api():
+    return _prefetch_media('banner')
+
+
+def _prefetch_media(kind):
     prefetch_ids = _get_media_prefetch_ids()
-    cache_dir = os.path.join(CACHE_DIR, 'banners')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    fetched = 0
-    skipped = 0
-    missing = 0
-    failed = 0
+    cache_dir = os.path.join(CACHE_DIR, kind + 's')
+    counts = dict(fetched=0, skipped=0, missing=0, failed=0)
     failures = []
-    headers = {'User-Agent': 'AeroFoil/1.0'}
-
     titles.load_titledb()
     try:
         for title_id in prefetch_ids:
-            if not title_id:
-                missing += 1
+            info = titles.get_game_info(title_id) if title_id else None
+            url = (info or {}).get(kind + 'Url') or ''
+            if not url:
+                counts['missing'] += 1
                 continue
-            info = titles.get_game_info(title_id)
-            banner_url = (info or {}).get('bannerUrl') or ''
-            if not banner_url:
-                missing += 1
-                continue
-            if banner_url.startswith('//'):
-                banner_url = 'https:' + banner_url
-            clean_url = banner_url.split('?', 1)[0]
-            _, ext = os.path.splitext(clean_url)
-            if not ext:
-                ext = '.jpg'
-            cache_name = f"{title_id}{ext}"
-            cache_path = os.path.join(cache_dir, cache_name)
-            if os.path.exists(cache_path):
-                skipped += 1
-                continue
+            if url.startswith('//'):
+                url = 'https:' + url
             try:
-                response = requests.get(banner_url, timeout=10, headers=headers)
-                if response.status_code == 200:
-                    with open(cache_path, 'wb') as handle:
-                        handle.write(response.content)
-                    # Generate a smaller variant for faster web UI loads.
-                    size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='banner')
-                    if variant_path:
-                        with _media_resize_lock:
-                            _resize_image_to_path(cache_path, variant_path, size=size)
-                    fetched += 1
-                else:
-                    failed += 1
-                    if len(failures) < 5:
-                        failures.append({
-                            'title_id': title_id,
-                            'status': response.status_code,
-                            'url': banner_url
-                        })
-            except Exception as e:
-                failed += 1
-                if len(failures) < 5:
-                    failures.append({
-                        'title_id': title_id,
-                        'status': 'error',
-                        'url': banner_url,
-                        'message': str(e)
-                    })
+                name, fetched, status = _cached_artwork(cache_dir, title_id, kind, url)
+                if name:
+                    if fetched:
+                        _media_directory(cache_dir, name, kind)
+                    counts['fetched' if fetched else 'skipped'] += 1
+                    continue
+                failure = {'title_id': title_id, 'status': status, 'url': url}
+            except Exception as exc:
+                failure = {'title_id': title_id, 'status': 'error', 'url': url, 'message': str(exc)}
+            counts['failed'] += 1
+            if len(failures) < 5:
+                failures.append(failure)
     finally:
         titles.release_titledb()
+    return jsonify(success=True, failures=failures, **counts)
 
-    return jsonify({
-        'success': True,
-        'fetched': fetched,
-        'skipped': skipped,
-        'missing': missing,
-        'failed': failed,
-        'failures': failures
-    })
 
 @app.post('/api/settings/downloads/test-prowlarr')
 @access_required('admin')
@@ -5364,7 +5654,7 @@ def downloads_search():
     settings = load_settings()
     downloads = settings.get('downloads', {})
     prowlarr_cfg = downloads.get('prowlarr', {})
-    if not prowlarr_cfg.get('url') or not prowlarr_cfg.get('api_key'):
+    if not has_search_provider(prowlarr_cfg):
         return jsonify({'success': False, 'message': 'Prowlarr is not configured.'})
     try:
         try:
@@ -5381,8 +5671,8 @@ def downloads_search():
                 full_query = f"{prefix} {full_query}".strip()
             if suffix and not full_query.lower().endswith(suffix.lower()):
                 full_query = f"{full_query} {suffix}".strip()
-        client = ProwlarrClient(prowlarr_cfg['url'], prowlarr_cfg['api_key'], timeout_seconds=timeout_seconds)
-        logger.info(f'Prowlarr search (manual): "{full_query}"')
+        client = search_client(prowlarr_cfg, timeout_seconds, ProwlarrClient)
+        logger.info(f'Download search (manual): "{full_query}"')
         results = client.search(
             full_query,
             indexer_ids=prowlarr_cfg.get('indexer_ids') or [],
@@ -5403,13 +5693,13 @@ def downloads_search():
 @app.post('/api/downloads/queue')
 @access_required('admin')
 def downloads_queue():
-    data = request.json or {}
+    data = _json_options('update_only', 'dlc_only')
     download_url = str(data.get('download_url') or '')
     expected_name = data.get('title')
     title_id = data.get('title_id')
     protocol = data.get('protocol')
-    update_only = bool(data.get('update_only', False))
-    dlc_only = bool(data.get('dlc_only', False))
+    update_only = data.get('update_only', False)
+    dlc_only = data.get('dlc_only', False)
     expected_version = data.get('expected_version')
     if not download_url:
         return jsonify({'success': False, 'message': 'Missing download URL.'})
@@ -5437,9 +5727,9 @@ def downloads_queue():
 @app.post('/api/manage/organize')
 @access_required('admin')
 def manage_organize_library():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = organize_library(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5448,9 +5738,9 @@ def manage_organize_library():
 @app.post('/api/manage/delete-updates')
 @access_required('admin')
 def manage_delete_updates():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = delete_older_updates(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5459,9 +5749,9 @@ def manage_delete_updates():
 @app.post('/api/manage/delete-duplicates')
 @access_required('admin')
 def manage_delete_duplicates():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = delete_duplicates(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5470,9 +5760,9 @@ def manage_delete_duplicates():
 @app.post('/api/manage/delete-library-content')
 @access_required('admin')
 def manage_delete_library_content():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     scope = str(data.get('scope') or '').strip()
     title_id = data.get('title_id')
     app_id = data.get('app_id')
@@ -5496,9 +5786,9 @@ def manage_delete_library_content():
 @app.post('/api/manage/delete-orphaned-addons')
 @access_required('admin')
 def manage_delete_orphaned_addons():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    verbose = bool(data.get('verbose', False))
+    data = _json_options('dry_run', 'verbose')
+    dry_run = data.get('dry_run', False)
+    verbose = data.get('verbose', False)
     results = delete_orphaned_addons(dry_run=dry_run, verbose=verbose)
     if not dry_run and results.get('mutated'):
         post_library_change()
@@ -5570,11 +5860,11 @@ def manage_downloads_queue():
 @app.post('/api/manage/convert')
 @access_required('admin')
 def manage_convert_nsz():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     command = data.get('command')
     results = convert_to_nsz(
@@ -5599,12 +5889,12 @@ def manage_convertible_files():
 @app.post('/api/manage/convert-single')
 @access_required('admin')
 def manage_convert_single():
-    data = request.json or {}
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
     file_id = data.get('file_id')
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     command = data.get('command')
     if not file_id:
@@ -5625,11 +5915,11 @@ def manage_convert_single():
 @app.post('/api/manage/convert-job')
 @access_required('admin')
 def manage_convert_job():
-    data = request.json or {}
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     library_id = data.get('library_id')
     timeout_seconds = data.get('timeout_seconds')
@@ -5681,12 +5971,12 @@ def manage_convert_job():
 @app.post('/api/manage/convert-single-job')
 @access_required('admin')
 def manage_convert_single_job():
-    data = request.json or {}
+    data = _json_options('dry_run', 'delete_original', 'verbose', 'verify')
     file_id = data.get('file_id')
-    dry_run = bool(data.get('dry_run', False))
-    delete_original = bool(data.get('delete_original', True))
-    verbose = bool(data.get('verbose', False))
-    verify = bool(data.get('verify', True))
+    dry_run = data.get('dry_run', False)
+    delete_original = data.get('delete_original', True)
+    verbose = data.get('verbose', False)
+    verify = data.get('verify', True)
     threads = data.get('threads')
     timeout_seconds = data.get('timeout_seconds')
     command = data.get('command')
@@ -5905,6 +6195,7 @@ def titledb_search_api():
 
     titles.load_titledb()
     try:
+        query = addons.filter_text('titledb.search', query)
         results = titles.search_titles(query, limit=limit)
         # mark items already in library
         existing = set((t.title_id or '').upper() for t in Titles.query.with_entities(Titles.title_id).all())
@@ -5980,6 +6271,20 @@ def delete_keys_file():
     })
 
 
+def process_library_upload(folder, paths, *, organize=True, scan=True, upload_id=None, skipped=0):
+    counts = {'uploaded': len(paths), 'skipped': skipped}
+    if scan:
+        _set_upload_job_stage(upload_id, 'scanning', 'Scanning library for uploaded files...', extra=counts)
+        scan_library_path(str(folder))
+    if organize:
+        _set_upload_job_stage(upload_id, 'queueing', 'Queueing uploaded files for organization...', extra=counts)
+        enqueue_organize_paths([str(path) for path in paths])
+    if scan:
+        _set_upload_job_stage(upload_id, 'refreshing', 'Refreshing library metadata...', extra=counts)
+        post_library_change()
+    addons.emit('library.uploaded', counts)
+
+
 @app.post('/api/upload/library')
 @access_required('admin')
 def upload_library_files():
@@ -6035,7 +6340,6 @@ def upload_library_files():
             'upload_id': upload_id,
         }), 500
 
-    allowed_exts = {'nsp', 'nsz', 'xci', 'xcz'}
     uploaded = 0
     skipped = 0
     errors = []
@@ -6062,13 +6366,17 @@ def upload_library_files():
             continue
         
         ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-        if ext not in allowed_exts:
+        if ext not in ALLOWED_EXTENSIONS:
             errors.append(f"{filename}: unsupported extension '{ext or 'none'}'.")
             skipped += 1
             _set_upload_job_stage(upload_id, 'saving', f"Saving files... ({index + 1}/{len(files)})", extra={'uploaded': uploaded, 'skipped': skipped})
             continue
         dest_path = _ensure_unique_path(os.path.join(library_path, filename))
         try:
+            if ext == 'nup':
+                from app.nup import read_packages
+                read_packages(file.stream)
+                file.seek(0)
             file.save(dest_path)
             uploaded += 1
             saved_paths.append(dest_path)
@@ -6079,15 +6387,9 @@ def upload_library_files():
             skipped += 1
             _set_upload_job_stage(upload_id, 'saving', f"Saving files... ({index + 1}/{len(files)})", extra={'uploaded': uploaded, 'skipped': skipped})
 
-    if uploaded:
-        _set_upload_job_stage(upload_id, 'scanning', 'Scanning library for uploaded files...', extra={'uploaded': uploaded, 'skipped': skipped})
-        scan_library_path(library_path)
-        _set_upload_job_stage(upload_id, 'queueing', 'Queueing uploaded files for organization...', extra={'uploaded': uploaded, 'skipped': skipped})
-        enqueue_organize_paths(saved_paths)
-        _set_upload_job_stage(upload_id, 'refreshing', 'Refreshing library metadata...', extra={'uploaded': uploaded, 'skipped': skipped})
-        post_library_change()
-
     success = uploaded > 0
+    if success:
+        process_library_upload(library_path, saved_paths, upload_id=upload_id, skipped=skipped)
     message = None
     if success:
         message = f"Uploaded {uploaded} file(s)."
@@ -6367,6 +6669,8 @@ def upload_save_api(title_id):
             e,
         )
 
+    addons.emit('saves.created', {'title_id': normalized_title_id, 'save_type': save_type,
+                                 'save_id': save_id, 'size': int(file_size)})
     return api_success({
         'title_id': normalized_title_id,
         'save_type': save_type,
@@ -6530,6 +6834,8 @@ def delete_save_api(title_id, save_id=None):
             normalized_title_id,
             e,
         )
+    addons.emit('saves.deleted', {'title_id': normalized_title_id, 'save_type': save_type,
+                                 'save_id': deleted_save_id})
     return api_success({
         'title_id': normalized_title_id,
         'save_type': save_type,
@@ -6615,7 +6921,7 @@ def get_all_titles_api():
             func.max(
                 case(
                     (Apps.owned.is_(True), app_version_num_expr),
-                    else_=0
+                    else_=-1  # Version zero is a valid owned DLC.
                 )
             ).label('max_owned_version')
         )
@@ -6705,6 +7011,15 @@ def get_all_titles_api():
         )
     )
 
+    nup_only = request.args.get('format') == 'nup'
+    if nup_only:
+        # Updates appear under the base card, DLC versions under the latest DLC card.
+        nup_apps = db.session.query(Apps).filter(Apps.files.any(Files.nup_filter()))
+        base_titles = nup_apps.filter(Apps.app_type.in_([APP_TYPE_BASE, APP_TYPE_UPD]))
+        query = query.filter(or_(
+            and_(Apps.app_type == APP_TYPE_BASE, Apps.title_id.in_(base_titles.with_entities(Apps.title_id))),
+            and_(Apps.app_type == APP_TYPE_DLC, Apps.app_id.in_(nup_apps.with_entities(Apps.app_id))),
+        ))
     if types:
         allowed_types = {part.strip().upper() for part in str(types).split(',') if part.strip()}
         if allowed_types:
@@ -6765,6 +7080,7 @@ def get_all_titles_api():
             query = query.filter(completion_missing_dlc_filter)
 
     if search:
+        search = addons.filter_text('library.search', search)
         search_normalized = _normalize_library_search_text(search)
         if search_normalized:
             search_term = f"%{search_normalized}%"
@@ -6836,6 +7152,11 @@ def get_all_titles_api():
             if blocked_ids:
                 query = query.filter(Titles.title_id.notin_(blocked_ids))
 
+    addon_filter = request.args.get('addon_filter')
+    if addon_filter:
+        from app.addon_ui import library_filter
+        query = query.filter(Titles.title_id.in_(library_filter(addon_filter)))
+
     use_name_sort = sort_key in ('title_asc', 'title_desc')
     if sort_key == 'newest':
         query = query.order_by(Titles.id.desc(), Apps.id.desc())
@@ -6847,6 +7168,7 @@ def get_all_titles_api():
     count_cache_key = (
         state_token,
         search_normalized,
+        nup_only,
         initial,
         ','.join(sorted(allowed_types)),
         str(owned or ''),
@@ -6856,10 +7178,11 @@ def get_all_titles_api():
         'unrecognized' if recognized == 'unrecognized' else ('recognized' if recognized == 'recognized' else ''),
         ('cap', cap, bool(block_unrated)) if cap is not None else 'nocap',
     )
-    total = _get_cached_titles_total(count_cache_key)
+    total = None if addon_filter else _get_cached_titles_total(count_cache_key)
     if total is None:
         total = query.order_by(None).count()
-        _store_titles_total(count_cache_key, total)
+        if not addon_filter:
+            _store_titles_total(count_cache_key, total)
     start = (page - 1) * per_page
 
     rows = []
@@ -6871,7 +7194,7 @@ def get_all_titles_api():
     info_cache = {}
     release_dates_by_title = {}
     if use_name_sort:
-        ordered_pks = _get_cached_titles_sorted(count_cache_key)
+        ordered_pks = None if addon_filter else _get_cached_titles_sorted(count_cache_key)
         if ordered_pks is None:
             rows_for_sort = query.order_by(None).all()
             all_lookup_ids.update([row.title_id for row in rows_for_sort if row.title_id])
@@ -6901,7 +7224,8 @@ def get_all_titles_api():
             # always ascending in the cache - title_desc just reverses the cached order below
             rows_for_sort.sort(key=_row_sort_key)
             ordered_pks = [row.app_pk for row in rows_for_sort]
-            _store_titles_sorted(count_cache_key, ordered_pks)
+            if not addon_filter:
+                _store_titles_sorted(count_cache_key, ordered_pks)
 
         total = len(ordered_pks)
         page_pks = ordered_pks[::-1] if sort_key == 'title_desc' else ordered_pks
@@ -6925,6 +7249,7 @@ def get_all_titles_api():
                 Apps.title_id.label('title_fk'),
                 Apps.app_version.label('app_version'),
                 Apps.owned.label('owned'),
+                Apps.ignored.label('ignored'),
                 func.coalesce(size_subquery.c.size, 0).label('size'),
             )
             .outerjoin(size_subquery, size_subquery.c.app_pk == Apps.id)
@@ -6936,6 +7261,7 @@ def get_all_titles_api():
         update_versions_by_title_fk.setdefault(upd.title_fk, []).append({
             'version': int(upd.app_version or 0),
             'owned': bool(upd.owned),
+            'ignored': bool(upd.ignored),
             'size': int(upd.size or 0),
             'release_date': 'Unknown',
         })
@@ -6947,6 +7273,7 @@ def get_all_titles_api():
                 Apps.app_id.label('app_id'),
                 Apps.app_version.label('app_version'),
                 Apps.owned.label('owned'),
+                Apps.ignored.label('ignored'),
             )
             .filter(Apps.app_type == APP_TYPE_DLC, Apps.app_id.in_(dlc_app_ids))
             .all()
@@ -6956,6 +7283,7 @@ def get_all_titles_api():
         dlc_versions_by_app_id.setdefault(dlc.app_id, []).append({
             'version': int(dlc.app_version or 0),
             'owned': bool(dlc.owned),
+            'ignored': bool(dlc.ignored),
             'release_date': 'Unknown',
         })
 
@@ -7296,9 +7624,10 @@ def get_title_details_api():
                     })
                 dlc_versions.sort(key=lambda item: item['version'], reverse=True)
                 game['version'] = dlc_versions
-                latest_available = max([item['version'] for item in dlc_versions if not item['ignored']], default=0)
-                latest_owned = max([item['version'] for item in dlc_versions if item['owned']], default=0)
-                game['has_latest_version'] = latest_owned >= latest_available
+                # Versions are newest first. An unowned v0 is still missing.
+                game['has_latest_version'] = next(
+                    (item['owned'] for item in dlc_versions if not item['ignored']), True
+                )
 
     return jsonify({
         'success': bool(game),
@@ -7309,10 +7638,12 @@ def get_title_details_api():
 @app.post('/api/library/ignored-content')
 @access_required('admin')
 def set_ignored_library_content_api():
-    data = request.get_json(silent=True) or {}
+    data = _json_options('ignored')
     app_id = str(data.get('app_id') or '').strip().upper()
     app_type = str(data.get('app_type') or '').strip().upper()
-    ignored = bool(data.get('ignored'))
+    if 'ignored' not in data:
+        return jsonify({'success': False, 'error': 'missing_ignored'}), 400
+    ignored = data['ignored']
 
     if not app_id or app_type not in (APP_TYPE_UPD, APP_TYPE_DLC):
         return jsonify({'success': False, 'error': 'invalid_content'}), 400
@@ -7369,70 +7700,13 @@ def _build_title_details_dlc_items(title_fk, title_id):
         .filter(Apps.title_id == title_fk, Apps.app_type == APP_TYPE_DLC)
         .all()
     )
-    dlc_state = {}
-    for dlc in dlc_rows:
-        app_id = str(dlc.app_id or '').strip().upper()
-        if not app_id:
-            continue
-        entry = dlc_state.setdefault(app_id, {
-            'max_version': None,
-            'max_owned': None,
-            'has_owned': False,
-            'ignored': True,
-        })
-        version_value = int(dlc.app_version or 0)
-        if entry['max_version'] is None or version_value > entry['max_version']:
-            entry['max_version'] = version_value
-        if dlc.owned:
-            entry['has_owned'] = True
-            if entry['max_owned'] is None or version_value > entry['max_owned']:
-                entry['max_owned'] = version_value
-        if not bool(getattr(dlc, 'ignored', False)):
-            entry['ignored'] = False
-
-    dlc_app_ids = set(dlc_state.keys())
-    if not dlc_app_ids:
-        dlc_app_ids = {
-            str(app_id or '').strip().upper()
-            for app_id in (titles.get_all_existing_dlc(title_id) or [])
-            if str(app_id or '').strip()
-        }
-
-    dlc_items = []
-    for app_id in sorted(dlc_app_ids):
-        entry = dlc_state.get(app_id) or {
-            'max_version': None,
-            'max_owned': None,
-            'has_owned': False,
-            'ignored': False,
-        }
-        versions_list = titles.get_all_app_existing_versions(app_id) or []
-        max_version = None
-        if versions_list:
-            try:
-                max_version = max(int(v or 0) for v in versions_list)
-            except Exception:
-                max_version = None
-        if max_version is None:
-            try:
-                local_max_version = entry.get('max_version')
-                max_version = int(local_max_version) if local_max_version is not None else None
-            except Exception:
-                max_version = None
-        owned_max_raw = entry.get('max_owned')
-        owned_max = int(owned_max_raw) if owned_max_raw is not None else None
-        dlc_info = titles.get_game_info(app_id) or {}
-        dlc_items.append({
-            'app_id': app_id,
-            'name': dlc_info.get('name') or app_id,
-            'latest_version': max_version,
-            'owned_version': owned_max,
-            'owned': bool(entry.get('has_owned')),
-            'ignored': bool(entry.get('ignored')),
-        })
-
+    dlc_items = list(dlc_status(title_id, dlc_rows))
+    has_all_dlcs = True
+    for item in dlc_items:
+        complete = item.pop("complete")
+        has_all_dlcs = has_all_dlcs and complete
+        item.pop("required_version")
     dlc_items.sort(key=lambda item: str(item.get('name') or '').lower())
-    has_all_dlcs = all(item.get('owned') or item.get('ignored') for item in dlc_items) if dlc_items else True
     return dlc_items, has_all_dlcs
 
 
@@ -7558,7 +7832,8 @@ def serve_game(id):
         .filter(Files.id == id)
         .first()
     )
-    if not file_row:
+    if not file_row or (_is_shop_client_request() and
+                        file_row.filename.lower().endswith(('.nup', '.nup.hdf'))):
         return Response(status=404)
 
     # Per-user ESRB age filter: block downloads above the requester's cap.
@@ -7917,10 +8192,10 @@ def sync_cheats_api():
 @app.post('/api/settings/cheats')
 @access_required('admin')
 def set_cheats_settings_api():
-    data = request.get_json(silent=True) or {}
+    data = _json_options('enabled')
     updates = {}
     if 'enabled' in data:
-        updates['enabled'] = bool(data.get('enabled'))
+        updates['enabled'] = data.get('enabled')
     if 'sync_url' in data:
         updates['sync_url'] = str(data.get('sync_url') or '').strip()
     set_cheats_settings(updates)
@@ -7934,312 +8209,57 @@ def set_cheats_settings_api():
 @app.get('/api/shop/icon/<title_id>')
 @tinfoil_access
 def shop_icon_api(title_id):
-    start_ts = time.time()
-    title_id = (title_id or '').upper()
-    if not title_id:
-        return Response(status=404)
-
-    cache_dir = os.path.join(CACHE_DIR, 'icons')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    # Fast path: serve cached file without TitleDB lookup.
-    size_override = _get_web_media_size('icon')
-    cached_name = _get_cached_media_filename(cache_dir, title_id, media_kind='icon')
-    if cached_name:
-        src_path = os.path.join(cache_dir, cached_name)
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cached_name, media_kind='icon', size_override=size_override)
-        if variant_path and os.path.exists(variant_path) and os.path.getmtime(variant_path) >= os.path.getmtime(src_path):
-            response = send_from_directory(variant_dir, cached_name)
-            response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-            if _is_cyberfoil_request():
-                _log_access(
-                    kind='shop_media',
-                    title_id=title_id,
-                    filename=f"icon:{cached_name}",
-                    ok=True,
-                    status_code=getattr(response, 'status_code', 200),
-                    duration_ms=int((time.time() - start_ts) * 1000),
-                )
-            return response
-        if variant_path and os.path.exists(src_path):
-            with _media_resize_lock:
-                if os.path.exists(src_path) and (not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(src_path)):
-                    _resize_image_to_path(src_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cached_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"icon:{cached_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-        response = send_from_directory(cache_dir, cached_name)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"icon:{cached_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    titles.load_titledb()
-    try:
-        info = titles.get_game_info(title_id)
-        if (not (info or {}).get('iconUrl')) and hasattr(titles, '_build_local_fallback_info'):
-            try:
-                titles._build_local_fallback_info(title_id)
-            except Exception:
-                pass
-            info = titles.get_game_info(title_id)
-    finally:
-        titles.release_titledb()
-    icon_url = info.get('iconUrl') if info else ''
-    if not icon_url:
-        response = send_from_directory(app.static_folder, 'placeholder-icon.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='icon:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    cache_name, cache_path = _ensure_cached_media_file(cache_dir, title_id, icon_url)
-    if not cache_path:
-        response = send_from_directory(app.static_folder, 'placeholder-icon.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='icon:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    if not os.path.exists(cache_path):
-        try:
-            resp = requests.get(icon_url, timeout=10)
-            if resp.status_code == 200:
-                with open(cache_path, 'wb') as handle:
-                    handle.write(resp.content)
-        except Exception:
-            cache_path = None
-
-    if cache_path and os.path.exists(cache_path):
-        _remember_cached_media_filename(title_id, cache_name, media_kind='icon')
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='icon', size_override=size_override)
-        if variant_path:
-            with _media_resize_lock:
-                if not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(cache_path):
-                    _resize_image_to_path(cache_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cache_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"icon:{cache_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-
-        response = send_from_directory(cache_dir, cache_name)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"icon:{cache_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    response = send_from_directory(app.static_folder, 'placeholder-icon.svg')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-    if _is_cyberfoil_request():
-        _log_access(
-            kind='shop_media',
-            title_id=title_id,
-            filename='icon:placeholder',
-            ok=True,
-            status_code=getattr(response, 'status_code', 200),
-            duration_ms=int((time.time() - start_ts) * 1000),
-        )
-    return response
+    return _shop_media(title_id, 'icon')
 
 
 @app.get('/api/shop/banner/<title_id>')
 @tinfoil_access
 def shop_banner_api(title_id):
+    return _shop_media(title_id, 'banner')
+
+
+def _shop_media(title_id, kind):
     start_ts = time.time()
     title_id = (title_id or '').upper()
     if not title_id:
         return Response(status=404)
 
-    cache_dir = os.path.join(CACHE_DIR, 'banners')
-    os.makedirs(cache_dir, exist_ok=True)
-
-    # Fast path: serve cached file without TitleDB lookup.
-    size_override = _get_web_media_size('banner')
-    cached_name = _get_cached_media_filename(cache_dir, title_id, media_kind='banner')
-    if cached_name:
-        src_path = os.path.join(cache_dir, cached_name)
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cached_name, media_kind='banner', size_override=size_override)
-        if variant_path and os.path.exists(variant_path) and os.path.getmtime(variant_path) >= os.path.getmtime(src_path):
-            response = send_from_directory(variant_dir, cached_name)
-            response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-            if _is_cyberfoil_request():
-                _log_access(
-                    kind='shop_media',
-                    title_id=title_id,
-                    filename=f"banner:{cached_name}",
-                    ok=True,
-                    status_code=getattr(response, 'status_code', 200),
-                    duration_ms=int((time.time() - start_ts) * 1000),
-                )
-            return response
-        if variant_path and os.path.exists(src_path):
-            with _media_resize_lock:
-                if os.path.exists(src_path) and (not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(src_path)):
-                    _resize_image_to_path(src_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cached_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"banner:{cached_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-        response = send_from_directory(cache_dir, cached_name)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"banner:{cached_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    titles.load_titledb()
-    try:
-        info = titles.get_game_info(title_id)
-        if (not (info or {}).get('bannerUrl')) and hasattr(titles, '_build_local_fallback_info'):
-            try:
-                titles._build_local_fallback_info(title_id)
-            except Exception:
-                pass
-            info = titles.get_game_info(title_id)
-    finally:
-        titles.release_titledb()
-    banner_url = info.get('bannerUrl') if info else ''
-    if not banner_url:
-        response = send_from_directory(app.static_folder, 'placeholder-banner.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='banner:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    cache_name, cache_path = _ensure_cached_media_file(cache_dir, title_id, banner_url)
-    if not cache_path:
-        response = send_from_directory(app.static_folder, 'placeholder-banner.svg')
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename='banner:placeholder',
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    if not os.path.exists(cache_path):
+    cache_dir = os.path.join(CACHE_DIR, kind + 's')
+    name = _get_cached_media_filename(cache_dir, title_id, kind)
+    if not name:
+        url_key = kind + 'Url'
+        titles.load_titledb()
         try:
-            resp = requests.get(banner_url, timeout=10)
-            if resp.status_code == 200:
-                with open(cache_path, 'wb') as handle:
-                    handle.write(resp.content)
-        except Exception:
-            cache_path = None
+            info = titles.get_game_info(title_id)
+            if not (info or {}).get(url_key) and hasattr(titles, '_build_local_fallback_info'):
+                try:
+                    titles._build_local_fallback_info(title_id)
+                except Exception:
+                    logger.debug('Local artwork unavailable for %s', title_id, exc_info=True)
+                info = titles.get_game_info(title_id)
+        finally:
+            titles.release_titledb()
+        # Metadata fallback can itself populate the local icon cache.
+        name = _get_cached_media_filename(cache_dir, title_id, kind)
+        url = (info or {}).get(url_key)
+        if not name and url:
+            try:
+                name, _, _ = _cached_artwork(cache_dir, title_id, kind, url)
+            except Exception:
+                logger.debug('Failed to cache %s for %s', kind, title_id, exc_info=True)
 
-    if cache_path and os.path.exists(cache_path):
-        _remember_cached_media_filename(title_id, cache_name, media_kind='banner')
-        size, variant_dir, variant_path = _get_variant_path(cache_dir, cache_name, media_kind='banner', size_override=size_override)
-        if variant_path:
-            with _media_resize_lock:
-                if not os.path.exists(variant_path) or os.path.getmtime(variant_path) < os.path.getmtime(cache_path):
-                    _resize_image_to_path(cache_path, variant_path, size=size)
-            if os.path.exists(variant_path):
-                response = send_from_directory(variant_dir, cache_name)
-                response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-                if _is_cyberfoil_request():
-                    _log_access(
-                        kind='shop_media',
-                        title_id=title_id,
-                        filename=f"banner:{cache_name}",
-                        ok=True,
-                        status_code=getattr(response, 'status_code', 200),
-                        duration_ms=int((time.time() - start_ts) * 1000),
-                    )
-                return response
-
-        response = send_from_directory(cache_dir, cache_name)
+    if name:
+        directory = _media_directory(cache_dir, name, kind, _get_web_media_size(kind))
+        response = send_from_directory(directory, name)
         response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        if _is_cyberfoil_request():
-            _log_access(
-                kind='shop_media',
-                title_id=title_id,
-                filename=f"banner:{cache_name}",
-                ok=True,
-                status_code=getattr(response, 'status_code', 200),
-                duration_ms=int((time.time() - start_ts) * 1000),
-            )
-        return response
-
-    response = send_from_directory(app.static_folder, 'placeholder-banner.svg')
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
+    else:
+        response = send_from_directory(app.static_folder, f'placeholder-{kind}.svg')
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
     if _is_cyberfoil_request():
         _log_access(
             kind='shop_media',
             title_id=title_id,
-            filename='banner:placeholder',
+            filename=f"{kind}:{name or 'placeholder'}",
             ok=True,
             status_code=getattr(response, 'status_code', 200),
             duration_ms=int((time.time() - start_ts) * 1000),
@@ -8293,6 +8313,7 @@ def _run_post_library_change():
                 now = time.time()
                 payload = _build_shop_sections_payload(50)
                 _store_shop_sections_cache(payload, 50, now, state_token, persist_disk=True)
+            addons.library_changed()
         finally:
             try:
                 titles.release_titledb()
@@ -8354,14 +8375,34 @@ def scan_library():
     for library in libraries:
         scan_library_path(library.path) # Only scan, identification will be done globally
 
+
+def _addon_title_allowed(title_id):
+    cap, block_unrated = _user_rating_cap()
+    if cap is None:
+        return True
+    with titles.titledb_session():
+        info = titles.get_game_info(title_id) or {}
+    return _title_allowed(cap, _coerce_rating_value(info.get('rating')), block_unrated)
+
+
+addons.app = app
+app.extensions['process_library_upload'] = process_library_upload
+app.register_blueprint(library_uploads.routes)
+app.extensions['addon_maintenance'] = run_library_maintenance
+app.extensions['addon_title_allowed'] = _addon_title_allowed
+app.register_blueprint(addon_ui_routes)
+app.register_blueprint(addon_routes)
+load_addons()
+installed.restore()
+
 if __name__ == '__main__':
     logger.info('Starting initialization of AeroFoil...')
     init_db(app)
     init_users(app)
+    library_uploads.recover_transfers()
     init()
     logger.info('Initialization steps done, starting server...')
-    host = (os.environ.get('AEROFOIL_HOST') or os.environ.get('OWNFOIL_HOST') or '0.0.0.0').strip() or '0.0.0.0'
-    port = _read_int_env('AEROFOIL_PORT', _read_int_env('OWNFOIL_PORT', 8465, minimum=1, maximum=65535), minimum=1, maximum=65535)
+    host, port = server_address()
     use_flask_dev_server = str(os.environ.get('AEROFOIL_USE_FLASK_DEV') or os.environ.get('OWNFOIL_USE_FLASK_DEV') or '').strip().lower() in ('1', 'true', 'yes', 'on')
 
     discovery.reconcile(http_port=port)
@@ -8430,3 +8471,4 @@ if __name__ == '__main__':
             logger.debug('Scheduler terminated.')
         except Exception:
             logger.exception('Scheduler shutdown failed')
+        notifications.shutdown_telegram_delivery()

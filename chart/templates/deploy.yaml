@@ -25,11 +25,23 @@ spec:
 {{ toYaml .Values.command | indent 12 }}
           resources:
 {{ toYaml .Values.resources | indent 12 }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.service.ports.targetPort }}
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.service.ports.targetPort }}
+            periodSeconds: 30
+            timeoutSeconds: 5
           readinessProbe:
             httpGet:
-              scheme: HTTP
-              path: /
-              port: {{ .Values.service.ports.port }}
+              path: /readyz
+              port: {{ .Values.service.ports.targetPort }}
+            timeoutSeconds: 5
             initialDelaySeconds: 10
             periodSeconds: 5
           volumeMounts:

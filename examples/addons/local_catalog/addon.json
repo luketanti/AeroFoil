@@ -1,0 +1,60 @@
+{
+    "id": "local_catalog",
+    "version": "1.0.0",
+    "api": 1,
+    "settings": {
+        "on_rebuild": {
+            "type": "boolean",
+            "label": "Report after each library rebuild",
+            "default": false
+        },
+        "hours": {
+            "type": "integer",
+            "label": "Report interval in hours (0 disables scheduled reports)",
+            "min": 0,
+            "max": 168,
+            "default": 0
+        },
+        "include_queue": {
+            "type": "boolean",
+            "label": "Include pending download count",
+            "default": false
+        },
+        "channel": {
+            "type": "select",
+            "label": "Send summary counts to",
+            "options": [
+                "Log only",
+                "Telegram",
+                "Discord"
+            ]
+        },
+        "chat_id": {
+            "type": "text",
+            "label": "Telegram chat ID"
+        },
+        "bot_token": {
+            "type": "secret",
+            "label": "Telegram bot token"
+        },
+        "webhook": {
+            "type": "secret",
+            "label": "Discord webhook URL"
+        },
+        "catalog_folder": {
+            "type": "path",
+            "role": "watch",
+            "label": "Folder containing catalog.json"
+        },
+        "destination": {
+            "type": "path",
+            "role": "download",
+            "label": "Destination for the Catalog page queue"
+        },
+        "library_root": {
+            "type": "path",
+            "role": "library",
+            "label": "Additional library folder"
+        }
+    }
+}

@@ -234,7 +234,7 @@ class LibraryHelperTests(unittest.TestCase):
             "Example.nsp",
         )
         saved_payload = save_library_to_disk_mock.call_args[0][0]
-        self.assertEqual(saved_payload["version"], 8)
+        self.assertEqual(saved_payload["version"], 9)
         self.assertIn("files", saved_payload["library"][0])
 
     def test_sanitize_component(self):

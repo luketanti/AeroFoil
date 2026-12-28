@@ -13,6 +13,7 @@ AeroFoil is a Personal library manager that turns your library into a fully cust
  - web interface for browsing the library
  - content identification
  - remote customization
+ - [optional Python add-ons](ADDONS.md) with a [standalone developer SDK](ADDONS.md#standalone-development-kit) for [personal collections](ADDONS.md#try-personal-shelf), custom pages, event handlers, search providers, download clients, and notifications
 
 The project is still in development, expect things to break or change without notice.
 
@@ -45,6 +46,8 @@ The project is still in development, expect things to break or change without no
 
 ## Using Docker
 
+Both Docker images include 7-Zip with the [Debian RAR plug-in](https://packages.debian.org/trixie/7zip-rar) for library uploads and add-ons. Rebuild existing images to pick up the change. Add-ons can use the [download staging and library APIs](ADDONS.md#staging-downloads-and-publishing-completed-files) to keep partial downloads outside watched folders. The add-on manager shows [installed release versions](ADDONS.md#add-on-versions) and previews version changes before applying ZIP updates.
+
 ### Docker run
 
 Running this command will start the remote on port `8465` with the library in `/your/game/directory`:
@@ -57,6 +60,22 @@ Running this command will start the remote on port `8465` with the library in `/
       luketanti/aerofoil:latest
 
 The remote is now accessible with your computer/server IP and port, i.e. `http://localhost:8465` from the same computer or `http://192.168.1.100:8465` from a device in your network.
+
+### Container health checks
+
+Both Docker images check `/readyz` every 30 seconds using the configured internal
+host and port. The Compose services inherit this check. Docker allows a 60-second
+startup period and marks the container unhealthy after three consecutive failures.
+Use `docker compose ps` to see the status.
+
+- `GET /healthz` returns HTTP 200 when the web server can respond.
+- `GET /readyz` returns HTTP 200 when AeroFoil can read the library database,
+  or HTTP 503 when it cannot. An empty library is ready. Background scans,
+  external metadata services and download clients do not gate readiness.
+
+Both probes are public and return only a status. The Helm chart uses liveness
+for startup and process checks and readiness to control traffic. Detailed
+diagnostics at `/api/manage/health` remain restricted to admins.
 
 ### Docker compose
 
@@ -138,6 +157,9 @@ New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still acc
 - `AEROFOIL_WSGI_CHANNEL_TIMEOUT_S`: idle channel timeout in seconds (default: `120`).
 - `AEROFOIL_WSGI_CLEANUP_INTERVAL_S`: Waitress cleanup interval in seconds (default: `30`).
 - `AEROFOIL_WSGI_MAX_REQUEST_BODY_SIZE`: max HTTP request body size in bytes for Waitress (default: `68853694464`, about `64.125 GB`).
+- **NUP v1** packs can contain a base game, updates and DLC. AeroFoil indexes the package table without keys or unpacking game files. Embedded names, publisher, display version and icons provide fallback metadata. Choose **Package format → NUP** in the library to find packs. For a single standalone update with a base ID, AeroFoil infers base ownership when ExeFS contains main, main.npdm, rtld and sdk and RomFS includes data. This heuristic can also match updates that still need a separate base. The organizer keeps the pack together under `{title} [{title_id}]/NUP/` by default. You can customize the NUP folder and filename in library settings. Browser downloads serve the entire original file. NUP is excluded from console shop listings, NSZ conversion and automatic duplicate removal.
+- **Upload** accepts individual NSP, NSZ, XCI, XCZ and NUP packages and ZIP or RAR archives without an add-on. The server extracts up to 128 packages per archive, validates the entire batch and scans the library once. Allow free space for both the archive and extracted packages on the destination volume. Select all parts of a [multipart archive](ADDONS.md#multipart-archive-uploads) together, in any order. Supported sets include `.part01.rar`, `.rar` with `.r00`, `.z01` with `.zip`, and byte-split `.zip.001` or `.rar.001`. Install 7-Zip for split ZIP volumes and RAR-capable 7-Zip for RAR.
+- The Upload page and add-ons share [resumable parallel transfers](ADDONS.md#shared-library-transfers). Add-on pages can also use [ZIP and RAR staging](ADDONS.md#archive-transfers). Individual package transfers write partial files on the destination library volume and have no configured bandwidth cap. For reverse proxies allow PUT, GET, POST and DELETE under `/api/upload/transfers` and bodies up to 64 MiB.
 - `AEROFOIL_UPLOAD_TMP_DIR`: directory for temporary multipart upload files during request parsing (default: `<data>/tmp/uploads`; ensure enough free disk space for very large uploads).
 - `AEROFOIL_USE_FLASK_DEV`: set to `true`/`1` to force Flask dev server instead of Waitress.
 - `AEROFOIL_STATIC_MAX_AGE_S`: static asset cache max-age in seconds (legacy `OWNFOIL_STATIC_MAX_AGE_S` also supported; default `3600`).
@@ -145,18 +167,26 @@ New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still acc
 - `AEROFOIL_WATCHDOG_POLL_INTERVAL_S`: delay between recursive filesystem snapshots when polling is enabled (default `10` seconds; range `1`-`3600`). Increase to `30` or `60` for lower idle filesystem/CPU overhead on large or network libraries. Longer intervals delay detection of external changes; snapshot time and file-stability checks add to that delay. Native watching is unaffected.
 - `LOG_LEVEL`: Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL (default: INFO)
 
+## Settings recovery
+
+AeroFoil saves changes through a temporary file in the configuration directory. Keep the directory writable and mount the entire directory in Docker. The adjacent `settings.yaml.lock` file coordinates writers and can remain in place when AeroFoil stops.
+
+After a change, `settings.yaml.bak` holds the previous configuration. Protect it like `settings.yaml` because it can contain credentials. If the primary file is missing, empty, malformed, or has a non-mapping root, AeroFoil restores the backup and logs a warning. Check recent changes after recovery, especially credentials and access settings. If a damaged file has no usable backup, repair it or restore a known good copy before restarting. For an intentional reset, stop AeroFoil and move both YAML files out of the config directory.
+
+Environment overrides apply at runtime. Saving another setting preserves the underlying YAML values.
+
 ## Using Python
 
-Clone the repository using `git`, install the dependencies and you're good to go:
+Use Python 3.11 or newer. Run the following commands in your chosen Python environment.
 
 ```bash
 $ git clone https://github.com/luketanti/aerofoil
 $ cd aerofoil
-$ pip install -r requirements.txt
+$ python -m pip install -r requirements.txt
 $ python app/app.py
 ```
 
-To update the app you will need to pull the latest commits.
+After pulling updates, run `python -m pip install -r requirements.txt` in the same environment before restarting AeroFoil.
 
 By default, `python app/app.py` runs AeroFoil with the Waitress WSGI server (production-oriented). Set `AEROFOIL_USE_FLASK_DEV=true` only if you need the Flask development server for debugging.
 
@@ -350,6 +380,8 @@ Conversion details:
 
 AeroFoil can automatically search for missing updates using Prowlarr, route torrent results to a configured torrent client, route usenet results to a configured usenet client, and ingest completed downloads back into the library. The UI is modeled after apps like Sonarr/Radarr with explicit connection tests.
 
+Automatic searches target the newest non-ignored update above your installed version. Restore a version in title details to make it eligible again. Manual downloads remain available. The scheduler does not search for standalone DLC. It skips releases that list ignored DLC IDs and checks automatic downloads again before importing files. A bundle with incomplete metadata can still transfer ignored files to the download client.
+
 ### Setup
 
 1. Open the `Settings` page and scroll to the **Downloads** section.
@@ -467,7 +499,9 @@ The Shop settings also include login protection controls: temporary IP lockout a
 
 If you run AeroFoil behind a reverse proxy (e.g. Nginx Proxy Manager), AeroFoil will only trust `X-Forwarded-For` when explicitly configured.
 
-You can set this via `settings.yaml` or with environment variables (`AEROFOIL_TRUST_PROXY_HEADERS` and `AEROFOIL_TRUSTED_PROXIES`).
+You can set this from **Settings → Shop → Reverse Proxy**, via `settings.yaml`, or with environment variables (`AEROFOIL_TRUST_PROXY_HEADERS` and `AEROFOIL_TRUSTED_PROXIES`).
+
+The Reverse Proxy panel shows the peer address and `X-Forwarded-For` value of your current request, so you can see which address your proxy connects from. Environment variables take precedence: when one is set, the matching field is read-only in the UI. Catch-all ranges such as `0.0.0.0/0` or `::/0` are rejected because they would let any client spoof its IP address.
 
 In `config/settings.yaml`:
 
@@ -491,6 +525,7 @@ Set `trusted_proxies` to your proxy IP(s) and/or your Docker network subnet so t
 - TitleDB artifacts are downloaded separately from the metadata dataset.
 - Descriptions and screenshots come from the generated `titles.<region>.<language>.json` files in the TitleDB artifact and are stored in the local SQLite title index. Older indexes rebuild automatically; obsolete raw files such as `US.en.json` and their `.meta` files are ignored and can be removed.
 - The TitleDB artifacts zip may be very large (multi-GB) depending on the upstream workflow output.
+- During the compatibility grace period, TitleDB artifacts contain both plain `.json` files for older AeroFoil versions and individual `.json.zst` files compressed with Zstandard level 9. Updated versions prefer the compressed entries and restore local `.json` files. The workflow's `TITLEDB_KEEP_PLAIN_JSON` setting defaults to `true`; set it to `false` after users have upgraded to publish compressed-only JSON entries. ZIP compression stays enabled while legacy JSON copies are included.
 
 </details>
 

@@ -1,0 +1,14 @@
+<section class="catalog-search card card-body mt-4">
+    <form class="input-group">
+        <input class="form-control" type="search" aria-label="Catalog search" placeholder="Search local releases">
+        <button class="btn btn-outline-primary" type="submit">Search</button>
+    </form>
+    <div class="list-group mt-3" aria-live="polite"></div>
+</section>
+<form id="catalogTransfer" class="card card-body mt-3 gap-2" hidden>
+    <h2 class="h5">Upload a local package</h2>
+    <select class="form-select" aria-label="Destination library" required></select>
+    <input class="form-control" type="file" accept=".nsp,.nsz,.xci,.xcz" required>
+    <button class="btn btn-outline-primary" type="submit">Upload to library</button>
+    <div role="status"></div>
+</form>

@@ -33,7 +33,8 @@ def load_save_routes():
                  (node.name.startswith(('_save_sync_', '_normalize_save_')) or node.name in names)]
     for node in functions:
         node.decorator_list = []
-    namespace = dict(os=os, json=json, re=re, secrets=secrets, shutil=shutil,
+    from app.addons import Addons
+    namespace = dict(addons=Addons(), os=os, json=json, re=re, secrets=secrets, shutil=shutil,
                      time=time, zipfile=zipfile, logger=logging.getLogger(__name__),
                      request=request, g=g, jsonify=jsonify,
                      send_from_directory=send_from_directory, secure_filename=secure_filename,
@@ -155,6 +156,17 @@ class SaveTypeTests(unittest.TestCase):
         response = self.client.post(f'/api/saves/upload/{TITLE}?save_type=device', data={'save_type': 'account', 'file': (archive_bytes(b'x'), 'example.zip')})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(os.listdir(self.scratch.name), [])
+
+    def test_save_events_only_after_success(self):
+        from unittest.mock import Mock
+        emit = self.ns["addons"].emit = Mock()
+        saved = self.upload("device", b"fixture")
+        fields = {"title_id": TITLE, "save_type": "device", "save_id": saved["save_id"]}
+        emit.assert_called_once_with("saves.created", dict(fields, size=saved["size"]))
+        emit.reset_mock()
+        self.assertEqual(self.client.delete(saved["delete_url"]).status_code, 200)
+        self.assertEqual(self.client.delete(saved["delete_url"]).status_code, 404)
+        emit.assert_called_once_with("saves.deleted", fields)
 
     def test_backup_ownership_remains_separate_from_save_type(self):
         saved = self.upload('device', b'private-data')

@@ -73,6 +73,16 @@
     </section>
 
     <div class="row gy-2 gx-3 align-items-center mb-3 library-toolbar" id="libraryFiltersRow">
+        {% if addon_filters %}
+        <div class="col-auto">
+            <select id="addonLibraryFilter" class="form-select form-select-sm" aria-label="Collection">
+                <option value="">All collections</option>
+                {% for item in addon_filters %}
+                <option value="{{ item.value }}">{{ item.label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        {% endif %}
 
         <div class="col-auto">
             <div class="btn-group dropdown-center" role="group">
@@ -145,6 +155,18 @@
                             <div class="form-check">
                                 <input class="form-check-input library-filter-option" type="radio" name="filterCompletion" value="missing_dlc" id="filterCheckMissingDlc">
                                 <label class="form-check-label" for="filterCheckMissingDlc">DLC Missing</label>
+                            </div>
+                        </li>
+                        <li><hr class="dropdown-divider"></li>
+                        <li><h6 class="dropdown-header px-2">Package format</h6></li>
+                        <li class="px-2 py-1">
+                            <div class="form-check">
+                                <input class="form-check-input library-filter-option" type="radio" name="filterFormat" value="" id="filterFormatAll" checked>
+                                <label class="form-check-label" for="filterFormatAll">All</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input library-filter-option" type="radio" name="filterFormat" value="nup" id="filterFormatNup">
+                                <label class="form-check-label" for="filterFormatNup">NUP</label>
                             </div>
                         </li>
                         <li><hr class="dropdown-divider"></li>
@@ -478,6 +500,13 @@
                 missing_dlc: 'DLC Missing',
             },
         },
+        format: {
+            inputName: 'filterFormat',
+            allSelector: '#filterFormatAll',
+            options: { nup: '#filterFormatNup' },
+            chipPrefix: 'Format',
+            labels: { nup: 'NUP' },
+        },
         recognition: {
             inputName: 'filterRecognition',
             allSelector: '#filterCheckRecognitionAll',
@@ -491,6 +520,7 @@
         },
     };
     const LEGACY_FILTER_VALUE_MAP = {
+        format: { nup: 'nup' },
         type: {
             BASE: 'BASE',
             DLC: 'DLC',
@@ -524,6 +554,7 @@
         ownership: '',
         updates: '',
         completion: '',
+        format: '',
         recognition: '',
     };
     const canManageDownloads = {{ 'true' if current_user.is_admin or admin_account_created == false else 'false' }};
@@ -546,6 +577,8 @@
         params.set('per_page', String(itemsPerPage));
         params.set('lite', '1');
         params.set('sort', currentSort);
+        const collection = $('#addonLibraryFilter').val();
+        if (collection) params.set('addon_filter', collection);
 
         const searchText = ($('#textFilter').val() || '').trim();
         if (searchText) {
@@ -568,6 +601,9 @@
         }
         if (activeFilters.completion) {
             params.set('completion', activeFilters.completion);
+        }
+        if (activeFilters.format) {
+            params.set('format', activeFilters.format);
         }
         if (activeFilters.recognition) {
             params.set('recognized', activeFilters.recognition);
@@ -619,6 +655,12 @@
             target.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
     }
+
+    $('#addonLibraryFilter').on('change', () => {
+        renderActiveFilters();
+        refreshGames(true, true);
+    });
+    window.addEventListener('aerofoil:refresh-library', () => refreshGames(true));
 
     function refreshGames(resetPage = false, scrollToGrid = false) {
         if (resetPage) {
@@ -1171,6 +1213,7 @@
             const cardOverlay = $('<div class="card-img-overlay game-info"></div>');
 
             const fullTitle = getLibraryDisplayTitle(game);
+            window.AeroFoil?.bindTitle(gameCol[0], game.title_id);
             gameCol.attr('data-library-initial', getLibraryTitleInitial(fullTitle));
             const title = $('<h5 class="card-title game-title"></h5>')
                 .text(fullTitle)
@@ -1269,6 +1312,7 @@
             });
             const item = $('<div class="library-icon-item"></div>');
             item.attr('data-library-initial', getLibraryTitleInitial(fullTitle));
+            window.AeroFoil?.bindTitle(item[0], game.title_id);
             item.append(iconBtn);
 
             fragment.appendChild(item[0]);
@@ -1347,6 +1391,7 @@
                     </td>
                 </tr>
             `);
+            window.AeroFoil?.bindTitle(row[0], game.title_id);
             row.attr('data-library-initial', getLibraryTitleInitial(title));
             row.find('td').eq(4).append(statusWrap.children().length ? statusWrap : '-');
             tbody.append(row);
@@ -1763,6 +1808,9 @@
         }
 
         const chips = [];
+        if ($('#addonLibraryFilter').val()) {
+            chips.push(escapeHtml($('#addonLibraryFilter option:selected').text()));
+        }
         const searchText = ($('#textFilter').val() || '').trim();
         if (searchText) {
             chips.push(`Search: "${escapeHtml(searchText)}"`);
@@ -1796,6 +1844,7 @@
     }
 
     function clearAllFilters() {
+        $('#addonLibraryFilter').val('');
         $('#textFilter').val('');
         selectedGenre = '';
         updateGenreButtonLabel();
@@ -2125,14 +2174,14 @@
         return `${id}|${type}`;
     }
 
-    function fetchGameDetails(appId, appType) {
+    function fetchGameDetails(appId, appType, forceRefresh = false) {
         const key = buildGameKey(appId, appType);
         if (gameDetailsCache.has(key)) {
             return Promise.resolve(gameDetailsCache.get(key));
         }
 
         const local = findGameByKey(appId, appType);
-        if (local && Array.isArray(local.version) && local.version.length) {
+        if (!forceRefresh && local && Array.isArray(local.version) && local.version.length) {
             gameDetailsCache.set(key, local);
             return Promise.resolve(local);
         }
@@ -2370,9 +2419,19 @@
                 <a class="btn btn-outline-primary btn-sm" href="${escapeHtml(String(file.url))}" download
                     title="Download ${escapeHtml(String(file.filename || 'library file'))}">
                     <i class="bi bi-download"></i> Download
+                    ${/\.nup(?:\.hdf)?$/i.test(file.filename || '') ? '<span class="badge text-bg-secondary">NUP</span>' : ''}
                 </a>
             `).join('');
         const currentFileDownloads = buildLibraryDownloadLinks(game.files);
+        const packIds = new Set((Array.isArray(game.files) ? game.files : [])
+            .filter(file => file?.id && file.url && /\.nup(?:\.hdf)?$/i.test(file.filename || ''))
+            .map(file => file.id));
+        const buildVersionDownloads = files => {
+            const entries = Array.isArray(files) ? files : [];
+            const shared = entries.some(file => packIds.has(file?.id));
+            const links = buildLibraryDownloadLinks(entries.filter(file => !packIds.has(file?.id)));
+            return (shared ? '<span class="badge text-bg-secondary">Included in NUP</span> ' : '') + links;
+        };
         const canVersionActions = canManageDownloads && sortedVersions.length > 0;
         const hasVersionActions = canVersionActions || sortedVersions.some(version =>
             Array.isArray(version.files) && version.files.some(file => file && file.url)
@@ -2381,7 +2440,7 @@
             const actionCell = hasVersionActions
                 ? `
                     <td class="text-end">
-                        ${buildLibraryDownloadLinks(version.files)}
+                        ${buildVersionDownloads(version.files)}
                         ${canManageDownloads && version.deletable
                             ? `<button type="button" class="btn btn-outline-danger btn-sm details-delete-version-btn"
                                     data-app-id="${escapeHtml(String(version.app_id || game.app_id || ''))}"
@@ -2471,7 +2530,8 @@
                     </button>
             `
             : '';
-        const missingDlcCount = dlcList.filter(dlc => !dlc.owned && !dlc.ignored).length;
+        const needsDlc = dlc => !dlc.owned || (dlc.latest_version != null && dlc.owned_version < dlc.latest_version);
+        const missingDlcCount = dlcList.filter(dlc => needsDlc(dlc) && !dlc.ignored).length;
         const ignoreAllMissingDlcButton = (canManageDownloads && game.title_id && missingDlcCount > 0)
             ? `
                     <button type="button" class="btn btn-outline-secondary btn-sm details-ignore-all-dlc-btn"
@@ -2525,10 +2585,11 @@
         )) && dlcList.length > 0;
         const dlcRows = dlcList.map(dlc => {
             const name = escapeHtml(dlc.name || dlc.app_id || '-');
-            const status = dlc.owned ? 'Owned' : (dlc.ignored ? 'Ignored' : 'Missing');
-            const statusClass = dlc.owned ? 'text-bg-success' : (dlc.ignored ? 'text-bg-secondary' : 'text-bg-warning');
-            const latest = dlc.latest_version ? `v${dlc.latest_version}` : '-';
-            const owned = dlc.owned_version ? `v${dlc.owned_version}` : '-';
+            const missing = needsDlc(dlc);
+            const status = dlc.ignored ? 'Ignored' : (missing ? (dlc.owned ? 'Update Available' : 'Missing') : 'Owned');
+            const statusClass = dlc.ignored ? 'text-bg-secondary' : (missing ? 'text-bg-warning' : 'text-bg-success');
+            const latest = dlc.latest_version != null ? `v${dlc.latest_version}` : '-';
+            const owned = dlc.owned_version != null ? `v${dlc.owned_version}` : '-';
             const rawName = String(dlc.name || game.title_id_name || game.title_id || '').trim();
             const dlcSearchQuery = rawName ? `${rawName} DLC` : '';
             const actionCell = canDlcActions
@@ -2543,7 +2604,7 @@
                                     <i class="bi bi-cloud-arrow-down"></i>
                                </button>`
                             : ''}
-                        ${canManageDownloads && !dlc.owned
+                        ${canManageDownloads && (missing || dlc.ignored)
                             ? `<button type="button" class="btn btn-outline-secondary btn-sm details-ignore-content-btn ms-1"
                                     title="${dlc.ignored ? 'Restore DLC to completeness checks' : 'Ignore DLC for completeness checks'}"
                                     data-app-id="${escapeHtml(String(dlc.app_id || ''))}"
@@ -2656,7 +2717,7 @@
         const dlcTabActive = activeDetailsTab === 'dlc';
         const cheatsTabActive = activeDetailsTab === 'cheats';
 
-        if (dlcList.length > 0 || availableCheats.length > 0) {
+        if (dlcList.length > 0 || availableCheats.length > 0 || window.AeroFoil?.has('tab')) {
             $('#detailsVersions').html(`
                         ${actionRow}
                         ${libraryFilesRow}
@@ -2712,6 +2773,7 @@
                 </div>
             `);
         }
+        window.AeroFoil?.details(game.title_id);
         setDetailsStatus('', 'muted');
     }
 
@@ -3232,18 +3294,25 @@
         });
     });
 
-    function setIgnoredContentRowState(button, appType, isIgnored) {
-        const isDlc = appType === 'DLC';
-        const contentLabel = isDlc ? 'DLC' : 'update';
-        const statusCell = button.closest('tr').children('td').eq(1);
-        statusCell.html(isDlc
-            ? `<span class="badge ${isIgnored ? 'text-bg-secondary' : 'text-bg-warning'}">${isIgnored ? 'Ignored' : 'Missing'}</span>`
-            : (isIgnored ? 'Ignored' : 'Missing'));
-        button
-            .data('ignored', isIgnored ? 'false' : 'true')
-            .attr('title', isIgnored ? `Restore ${contentLabel} to completeness checks` : `Ignore ${contentLabel} for completeness checks`)
-            .find('i')
-            .attr('class', `bi bi-${isIgnored ? 'arrow-counterclockwise' : 'eye-slash'}`);
+    function refreshCompleteness() {
+        gameDetailsCache.clear();
+        refreshGames(false);
+        const context = currentDetailsContext;
+        if (!context) {
+            return;
+        }
+        fetchGameDetails(context.appId, context.appType, true).then(game => {
+            if (game && currentDetailsContext === context) {
+                const tab = detailsModalEl.querySelector('.nav-link.active');
+                const list = detailsModalEl.querySelector('.tab-pane.active .details-list-scroll');
+                const scrollTop = list?.scrollTop || 0;
+                renderDetails(game, tab?.id);
+                const refreshed = detailsModalEl.querySelector('.tab-pane.active .details-list-scroll');
+                if (refreshed) {
+                    refreshed.scrollTop = scrollTop;
+                }
+            }
+        });
     }
 
     $(document).on('click', '.details-ignore-all-dlc-btn', function () {
@@ -3265,14 +3334,7 @@
                 button.prop('disabled', false);
                 return;
             }
-            $('.details-ignore-content-btn[data-app-type="DLC"]').each(function () {
-                const dlcButton = $(this);
-                if (String(dlcButton.data('ignored')) === 'true') {
-                    setIgnoredContentRowState(dlcButton, 'DLC', true);
-                }
-            });
-            button.remove();
-            gameDetailsCache.clear();
+            refreshCompleteness();
         }).fail(function () {
             setDetailsStatus('Unable to ignore missing DLC.', 'danger');
             button.prop('disabled', false);
@@ -3290,7 +3352,6 @@
         }
 
         button.prop('disabled', true);
-        setIgnoredContentRowState(button, appType, ignored);
         $.ajax({
             url: '/api/library/ignored-content',
             type: 'POST',
@@ -3298,14 +3359,11 @@
             data: JSON.stringify({ app_id: appId, app_type: appType, version, ignored }),
         }).done(function (response) {
             if (!response || response.success !== true) {
-                setIgnoredContentRowState(button, appType, !ignored);
                 setDetailsStatus('Unable to update ignored content.', 'danger');
                 return;
             }
-            setIgnoredContentRowState(button, appType, response.ignored === true);
-            gameDetailsCache.clear();
+            refreshCompleteness();
         }).fail(function () {
-            setIgnoredContentRowState(button, appType, !ignored);
             setDetailsStatus('Unable to update ignored content.', 'danger');
         }).always(function () {
             button.prop('disabled', false);

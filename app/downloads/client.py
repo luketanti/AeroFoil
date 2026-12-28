@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from app.addons import IDENTIFIER
 from typing import Callable
 
 from app.downloads.constants import (
@@ -790,6 +791,37 @@ USENET_CLIENT_TYPES = {
 }
 
 
+def register_addon_clients(adapters):
+    pending = {}
+    names = TORRENT_CLIENT_TYPES | USENET_CLIENT_TYPES
+    for adapter in adapters:
+        if not isinstance(adapter, DownloadClientAdapter) or not adapter.implemented:
+            raise ValueError("Expected an implemented DownloadClientAdapter")
+        if adapter.protocol not in ("torrent", "usenet"):
+            raise ValueError("Unsupported add-on protocol")
+        if not IDENTIFIER.fullmatch(adapter.client_type) or adapter.client_type in names:
+            raise ValueError("Invalid or duplicate client type")
+        for field in fields(DownloadClientAdapter):
+            if field.name.endswith("_fn") and not callable(getattr(adapter, field.name)):
+                raise ValueError(f"Missing client callback {field.name}")
+        names.add(adapter.client_type)
+        pending[adapter.protocol, adapter.client_type] = adapter
+
+    _ADAPTERS.update(pending)
+    for protocol, name in pending:
+        types = TORRENT_CLIENT_TYPES if protocol == "torrent" else USENET_CLIENT_TYPES
+        types.add(name)
+
+
+def unregister_addon_clients(adapters):
+    for adapter in adapters:
+        key = (adapter.protocol, adapter.client_type)
+        if _ADAPTERS.get(key) is adapter:
+            del _ADAPTERS[key]
+            types = TORRENT_CLIENT_TYPES if adapter.protocol == "torrent" else USENET_CLIENT_TYPES
+            types.discard(adapter.client_type)
+
+
 def _get_adapter(protocol, client_type):
     return _ADAPTERS.get((str(protocol or "").strip().lower(), str(client_type or "").strip().lower()))
 
@@ -812,7 +844,7 @@ def _resolve_adapter(protocol, client_cfg):
 
 def get_supported_download_clients():
     out = []
-    for adapter in _ADAPTERS.values():
+    for adapter in list(_ADAPTERS.values()):
         out.append({
             "protocol": adapter.protocol,
             "type": adapter.client_type,
@@ -870,23 +902,13 @@ def get_download_client_diagnostics(protocol, client_cfg):
         missing.append("url")
 
     if adapter.protocol == "usenet":
-        if adapter.client_type == "sabnzbd":
-            if not str(client_cfg.get("api_key") or "").strip():
-                missing.append("api_key")
-        elif adapter.client_type == "nzbget":
-            if not str(client_cfg.get("username") or "").strip():
+        if adapter.client_type in ("nzbget", "downloadstation"):
+            if adapter.client_type == "downloadstation" or not str(client_cfg.get("username") or "").strip():
                 missing.append("username")
             if client_cfg.get("password") is None or str(client_cfg.get("password")).strip() == "":
                 missing.append("password")
-        elif adapter.client_type == "nzbvortex":
-            if not str(client_cfg.get("api_key") or "").strip():
-                missing.append("api_key")
-        elif adapter.client_type == "pneumatic":
-            pass
-        else:
-            missing.append("username")
-            if client_cfg.get("password") is None or str(client_cfg.get("password")).strip() == "":
-                missing.append("password")
+        elif adapter.client_type != "pneumatic" and not str(client_cfg.get("api_key") or "").strip():
+            missing.append("api_key")
     else:
         if adapter.client_type == "tribler":
             if client_cfg.get("password") is None or str(client_cfg.get("password")).strip() == "":
