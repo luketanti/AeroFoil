@@ -1929,33 +1929,49 @@ def _resolve_save_sync_user():
     return user, None, None
 
 
-def _save_sync_user_key(user):
-    return secure_filename(user.user or '') or str(user.id)
-
-
 def _save_sync_user_dir(user):
-    user_key = _save_sync_user_key(user)
-    shared_dir = os.path.join(SAVE_SYNC_DIR, user_key)
-    if user_key == user.user:
-        return shared_dir
+    # The per-account UUID survives renames and is regenerated on account creation.
+    key = user.addon_key
+    if not key or not re.fullmatch(r'[0-9a-f]{32}', key):
+        raise ValueError('Missing or invalid save account key')
+    return os.path.join(SAVE_SYNC_DIR, '.accounts', key)
 
-    # Different usernames can sanitize to the same key, so tell them apart by a digest of the real name.
-    digest = hashlib.sha256((user.user or '').encode('utf-8')).hexdigest()[:12]
-    user_dir = f'{shared_dir}-{digest}'
-    if os.path.isdir(user_dir) or not os.path.isdir(shared_dir):
-        return user_dir
 
-    # Saves stored before the digest was added move along unless another user shares the folder.
-    if any(other.id != user.id and _save_sync_user_key(other) == user_key for other in User.query.all()):
-        logger.warning('Save folder "%s" is shared by several users; not moving it for user id %s.', user_key, user.id)
-        return user_dir
+def _save_sync_migrate_folders():
+    # secure_filename strips leading dots, so this cannot be a legacy username.
+    # Run once before serving requests. Never reconsider disputed folders after
+    # a rename, deletion, or creation of another account.
+    root = os.path.join(SAVE_SYNC_DIR, '.accounts')
+    if not os.path.isdir(SAVE_SYNC_DIR) or os.path.isdir(root):
+        return
+
+    owners = {}
+    for user in User.query.all():
+        legacy = secure_filename((user.user or '').strip()) or str(user.id)
+        owners.setdefault(legacy.casefold(), []).append((legacy, user))
+
+    with os.scandir(SAVE_SYNC_DIR) as entries:
+        folders = [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
     try:
-        os.rename(shared_dir, user_dir)
-    except OSError as e:
-        if not os.path.isdir(user_dir):
-            logger.warning('Could not move save folder "%s": %s', user_key, e)
-            return shared_dir
-    return user_dir
+        os.mkdir(root)
+    except FileExistsError:
+        if not os.path.isdir(root):
+            raise
+        return
+
+    for folder in folders:
+        candidates = owners.get(folder.name.casefold(), [])
+        if len(candidates) != 1 or candidates[0][0] != folder.name:
+            logger.warning('Legacy save folder %r has no unique exact owner. Review manually.', folder.name)
+            continue
+        try:
+            target = _save_sync_user_dir(candidates[0][1])
+            if os.path.lexists(target):
+                logger.warning('Save destination exists. Review legacy folder %r manually.', folder.name)
+                continue
+            os.rename(folder.path, target)
+        except (OSError, ValueError) as exc:
+            logger.warning('Could not migrate save folder %r. Review manually. %s', folder.name, exc)
 
 
 def _normalize_save_id(raw_save_id):
@@ -8414,6 +8430,8 @@ installed.restore()
 if __name__ == '__main__':
     logger.info('Starting initialization of AeroFoil...')
     init_db(app)
+    with app.app_context():
+        _save_sync_migrate_folders()
     init_users(app)
     library_uploads.recover_transfers()
     init()
