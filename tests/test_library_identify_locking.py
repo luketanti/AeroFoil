@@ -17,6 +17,7 @@ class IdentifyLibraryFilesLockTests(unittest.TestCase):
         os.makedirs(root)
         self.addCleanup(shutil.rmtree, root, True)
         db_path = os.path.join(root, "test.db")
+        self.enterContext(patch.object(library, "load_settings", return_value={}))
         app = Flask(__name__)
         app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + db_path
         db.init_app(app)

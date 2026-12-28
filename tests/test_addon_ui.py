@@ -79,6 +79,22 @@ class AddonUITests(unittest.TestCase):
         self.viewer.frozen = True
         self.assertEqual(self.client.get(self.help).status_code, 403)
 
+    def test_personal_shelf_library_controls_without_activity_tracking(self):
+        self.registry.activate("personal_shelf", self.folder.parent / "personal_shelf",
+                               {"track_activity": False}, storage_path=self.root / "shelf.db")
+        self.addCleanup(self.registry.deactivate, "personal_shelf")
+        self.app.add_url_rule("/", "library", lambda: render_template(
+            "index.html", title="Library", admin_account_created=True,
+            static_asset_version=1, download_ui_visibility={}))
+        self.login()
+        self.registry.deactivate("local_catalog")
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('<option value="personal_shelf.collection">My shelf</option>', html)
+        self.assertIn("Toggle My shelf", html)
+        self.assertIn("/addons/personal_shelf/tab/details", html)
+        discovery = html.split("function renderDiscoverRow(", 1)[1].split("function syncLibrary", 1)[0]
+        self.assertIn("bindTitle(btn, game.title_id)", discovery)
+
     def test_personal_shelf_permissions_storage_and_services(self):
         self.registry.activate("personal_shelf", self.folder.parent / "personal_shelf",
                                {"track_activity": True}, storage_path=self.root / "shelf.db")

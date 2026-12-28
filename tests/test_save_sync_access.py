@@ -38,6 +38,9 @@ class _FakeSaveUser:
     def has_shop_access(self):
         return bool(self.shop_access) and not bool(self.frozen)
 
+    def has_admin_access(self):
+        return False
+
 
 class SaveSyncAccessTests(unittest.TestCase):
     @classmethod
@@ -91,8 +94,9 @@ class SaveSyncAccessTests(unittest.TestCase):
         ):
             with (
                 patch("app.app.current_user", session_user),
-                patch("app.app.User", fake_user_model),
-                patch("app.app.check_password_hash", return_value=True),
+                patch("app.auth.User", fake_user_model),
+                patch("app.auth.check_password_hash", return_value=True),
+                patch("app.auth._log_login_event"),
             ):
                 user, error, status = _resolve_save_sync_user()
 

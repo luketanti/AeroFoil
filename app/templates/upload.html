@@ -50,6 +50,12 @@
                         <div class="progress d-none" id="uploadProgressWrap" role="progressbar" aria-label="Upload progress">
                             <div class="progress-bar" id="uploadProgressBar" style="width: 0%">0%</div>
                         </div>
+                        <div class="d-none mt-2" id="moveProgressWrap">
+                            <div class="small mb-1" id="moveProgressLabel"></div>
+                            <div class="progress" role="progressbar" aria-label="Moving to library" aria-valuenow="0">
+                                <div class="progress-bar bg-success" id="moveProgressBar"></div>
+                            </div>
+                        </div>
                         <div id="uploadStatus" role="status" class="text-muted small mt-2"></div>
                     </div>
                 </div>
@@ -123,6 +129,16 @@
         return `${size.toFixed(size >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
     }
 
+    function showMoveProgress(move) {
+        const moving = move?.total > 0 && Number.isFinite(move.loaded);
+        $('#moveProgressWrap').toggleClass('d-none', !moving);
+        if (!moving) return;
+        const percent = Math.min(100, move.loaded * 100 / move.total).toFixed(1);
+        const speed = move.bytesPerSecond > 0 ? ` · ${formatBytes(move.bytesPerSecond)}/s` : '';
+        $('#moveProgressLabel').text(`Moving to library · ${percent}% · ${formatBytes(move.loaded)} of ${formatBytes(move.total)}${speed}`);
+        $('#moveProgressBar').css('width', percent + '%').parent().attr('aria-valuenow', percent);
+    }
+
     function updateUploadActions() {
         const hasFiles = ($('#uploadFilesInput').prop('files') || []).length > 0;
         const busy = Boolean(transfer);
@@ -152,6 +168,7 @@
         $('#uploadFilesInput').val('');
         $('#uploadStatus').text('');
         $('#uploadProgressWrap').addClass('d-none');
+        showMoveProgress(null);
         $('#uploadProgressBar').css('width', '0%').text('0%');
         paused = false;
         published = 0;
@@ -209,14 +226,15 @@
                 const file = group[0];
                 const result = await AeroFoil.library.upload(group, {
                     libraryId, signal: transfer.signal, concurrency: workers.value ? Number(workers.value) : undefined,
-                    onProgress({stage, message, loaded, bytesPerSecond, eta}) {
+                    onProgress({stage, message, loaded, bytesPerSecond, eta, move}) {
+                        showMoveProgress(move);
                         const percent = ((completed + loaded) * 100 / total).toFixed(1) + '%';
                         $('#uploadProgressBar').css('width', percent).text(percent);
                         const processing = ['processing', 'done', 'warning'].includes(stage);
                         const extracting = stage === 'extracting' || stage === 'cancelling';
                         $('#uploadPauseBtn').prop('disabled', processing || extracting);
                         $('#uploadCancelBtn').prop('disabled', processing || stage === 'cancelling');
-                        const detail = extracting ? (message || 'Inspecting archive...') : processing ? 'Processing library...' : stage === 'verifying' ? 'Verifying saved blocks...' :
+                        const detail = move ? 'Upload complete' : extracting ? (message || 'Inspecting archive...') : processing ? 'Processing library...' : stage === 'verifying' ? 'Verifying saved blocks...' :
                             `${formatBytes(bytesPerSecond)}/s` + (eta == null ? '' : ` - ${Math.ceil(eta)}s remaining for this file`);
                         $('#uploadStatus').text(`${published + 1}/${count} - ${file.name} - ${detail}`);
                     }
@@ -243,6 +261,7 @@
             paused = !error.startRejected && !error.selectionInvalid;
             $('#uploadStatus').text(error.name === 'AbortError' ? 'Paused. Resume to continue.' : error.message);
         } finally {
+            showMoveProgress(null);
             transfer = null;
             updateUploadActions();
             if (discard && paused) await cancelUpload();

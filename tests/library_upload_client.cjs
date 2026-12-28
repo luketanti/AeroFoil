@@ -66,7 +66,12 @@ async function run() {
     await assert.rejects(AeroFoil.library.upload(file(), options), /contents changed/);
     data[0] = 0;
     const stages = new Set();
-    const result = await AeroFoil.library.upload(file(), {...options, onProgress: p => stages.add(p.stage)});
+    const moves = [];
+    const result = await AeroFoil.library.upload(file(), {...options, onProgress: p => {
+        stages.add(p.stage);
+        if (p.move) moves.push(p.move);
+    }});
+    assert.ok(moves.some(m => m.loaded === MiB && m.total === data.length && m.bytesPerSecond > 0));
     assert.equal(result.state, 'done');
     assert.ok(peak >= 2 && stages.has('verifying') && stages.has('processing') && stages.has('done'));
     assert.equal(saved.size, 0);
