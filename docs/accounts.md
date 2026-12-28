@@ -43,14 +43,33 @@ AeroFoil supports title request tracking across users:
 
 AeroFoil supports per-user save backup management when the user has the **Backup** flag enabled:
 
-- Save archives are stored per user under `data/saves/<username>/`.
+- Save archives are stored per user under `data/saves/.accounts/<account-key>/`.
 - Multiple backup versions per title and save type are supported. Account saves and shared device saves have separate histories, extracted `latest/` directories, and `_latest.zip` caches.
-- Typed backups use `data/saves/<username>/<title_id>/<account|device>/`. Existing untyped files remain in their original locations and are reported as `unknown`; no database migration or automatic type guessing is performed.
+- Typed backups use `data/saves/.accounts/<account-key>/<title_id>/<account|device>/`. Existing untyped files remain in their original locations and are reported as `unknown`; no database migration or automatic type guessing is performed.
 - In the web upload form, select Account, Device (shared), or Unknown / legacy. To classify an old backup, download it and reupload it with the correct type. CyberFoil will not restore an untyped backup automatically.
 - Each uploaded version can include a note.
 - Backups can be uploaded, downloaded, or deleted from:
   - CyberFoil `Saves` section,
   - AeroFoil web page `Save Data Backups` (title picker + upload, download, delete).
+
+### Upgrading from username-based save folders
+
+Back up both the database and `data/saves/` before upgrading. Keep them together
+when restoring. Each account uses its existing permanent key (`user.addon_key`).
+Renaming an account keeps its saves. Recreating a deleted account gives it a new key.
+
+On first startup with an existing saves directory, AeroFoil moves a legacy folder
+only when its name exactly matches one account's old sanitized folder name and no
+other account matches ignoring case. This uses the accounts present before startup
+creates any new users. The folder contents and backup types stay unchanged.
+
+Shared, unmatched, or failed moves remain in place and are logged for manual
+review. No account can access those folders through Save Sync. The presence of
+`.accounts/` prevents automatic retries, even after an interrupted migration.
+Do not delete it to retry. If backups are missing, stop AeroFoil, verify ownership
+from your records, and copy only confirmed saves into the correct account folder.
+Check for newer saves before copying and never overwrite them. Keep disputed
+files separate until you can confirm ownership.
 
 See the [Save Sync API](api.md#save-sync) for client integration.
 

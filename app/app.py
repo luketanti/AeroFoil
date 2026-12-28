@@ -1930,15 +1930,48 @@ def _resolve_save_sync_user():
 
 
 def _save_sync_user_dir(user):
-    user_name = str(getattr(user, 'user', '') or '').strip()
-    user_key = secure_filename(user_name)
-    user_id = getattr(user, 'id', None)
-    if not user_key and user_id is not None:
-        user_key = secure_filename(str(user_id))
-    if not user_key:
-        user_key = 'unknown'
+    # The per-account UUID survives renames and is regenerated on account creation.
+    key = user.addon_key
+    if not key or not re.fullmatch(r'[0-9a-f]{32}', key):
+        raise ValueError('Missing or invalid save account key')
+    return os.path.join(SAVE_SYNC_DIR, '.accounts', key)
 
-    return os.path.join(SAVE_SYNC_DIR, user_key)
+
+def _save_sync_migrate_folders():
+    # secure_filename strips leading dots, so this cannot be a legacy username.
+    # Run once before serving requests. Never reconsider disputed folders after
+    # a rename, deletion, or creation of another account.
+    root = os.path.join(SAVE_SYNC_DIR, '.accounts')
+    if not os.path.isdir(SAVE_SYNC_DIR) or os.path.isdir(root):
+        return
+
+    owners = {}
+    for user in User.query.all():
+        legacy = secure_filename((user.user or '').strip()) or str(user.id)
+        owners.setdefault(legacy.casefold(), []).append((legacy, user))
+
+    with os.scandir(SAVE_SYNC_DIR) as entries:
+        folders = [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
+    try:
+        os.mkdir(root)
+    except FileExistsError:
+        if not os.path.isdir(root):
+            raise
+        return
+
+    for folder in folders:
+        candidates = owners.get(folder.name.casefold(), [])
+        if len(candidates) != 1 or candidates[0][0] != folder.name:
+            logger.warning('Legacy save folder %r has no unique exact owner. Review manually.', folder.name)
+            continue
+        try:
+            target = _save_sync_user_dir(candidates[0][1])
+            if os.path.lexists(target):
+                logger.warning('Save destination exists. Review legacy folder %r manually.', folder.name)
+                continue
+            os.rename(folder.path, target)
+        except (OSError, ValueError) as exc:
+            logger.warning('Could not migrate save folder %r. Review manually. %s', folder.name, exc)
 
 
 def _normalize_save_id(raw_save_id):
@@ -8397,6 +8430,8 @@ installed.restore()
 if __name__ == '__main__':
     logger.info('Starting initialization of AeroFoil...')
     init_db(app)
+    with app.app_context():
+        _save_sync_migrate_folders()
     init_users(app)
     library_uploads.recover_transfers()
     init()

@@ -63,7 +63,7 @@ class SaveTypeTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.ns = load_save_routes()
         self.ns['SAVE_SYNC_DIR'] = self.scratch.name
-        self.user = SimpleNamespace(user='example-user', id=1)
+        self.user = SimpleNamespace(user='example-user', id=1, addon_key='a' * 32)
         self.app = Flask(__name__)
         self.app.testing = True
         self.app.before_request(lambda: setattr(g, 'save_sync_user', self.user))
@@ -170,7 +170,7 @@ class SaveTypeTests(unittest.TestCase):
 
     def test_backup_ownership_remains_separate_from_save_type(self):
         saved = self.upload('device', b'private-data')
-        self.user = SimpleNamespace(user='other-user', id=2)
+        self.user = SimpleNamespace(user='other-user', id=2, addon_key='b' * 32)
         self.assertEqual(self.client.get(saved['download_url']).status_code, 404)
         self.assertEqual(self.client.delete(saved['delete_url']).status_code, 404)
         self.assertEqual(self.client.get('/api/saves/list?save_types=1').get_json()['saves'], [])
