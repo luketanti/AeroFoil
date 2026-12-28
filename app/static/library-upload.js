@@ -180,13 +180,13 @@
         signal?.addEventListener('abort', stop, {once: true});
         const running = new Map();
         let confirmed = 0, initial = 0, started = performance.now();
-        function report(stage, message = '') {
+        function report(stage, message = '', move = null) {
             if (!onProgress) return;
             let loaded = confirmed;
             for (const bytes of running.values()) loaded += bytes;
             const elapsed = (performance.now() - started) / 1000;
             const speed = elapsed > 0 ? Math.max(0, loaded - initial) / elapsed : 0;
-            onProgress({stage, message, loaded, total: file.size, percent: loaded * 100 / file.size,
+            onProgress({stage, message, move, loaded, total: file.size, percent: loaded * 100 / file.size,
                 bytesPerSecond: speed, eta: speed ? (file.size - loaded) / speed : null});
         }
         try {
@@ -283,10 +283,29 @@
             }
             confirmed = file.size;
             report(extractArchive ? 'extracting' : 'processing');
-            let result = await retry(() => control('/' + id + '/finish', 'POST'));
+            // A package finish request stays open while the server copies it to the library.
+            let result, timer, pending = true;
+            async function checkMove() {
+                let status;
+                try {
+                    status = await control('/' + id);
+                } catch {
+                    // The finish request remains authoritative if a progress sample is lost.
+                }
+                if (!pending) return;
+                if (status?.state === 'processing') report('processing', status.message, status.move);
+                timer = setTimeout(checkMove, 750);
+            }
+            if (onProgress && !extractArchive && !archiveAddon) timer = setTimeout(checkMove, 400);
+            try {
+                result = await retry(() => control('/' + id + '/finish', 'POST'));
+            } finally {
+                pending = false;
+                clearTimeout(timer);
+            }
             let processingStarted;
             while (['extracting', 'cancelling', 'processing'].includes(result.state)) {
-                report(result.state, result.message);
+                report(result.state, result.message, result.move);
                 if (result.state === 'extracting' && signal?.aborted) {
                     try {
                         await retry(() => control('/' + id, 'DELETE'));
@@ -299,7 +318,9 @@
                     remember(key);
                     signal.throwIfAborted();
                 }
-                if (result.state === 'processing') {
+                if (result.move) {
+                    processingStarted = undefined;
+                } else if (result.state === 'processing') {
                     processingStarted ??= performance.now();
                     if (performance.now() - processingStarted > 300000) {
                         throw new Error('Resume to check library processing.');

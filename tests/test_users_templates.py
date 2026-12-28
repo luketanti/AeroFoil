@@ -26,6 +26,13 @@ class ModalLocationParser(HTMLParser):
 
 
 class UsersTemplateTests(unittest.TestCase):
+    def test_duplicate_signup_shows_inline_username_feedback(self):
+        template = Path(__file__).resolve().parents[1] / 'app/templates/users.html'
+        signup = template.read_text(encoding='utf-8').split('url: "/api/user/signup"', 1)[1].split('success:', 1)[0]
+        self.assertIn('xhr.status === 409', signup)
+        self.assertIn("$('#newUserNameFeedback').text(xhr.responseJSON?.error || 'Username already exists.')", signup)
+        self.assertIn("$('#inputNewUser').addClass('is-invalid').trigger('focus')", signup)
+
     def test_account_modals_are_outside_page_stacking_context(self):
         template = Path(__file__).resolve().parents[1] / 'app/templates/users.html'
         parser = ModalLocationParser()

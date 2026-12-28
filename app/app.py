@@ -9,7 +9,6 @@ if PROJECT_DIR not in sys.path:
 from flask import Flask, abort, render_template, request, redirect, url_for, jsonify, send_from_directory, Response, has_app_context, has_request_context, g
 from flask_login import LoginManager, current_user
 from werkzeug.utils import secure_filename
-from werkzeug.security import check_password_hash
 from werkzeug.exceptions import RequestEntityTooLarge
 from sqlalchemy import func, and_, or_, case, literal
 from sqlalchemy import inspect
@@ -1911,9 +1910,10 @@ def _resolve_save_sync_user():
         if not auth or not auth.username or not auth.password:
             return None, 'Save sync requires username/password authentication.', 401
 
-        user = User.query.filter_by(user=auth.username).first()
-        if user is None or not check_password_hash(user.password, auth.password):
-            return None, 'Invalid save sync credentials.', 401
+        success, error, _ = basic_auth(request, save_sync=True)
+        if not success:
+            return None, error, 403 if g.basic_auth_user is not None else 401
+        return g.basic_auth_user, None, None
 
     if bool(getattr(user, 'frozen', False)):
         message = (getattr(user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
@@ -1930,15 +1930,48 @@ def _resolve_save_sync_user():
 
 
 def _save_sync_user_dir(user):
-    user_name = str(getattr(user, 'user', '') or '').strip()
-    user_key = secure_filename(user_name)
-    user_id = getattr(user, 'id', None)
-    if not user_key and user_id is not None:
-        user_key = secure_filename(str(user_id))
-    if not user_key:
-        user_key = 'unknown'
+    # The per-account UUID survives renames and is regenerated on account creation.
+    key = user.addon_key
+    if not key or not re.fullmatch(r'[0-9a-f]{32}', key):
+        raise ValueError('Missing or invalid save account key')
+    return os.path.join(SAVE_SYNC_DIR, '.accounts', key)
 
-    return os.path.join(SAVE_SYNC_DIR, user_key)
+
+def _save_sync_migrate_folders():
+    # secure_filename strips leading dots, so this cannot be a legacy username.
+    # Run once before serving requests. Never reconsider disputed folders after
+    # a rename, deletion, or creation of another account.
+    root = os.path.join(SAVE_SYNC_DIR, '.accounts')
+    if not os.path.isdir(SAVE_SYNC_DIR) or os.path.isdir(root):
+        return
+
+    owners = {}
+    for user in User.query.all():
+        legacy = secure_filename((user.user or '').strip()) or str(user.id)
+        owners.setdefault(legacy.casefold(), []).append((legacy, user))
+
+    with os.scandir(SAVE_SYNC_DIR) as entries:
+        folders = [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
+    try:
+        os.mkdir(root)
+    except FileExistsError:
+        if not os.path.isdir(root):
+            raise
+        return
+
+    for folder in folders:
+        candidates = owners.get(folder.name.casefold(), [])
+        if len(candidates) != 1 or candidates[0][0] != folder.name:
+            logger.warning('Legacy save folder %r has no unique exact owner. Review manually.', folder.name)
+            continue
+        try:
+            target = _save_sync_user_dir(candidates[0][1])
+            if os.path.lexists(target):
+                logger.warning('Save destination exists. Review legacy folder %r manually.', folder.name)
+                continue
+            os.rename(folder.path, target)
+        except (OSError, ValueError) as exc:
+            logger.warning('Could not migrate save folder %r. Review manually. %s', folder.name, exc)
 
 
 def _normalize_save_id(raw_save_id):
@@ -2766,6 +2799,22 @@ def _get_request_user():
     if auth and auth.username:
         return auth.username
     return None
+
+
+def _get_frozen_request_user():
+    """Frozen account making this request. A basic-auth username only counts once its password verifies."""
+    if current_user.is_authenticated:
+        return current_user if current_user.frozen else None
+    # A cached None means credentials were already checked and rejected.
+    if 'basic_auth_user' not in g:
+        # Public shops only need to verify credentials for a frozen notice.
+        username = _get_request_user()
+        user = User.query.filter_by(user=username).first() if username else None
+        if user is None or not user.frozen:
+            return None
+        basic_auth(request)
+    user = g.basic_auth_user
+    return user if user is not None and user.frozen else None
 
 
 # --- ESRB / age content filter ---------------------------------------------
@@ -3981,9 +4030,8 @@ def tinfoil_access(f):
                 # If the account is frozen, return safe empty responses so clients can display the MOTD.
                 try:
                     if is_shop_client and request.path in ('/', '/api/shop/sections', '/api/frozen/notice'):
-                        username = _get_request_user()
-                        frozen_user = User.query.filter_by(user=username).first() if username else None
-                        if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
+                        frozen_user = _get_frozen_request_user()
+                        if frozen_user is not None:
                             message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
                             if request.path == '/api/shop/sections':
                                 placeholder_item = {
@@ -4034,13 +4082,8 @@ def tinfoil_access(f):
 
         # Auth success: block frozen accounts from accessing the library.
         try:
-            frozen_user = None
-            if current_user.is_authenticated:
-                frozen_user = current_user
-            else:
-                username = _get_request_user()
-                frozen_user = User.query.filter_by(user=username).first() if username else None
-            if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
+            frozen_user = _get_frozen_request_user()
+            if frozen_user is not None:
                 message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
 
                 # Allow safe empty responses for the shop root + sections.
@@ -4296,15 +4339,8 @@ def index():
 
     # Frozen accounts: web UI should only show the MOTD message.
     try:
-        frozen_user = None
-        if current_user.is_authenticated:
-            frozen_user = current_user
-        else:
-            auth = request.authorization
-            username = auth.username if auth and auth.username else None
-            frozen_user = User.query.filter_by(user=username).first() if username else None
-
-        if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
+        frozen_user = _get_frozen_request_user()
+        if frozen_user is not None:
             message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
             return render_template('frozen.html', title='Library', message=message)
     except Exception:
@@ -6368,13 +6404,13 @@ def upload_library_files():
             skipped += 1
             _set_upload_job_stage(upload_id, 'saving', f"Saving files... ({index + 1}/{len(files)})", extra={'uploaded': uploaded, 'skipped': skipped})
             continue
-        dest_path = _ensure_unique_path(os.path.join(library_path, filename))
         try:
             if ext == 'nup':
                 from app.nup import read_packages
                 read_packages(file.stream)
                 file.seek(0)
-            file.save(dest_path)
+            dest_path = _ensure_unique_path(os.path.join(library_path, filename))
+            dest_path = library_uploads.save_multipart(file, dest_path)
             uploaded += 1
             saved_paths.append(dest_path)
             _set_upload_job_stage(upload_id, 'saving', f"Saved file {index + 1}/{len(files)}: {filename}", extra={'uploaded': uploaded, 'skipped': skipped})
@@ -8394,6 +8430,8 @@ installed.restore()
 if __name__ == '__main__':
     logger.info('Starting initialization of AeroFoil...')
     init_db(app)
+    with app.app_context():
+        _save_sync_migrate_folders()
     init_users(app)
     library_uploads.recover_transfers()
     init()

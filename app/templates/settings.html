@@ -456,7 +456,7 @@
                             <div class="d-flex flex-wrap align-items-start justify-content-between gap-3">
                                 <div>
                                     <h5 class="card-title">Maintenance</h5>
-                                    <div class="text-muted small">Control automatic organization, cleanup, and conversion staging.</div>
+                                    <div class="text-muted small">Control automatic organization, cleanup, and staging.</div>
                                 </div>
                                 <div class="form-check form-switch mb-0 mt-1">
                                     <input class="form-check-input" type="checkbox" id="libraryAutoMaintenanceCheck" onChange="submitLibrarySettings()">
@@ -498,7 +498,7 @@
 
                         <div class="border rounded p-3" id="libraryConversionStagingStatusCard">
                             <div class="d-flex align-items-center justify-content-between mb-1">
-                                <div class="fw-semibold">Conversion staging</div>
+                                <div class="fw-semibold">Upload and conversion staging</div>
                                 <span class="badge text-bg-secondary" id="libraryConversionStagingStatusBadge">Disabled</span>
                             </div>
                             <div class="small" id="libraryConversionStagingPathLabel">Not enabled</div>
@@ -3307,7 +3307,7 @@
             card.removeClass('bg-body-tertiary text-muted');
             badge.removeClass('text-bg-secondary').addClass('text-bg-success').text('Enabled');
             pathLabel.text(rawPath).removeClass('text-muted');
-            hint.html('Temporary conversion output is staged here before files are finalized into library paths.');
+            hint.html('Uploads, archive extraction and conversions use this directory before completed files move to the library.');
             return;
         }
 

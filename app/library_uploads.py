@@ -1,6 +1,7 @@
 """Resumable library uploads. Only the metadata transactions serialize writers."""
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+import errno
 import hashlib
 import hmac
 import json
@@ -21,6 +22,7 @@ from app.auth import access_required
 from app.addons import addons
 from app.constants import ALLOWED_EXTENSIONS, DATA_DIR
 from app.db import get_library_path
+from app.settings import load_settings
 
 routes = Blueprint("library_uploads", __name__, url_prefix="/api/upload/transfers")
 DATABASE = Path(DATA_DIR) / "tmp" / "library-transfers.sqlite3"
@@ -52,6 +54,9 @@ def transaction():
             db.execute("""CREATE TABLE IF NOT EXISTS archive_volumes (
                 id TEXT PRIMARY KEY REFERENCES transfers ON DELETE CASCADE,
                 layout TEXT NOT NULL, sizes TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS move_progress (
+                id TEXT PRIMARY KEY REFERENCES transfers ON DELETE CASCADE,
+                loaded INTEGER, total INTEGER, started REAL)""")
             yield db
     finally:
         db.close()
@@ -80,6 +85,14 @@ def import_file(name, source, library_id, *, filename=None, organize=True, scan=
 TRANSFER_QUERY = """SELECT transfers.*, archive_staging.addon, archive_staging.staging,
                     archive_volumes.layout, archive_volumes.sizes
                     FROM transfers LEFT JOIN archive_staging USING(id) LEFT JOIN archive_volumes USING(id)"""
+
+
+def upload_staging():
+    configured = load_settings().get("library", {}).get("conversion_staging_dir")
+    if configured:
+        directory = Path(configured).expanduser().absolute()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return directory
 
 
 def partial(row):
@@ -119,7 +132,14 @@ def recover_transfers():
     if DATABASE.exists():
         with transaction() as db:
             db.execute("DELETE FROM blocks WHERE digest IS NULL")
+            db.execute("DELETE FROM move_progress")
             for row in db.execute(TRANSFER_QUERY + " WHERE state IN ('extracting','cancelling','processing')").fetchall():
+                if row["state"] == "processing":
+                    _copy_path(row["folder"], row["id"]).unlink(missing_ok=True)
+                    if not row["name"].endswith(ARCHIVES) and partial(row).is_file():
+                        # Final copy was interrupted. The staged blocks are still valid.
+                        db.execute("UPDATE transfers SET state='open', message='' WHERE id=?", (row["id"],))
+                        continue
                 if not row["addon"] and row["name"].endswith(ARCHIVES):
                     _cleanup_archive(row)
                     if row["state"] != "processing":
@@ -136,7 +156,7 @@ def expire_transfers():
     with transaction() as db:
         for row in db.execute(TRANSFER_QUERY + " WHERE updated < ?", (time.time() - EXPIRE,)).fetchall():
             try:
-                if row["state"] in ("extracting", "cancelling"):
+                if row["state"] in ("extracting", "cancelling", "processing"):
                     continue
                 if row["state"] in ("open", "staged"):
                     remove_partial(row)
@@ -162,7 +182,7 @@ def request_error(error):
 @routes.errorhandler(OSError)
 def storage_error(error):
     current_app.logger.exception("Library upload filesystem error")
-    return jsonify(error="Could not write upload. Check library permissions and disk space."), 507
+    return jsonify(error="Could not write upload. Check staging and library permissions and disk space."), 507
 
 
 def transfer(db, uid, *, check_folder=True):
@@ -215,18 +235,19 @@ def start():
         abort(400, "Invalid file size.")
     try:
         folder = destination(data.get("libraryId"))
-        if name.endswith(ARCHIVES):
-            staging = addon_storage.staging_dir(addon) if addon else Path(folder).expanduser()
-            if size > shutil.disk_usage(staging).free:
-                return jsonify(error="Insufficient staging space for the archive."), 507
+        staging = addon_storage.staging_dir(addon) if addon else upload_staging()
+        if staging or name.endswith(ARCHIVES):
+            if size > shutil.disk_usage(staging or Path(folder).expanduser()).free:
+                return jsonify(error="Insufficient staging space for the upload."), 507
     except ValueError as exc:
         abort(400, str(exc))
     uid = secrets.token_hex(24)
     with transaction() as db:
         db.execute("INSERT INTO transfers VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '')",
                    (uid, current_user.addon_key, data["libraryId"], str(folder), name, size, time.time()))
-        if addon:
-            db.execute("INSERT INTO archive_staging VALUES (?, ?, ?)", (uid, addon, str(staging)))
+        if staging:
+            # Pin the path for resume and cleanup. An empty add-on denotes a native transfer.
+            db.execute("INSERT INTO archive_staging VALUES (?, ?, ?)", (uid, addon or "", str(staging)))
         if layout:
             db.execute("INSERT INTO archive_volumes VALUES (?, ?, ?)", (uid, layout, json.dumps(sizes)))
         row = transfer(db, uid)
@@ -246,9 +267,16 @@ def start():
 def status(uid):
     with transaction() as db:
         row = transfer(db, uid)
-        blocks = db.execute("SELECT start, stop, digest FROM blocks WHERE id=? ORDER BY start", (uid,))
+        blocks = []
+        if row["state"] != "processing":
+            blocks = db.execute("SELECT start, stop, digest FROM blocks WHERE id=? ORDER BY start", (uid,))
+        move = db.execute("SELECT loaded, total, started FROM move_progress WHERE id=?", (uid,)).fetchone()
+        progress = None
+        if move:
+            elapsed = max(time.time() - move["started"], 0.001)
+            progress = dict(loaded=move["loaded"], total=move["total"], bytesPerSecond=move["loaded"] / elapsed)
         return jsonify(id=uid, name=row["name"], size=row["size"], libraryId=row["library"],
-                       state=row["state"], message=row["message"], blocks=[list(b) for b in blocks])
+                       state=row["state"], message=row["message"], blocks=[list(b) for b in blocks], move=progress)
 
 
 @routes.put("/<uid>/<int:offset>")
@@ -359,7 +387,84 @@ def claim_archive(addon, uid, library_id, directory):
         return target
 
 
-def _publish(source, folder, name):
+def _copy_path(folder, uid):
+    return Path(folder).expanduser().absolute() / f".aerofoil-{uid}.copy.part"
+
+
+class MoveProgress:
+    """Track bytes across a package or a whole extracted batch, only for cross-drive copies."""
+
+    def __init__(self, uid, total):
+        self.uid = uid
+        self.total = total
+        self.loaded = 0
+        self.started = None
+        self.last_update = None
+
+    def update(self, count):
+        self.loaded += count
+        now = time.monotonic()
+        if self.last_update is not None and now - self.last_update < 0.4 and self.loaded < self.total:
+            return
+        if self.started is None:
+            self.started = time.time()
+        with transaction() as db:
+            db.execute("INSERT OR REPLACE INTO move_progress VALUES (?, ?, ?, ?)",
+                       (self.uid, self.loaded, self.total, self.started))
+        self.last_update = now
+
+    def clear(self):
+        if self.started is not None:
+            with transaction() as db:
+                db.execute("DELETE FROM move_progress WHERE id=?", (self.uid,))
+
+
+def _publish(source, folder, name, uid, move=None):
+    folder = Path(folder).expanduser().absolute()
+    try:
+        return _commit_unique(source, folder, name)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+            raise
+
+    # Across volumes, copy once and resolve naming collisions on the library drive.
+    temporary = _copy_path(folder, uid)
+    output = temporary.open("xb")
+    try:
+        with output, source.open("rb") as stream:
+            if move:
+                move.update(0)
+            while chunk := stream.read(1024 * 1024):
+                output.write(chunk)
+                if move:
+                    move.update(len(chunk))
+        target = _commit_unique(temporary, folder, name)
+    finally:
+        temporary.unlink(missing_ok=True)
+    try:
+        source.unlink()
+    except OSError:
+        logging.getLogger(__name__).exception("Could not remove staged upload %s", source)
+    return target
+
+
+def save_multipart(file, destination_path):
+    staging = upload_staging()
+    if not staging:
+        file.save(destination_path)
+        return destination_path
+    target = Path(destination_path)
+    uid = secrets.token_hex(24)
+    source = staging / f".aerofoil-{uid}.part"
+    try:
+        with source.open("xb") as output:
+            file.save(output)
+        return str(_publish(source, target.parent, target.name, uid))
+    finally:
+        source.unlink(missing_ok=True)
+
+
+def _commit_unique(source, folder, name):
     base = Path(name)
     target = folder / name
     suffix = 0
@@ -432,10 +537,12 @@ def _extract_archive(app, row):
                                         "WHERE id=? AND state='extracting'", ("Processing library...", uid))
                 if not transition.rowcount:
                     raise CancelledError()
+            move = MoveProgress(uid, sum(source.stat().st_size for source, _ in packages))
             try:
                 for source, name in packages:
-                    published.append(_publish(source, path.parent, name))
+                    published.append(_publish(source, row["folder"], name, uid, move))
             finally:
+                move.clear()
                 if published:
                     app.extensions["process_library_upload"](row["folder"], published)
             state, message = "done", f"Imported {len(published)} package(s) from archive."
@@ -474,6 +581,7 @@ def finish(uid):
         if archive:
             db.execute("UPDATE transfers SET state='extracting', message=?, updated=? WHERE id=?",
                        ("Waiting for extraction...", time.time(), uid))
+            db.execute("DELETE FROM blocks WHERE id=?", (uid,))
         else:
             if row["name"].lower().endswith(".nup"):
                 from app.nup import read_packages
@@ -482,13 +590,23 @@ def finish(uid):
                         read_packages(stream)
                 except ValueError as exc:
                     abort(400, str(exc))
-            target = _publish(path, path.parent, row["name"])
-            db.execute("UPDATE transfers SET state='processing', name=?, updated=? WHERE id=?",
-                       (target.name, time.time(), uid))
-        db.execute("DELETE FROM blocks WHERE id=?", (uid,))
+            db.execute("UPDATE transfers SET state='processing', updated=? WHERE id=?", (time.time(), uid))
     if archive:
         _archive_workers.submit(_extract_archive, current_app._get_current_object(), row)
         return jsonify(state="extracting", name=row["name"], message="Waiting for extraction...")
+    # Do not hold the SQLite writer lock during a potentially large cross-drive copy.
+    move = MoveProgress(uid, row["size"])
+    try:
+        target = _publish(path, row["folder"], row["name"], uid, move)
+    except OSError:
+        with transaction() as db:
+            db.execute("DELETE FROM move_progress WHERE id=?", (uid,))
+            db.execute("UPDATE transfers SET state='open' WHERE id=?", (uid,))
+        raise
+    with transaction() as db:
+        db.execute("DELETE FROM move_progress WHERE id=?", (uid,))
+        db.execute("UPDATE transfers SET name=? WHERE id=?", (target.name, uid))
+        db.execute("DELETE FROM blocks WHERE id=?", (uid,))
     state, message = "done", ""
     try:
         current_app.extensions["process_library_upload"](row["folder"], [target])

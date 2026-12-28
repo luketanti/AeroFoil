@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+import errno
 import struct
 import time
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -95,6 +96,7 @@ class UploadTests(unittest.TestCase):
         self.client = self.login()
         self.staging = self.root / "staging"
         self.staging.mkdir()
+        self.settings = self.enterContext(patch.object(transfers, "load_settings", return_value={}))
         self.enterContext(patch.object(transfers.addon_storage, "staging_dir", return_value=self.staging))
         self.enterContext(patch.dict(transfers.addons.registrations, {"fixture": Mock()}))
 
@@ -116,6 +118,102 @@ class UploadTests(unittest.TestCase):
 
     def finish(self, path):
         return self.client.post(path + "/finish", headers=self.headers)
+
+    def enable_staging(self):
+        self.settings.return_value = {"library": {"conversion_staging_dir": str(self.staging)}}
+
+    def simulate_separate_drives(self):
+        commit = transfers.addon_storage._commit
+
+        def move(source, target):
+            if source.is_relative_to(self.staging):
+                raise OSError(errno.EXDEV, "Separate volumes")
+            self.assertEqual(source.parent, self.folder)
+            self.assertEqual(source.suffix, ".part")
+            commit(source, target)
+
+        self.enterContext(patch.object(transfers.addon_storage, "_commit", side_effect=move))
+
+    def test_staged_upload_retries_copy_without_reupload_or_overwrite(self):
+        self.enable_staging()
+        self.simulate_separate_drives()
+        path = self.start(4)
+        self.settings.return_value = {}
+        self.assertEqual(self.put(path, 0, b"data").status_code, 200)
+        staged, = self.staging.iterdir()
+        self.assertEqual(staged.read_bytes(), b"data")
+        self.assertFalse(list(self.folder.iterdir()))
+        with patch.object(transfers.MoveProgress, "update", side_effect=OSError("disk full")), self.assertLogs(self.app.logger):
+            self.assertEqual(self.finish(path).status_code, 507)
+        self.assertFalse(list(self.folder.iterdir()))
+        self.process.assert_not_called()
+        original = self.folder / "Example.nsp"
+        original.write_bytes(b"existing")
+        self.assertEqual(self.finish(path).json["state"], "done")
+        self.assertEqual(original.read_bytes(), b"existing")
+        self.assertEqual((self.folder / "Example (1).nsp").read_bytes(), b"data")
+        self.assertFalse(list(self.staging.iterdir()))
+
+    def test_staged_restart_during_copy(self):
+        self.enable_staging()
+        path = self.start(4)
+        self.assertEqual(self.put(path, 0, b"data").status_code, 200)
+        with transfers.transaction() as db:
+            db.execute("UPDATE transfers SET state='processing'")
+        transfers._copy_path(self.folder, path.split("/")[-1]).write_bytes(b"da")
+        transfers.recover_transfers()
+        self.assertFalse(list(self.folder.iterdir()))
+        self.assertEqual(self.finish(path).json["state"], "done")
+        self.assertEqual((self.folder / "Example.nsp").read_bytes(), b"data")
+        self.assertFalse(list(self.staging.iterdir()))
+
+    def test_archive_extracted_in_staging_before_cross_drive_publication(self):
+        self.enable_staging()
+        self.simulate_separate_drives()
+        extract = transfers.library_archives.extract
+        with patch.object(transfers.library_archives, "extract", wraps=extract) as spy:
+            self.wait_archive(self.native_archive(make_zip([("Example.nsp", NSP)])))
+        archive, _, directory = spy.call_args.args[:3]
+        self.assertEqual(archive.parent, self.staging)
+        self.assertEqual(directory.parent, self.staging)
+        self.assertEqual((self.folder / "Example.nsp").read_bytes(), NSP)
+        self.assertFalse(list(self.staging.iterdir()))
+
+    def test_archive_progress_counts_extracted_bytes_across_packages(self):
+        self.enable_staging()
+        self.simulate_separate_drives()
+        first_done = threading.Event()
+        resume = threading.Event()
+        update = transfers.MoveProgress.update
+
+        def pause_between_packages(move, count):
+            move.last_update = None
+            update(move, count)
+            if count and move.loaded < move.total:
+                first_done.set()
+                resume.wait(5)
+
+        with patch.object(transfers.MoveProgress, "update", pause_between_packages):
+            path = self.native_archive(make_zip([("Example.nsp", NSP), ("Second.xci", XCI)]))
+            try:
+                self.assertTrue(first_done.wait(5))
+                progress = self.client.get(path, headers=self.headers).json["move"]
+                self.assertEqual(progress["loaded"], len(NSP))
+                self.assertEqual(progress["total"], len(NSP) + len(XCI))
+            finally:
+                resume.set()
+            self.wait_archive(path)
+        self.assertIsNone(self.client.get(path, headers=self.headers).json["move"])
+
+    def test_staged_multipart_upload(self):
+        from werkzeug.datastructures import FileStorage
+        self.enable_staging()
+        self.simulate_separate_drives()
+        target = self.folder / "Example.nsp"
+        file = FileStorage(stream=BytesIO(NSP))
+        self.assertEqual(transfers.save_multipart(file, str(target)), str(target))
+        self.assertEqual(target.read_bytes(), NSP)
+        self.assertFalse(list(self.staging.iterdir()))
 
     def test_out_of_order_parallel_writes_retries_and_no_overwrite(self):
         unit = transfers.MIN_BLOCK
@@ -360,6 +458,27 @@ class UploadTests(unittest.TestCase):
         node = shutil.which("node")
         if int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 22:
             self.skipTest("Use Node 22+ for browser APIs")
+
+        self.enable_staging()
+        self.simulate_separate_drives()
+        sample = threading.Event()
+        update = transfers.MoveProgress.update
+
+        def wait_for_sample(move, count):
+            if count and move.loaded == 0 and move.total > 1024**2:
+                move.last_update = None
+                update(move, count)
+                self.assertTrue(sample.wait(5))
+            else:
+                update(move, count)
+
+        self.enterContext(patch.object(transfers.MoveProgress, "update", wait_for_sample))
+
+        @self.app.after_request
+        def observe_sample(response):
+            if response.is_json and (response.get_json().get("move") or {}).get("loaded"):
+                sample.set()
+            return response
 
         @self.app.before_request
         def login_fixture():

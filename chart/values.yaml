@@ -1,7 +1,7 @@
 replicas: 1
 
 image: 
-  repository: a1ex4/aerofoil
+  repository: luketanti/aerofoil
   tag: latest
 
 service:

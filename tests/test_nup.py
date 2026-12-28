@@ -76,6 +76,7 @@ class NupTests(unittest.TestCase):
         self.path = self.root / 'Example Title.NUP'
 
     def init_library(self):
+        self.enterContext(patch.object(library, 'load_settings', return_value={}))
         app = Flask(__name__)
         app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
         db.init_app(app)
