@@ -20,7 +20,14 @@ AeroFoil checks the ZIP, manifest, entry point syntax and saved settings before 
 
 ### Try Personal shelf
 
-Zip [personal_shelf](examples/addons/personal_shelf) and enable it. Sign in with shop access. Right-click a title or open its details and choose **Toggle My shelf**. Select **My shelf** on the library toolbar to see your collection. The title tab shows membership and Profile shows your count. A second account starts with a separate shelf. Enable activity tracking in the add-on settings to show aggregate counts on Activity. Only events observed while tracking is enabled count. Switching tracking off retains the totals.
+1. Zip [personal_shelf](examples/addons/personal_shelf), install it in **Settings → Add-ons** and click **Enable**.
+2. Sign in with **Shop** access and reload **Library**. Open **All collections** next to **Filters** to find **My shelf**. Each account starts with an empty shelf.
+3. With **All collections** selected, right-click a title or open its details and choose **Toggle My shelf**. Use the same action to remove it.
+4. Choose **All collections → My shelf** to see saved titles. The **My shelf** tab in title details shows membership, and **Profile** shows your count.
+
+If you only see the settings tab, check the account's **Shop** permission in **Admin → Users**. For non-admin accounts, also check that **Admin-only UI** is off for this add-on.
+
+The **Personal shelf** settings tab controls optional activity tracking. Turning tracking on shows aggregate counts on **Activity**. Only events observed while tracking is enabled count. Switching tracking off retains the totals.
 
 The example works independently of download providers. With both examples enabled, the Local catalog library widget also reads the current viewer's shelf count through an optional service.
 
