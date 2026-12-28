@@ -134,6 +134,45 @@ class OrganizeDuplicateTests(LibraryDbTestCase):
     def test_dry_run_duplicate_changes_nothing_organize_files(self):
         self.check_dry_run_changes_nothing(library.organize_files)
 
+    def test_destination_disappears_during_signature_check(self):
+        source_id = self.add_source([self.base_app_id])
+
+        def signature(path):
+            if path == self.dest_path:
+                os.remove(path)
+            return {BASE_SIG}
+
+        self.run_organize(library.organize_files, SimpleNamespace(get=signature))
+        self.assertTrue(os.path.isfile(self.source_path))
+        self.assertEqual(db.session.get(Files, source_id).filepath, self.source_path)
+
+    def test_change_during_flush_rolls_back_duplicate_cleanup(self):
+        source_id = self.add_source([self.base_app_id])
+        signatures = {self.source_path: {BASE_SIG}, self.dest_path: {BASE_SIG}}
+        flush = db.session.flush
+
+        def change_destination():
+            flush()
+            touch(self.dest_path, b"changed")
+
+        with patch.object(db.session, "flush", side_effect=change_destination):
+            self.run_organize(library.organize_files, signatures)
+        self.assertTrue(os.path.isfile(self.source_path))
+        self.assertEqual(db.session.get(Files, source_id).filepath, self.source_path)
+        self.assertIn(source_id, self.app_file_ids(self.base_app_id))
+
+    def test_unindexed_keeper_gets_its_actual_size(self):
+        db.session.delete(db.session.get(Files, self.dest_entry_id))
+        db.session.commit()
+        touch(self.dest_path, b"existing")
+        source_id = self.add_source([self.base_app_id])
+        signatures = {self.source_path: {BASE_SIG}, self.dest_path: {BASE_SIG}}
+        self.run_organize(library.organize_files, signatures)
+        self.assertFalse(os.path.exists(self.source_path))
+        row = db.session.get(Files, source_id)
+        self.assertEqual(row.filepath, self.dest_path)
+        self.assertEqual(row.size, len(b"existing"))
+
     def test_real_run_full_duplicate_still_removed(self):
         source_id = self.add_source([self.base_app_id])
         signatures = {self.source_path: {BASE_SIG}, self.dest_path: {BASE_SIG, UPDATE_SIG}}
@@ -296,11 +335,59 @@ class UnavailableLibraryTests(LibraryDbTestCase):
 
         visited.clear()
         scan = load_function("scan_library", {
-            "get_libraries": library.get_libraries, "get_libraries_path": get_libraries_path,
+            "get_libraries": library.get_libraries, "watcher": MagicMock(),
+            "library_available": library.library_available,
             "logger": MagicMock(), "scan_library_path": visit,
         })
         scan()
         self.assertEqual(visited, [self.library_root, second])
+
+    def test_scan_reconciles_watcher_after_mount_returns(self):
+        watcher = MagicMock()
+        scan_path = MagicMock()
+        scan = load_function("scan_library", {
+            "get_libraries": library.get_libraries, "watcher": watcher,
+            "library_available": library.library_available,
+            "logger": MagicMock(), "scan_library_path": scan_path,
+        })
+        scan()
+        watcher.remove_directory.assert_called_once_with(self.missing)
+        watcher.add_directory.assert_called_once_with(self.library_root)
+        os.mkdir(self.missing)
+        scan()
+        watcher.add_directory.assert_any_call(self.missing)
+        scan_path.assert_any_call(self.missing)
+
+    @patch.dict(os.environ, {"AEROFOIL_REQUIRE_LIBRARY_MARKER": "true"})
+    def test_unmounted_directory_without_marker_retains_rows(self):
+        from app.library_uploads import destination
+
+        os.mkdir(self.missing)
+        touch(os.path.join(self.library_root, ".aerofoil-library"))
+        self.assertEqual(get_libraries_path(), [self.library_root])
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            destination(self.missing_id)
+        library.scan_library_path(self.missing)
+        remove_missing_files_from_db()
+        self.assertEqual(Files.query.count(), 1)
+        touch(os.path.join(self.missing, ".aerofoil-library"))
+        self.assertEqual(destination(self.missing_id), self.missing)
+
+    def test_lost_mount_during_scan_keeps_database_entries(self):
+        self.add_file(os.path.join(self.library_root, "Example.nsp"), [], create=False)
+        with patch.object(library, "library_available", side_effect=[True, False]):
+            library.scan_library_path(self.library_root)
+        self.assertEqual(Files.query.count(), 2)
+
+    def test_partial_walk_keeps_database_entries(self):
+        self.add_file(os.path.join(self.library_root, "Example.nsp"), [], create=False)
+
+        def failed_walk(root, onerror):
+            onerror(PermissionError("fixture"))
+
+        with patch.object(os, "walk", failed_walk), self.assertRaises(PermissionError):
+            library.scan_library_path(self.library_root)
+        self.assertEqual(Files.query.count(), 2)
 
     def test_imports_never_target_unavailable_library(self):
         self.assertEqual(get_libraries_path(), [self.library_root])
@@ -314,7 +401,7 @@ class UnavailableLibraryTests(LibraryDbTestCase):
             "RequestEntityTooLarge": type("RequestEntityTooLarge", (Exception,), {}),
             "_set_upload_job_stage": MagicMock(), "get_library_path": library.get_library_path,
             "jsonify": lambda value: value, "logger": MagicMock(), "os": os,
-            "secure_filename": lambda name: name,
+            "secure_filename": lambda name: name, "library_available": library.library_available,
         })
         response, status = upload()
         self.assertFalse(response["success"])
@@ -323,6 +410,65 @@ class UnavailableLibraryTests(LibraryDbTestCase):
 
 
 class CleanupKeeperTests(LibraryDbTestCase):
+    def test_invalid_replacements_cannot_justify_cleanup(self):
+        older = self.add_app(UPDATE_ID, library.APP_TYPE_UPD, 65536)
+        newer = self.add_app(UPDATE_ID, library.APP_TYPE_UPD, 131072)
+        real = os.path.join(self.library_root, "Example.nsp")
+        self.add_file(real, [older])
+        for app in (older, newer):
+            for kind in ("empty", "directory", "wrong-size", "unidentified"):
+                path = os.path.join(self.library_root, f"{kind}-{app.id}.nsz")
+                row = self.add_file(path, [app], extension="nsz", create=False)
+                if kind == "directory":
+                    os.mkdir(path)
+                else:
+                    touch(path, {"empty": b"", "wrong-size": b"xx"}.get(kind, b"x"))
+                if kind == "unidentified":
+                    row.identified = False
+                    db.session.commit()
+        for cleanup in (library.delete_duplicates, library.delete_older_updates):
+            with self.subTest(cleanup=cleanup.__name__):
+                self.assertEqual(cleanup()["deleted"], 0)
+                self.assertTrue(os.path.isfile(real))
+
+    def test_duplicate_alias_never_deletes_the_physical_file(self):
+        app = self.add_app(TITLE_ID, library.APP_TYPE_BASE, 0)
+        real = os.path.join(self.library_root, "Example.nsp")
+        alias = os.path.join(self.library_root, "EXAMPLE.nsp")
+        self.add_file(real, [app])
+        self.add_file(alias, [app], create=False)
+        if os.path.exists(alias):
+            self.assertTrue(library._is_same_entry(alias, real))
+            self.assertEqual(library.delete_duplicates()["deleted"], 0)
+        else:
+            touch(alias)
+            with patch.object(library, "_is_same_entry", return_value=True):
+                self.assertEqual(library.delete_duplicates()["deleted"], 0)
+        self.assertTrue(os.path.isfile(real))
+
+    def test_cleanup_rechecks_keeper_before_removing_each_copy(self):
+        older = self.add_app(UPDATE_ID, library.APP_TYPE_UPD, 65536)
+        newer = self.add_app(UPDATE_ID, library.APP_TYPE_UPD, 131072)
+        real = os.path.join(self.library_root, "Example.nsp")
+        self.add_file(real, [older])
+        duplicate = self.add_file(os.path.join(self.library_root, "Example.nsz"), [older], extension="nsz")
+        latest = self.add_file(os.path.join(self.library_root, "Newer.nsp"), [newer])
+        original = library._usable_copy
+        for cleanup, keeper in ((library.delete_duplicates, duplicate), (library.delete_older_updates, latest)):
+            calls = []
+
+            def disappears(entry):
+                if entry.id == keeper.id:
+                    calls.append(entry.id)
+                    if len(calls) == 2:
+                        os.remove(entry.filepath)
+                return original(entry)
+
+            with self.subTest(cleanup=cleanup.__name__), patch.object(library, "_usable_copy", disappears):
+                self.assertEqual(cleanup()["deleted"], 0)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(os.path.isfile(real))
+
     def test_duplicates_keep_the_copy_that_exists(self):
         app = self.add_app(TITLE_ID, library.APP_TYPE_BASE, 0)
         self.add_file(os.path.join(self.library_root, "Example Title.nsz"), [app], extension="nsz", create=False)
@@ -370,6 +516,15 @@ class CleanupKeeperTests(LibraryDbTestCase):
 
 
 class WatcherLibraryMatchTests(unittest.TestCase):
+    def test_nested_library_wins_with_mixed_separators(self):
+        handler = Handler(lambda events: None)
+        handler.add_directory("X:/fixture-root")
+        handler.add_directory("X:/fixture-root/child")
+        event = SimpleNamespace(src_path=os.path.join("X:/fixture-root", "child", "Example.nsp"))
+        with patch.object(handler, "collect_event") as collect:
+            handler.on_any_event(event)
+        collect.assert_called_once_with(event, "X:/fixture-root/child")
+
     def test_event_is_attributed_to_the_library_that_contains_it(self):
         games = os.path.join(ROOT, ".tmp", "fixture-root", "games")
         games2 = games + "2"

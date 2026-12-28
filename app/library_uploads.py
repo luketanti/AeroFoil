@@ -21,7 +21,7 @@ from app import addon_storage, library_archives
 from app.auth import access_required
 from app.addons import addons
 from app.constants import ALLOWED_EXTENSIONS, DATA_DIR
-from app.db import get_library_path
+from app.db import get_library_path, library_available
 from app.settings import load_settings
 
 routes = Blueprint("library_uploads", __name__, url_prefix="/api/upload/transfers")
@@ -66,7 +66,7 @@ def destination(library_id):
     if type(library_id) is not int or library_id <= 0 or library_id > 2**63 - 1:
         raise ValueError("Invalid library ID.")
     path = get_library_path(library_id)
-    if not path or not Path(path).expanduser().is_dir():
+    if not path or not library_available(Path(path).expanduser()):
         raise ValueError("Library is unavailable.")
     return path
 

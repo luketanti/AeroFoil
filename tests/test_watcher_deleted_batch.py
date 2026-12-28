@@ -15,6 +15,15 @@ def _event(event_type, src_path, directory='/games', dest_path=None):
 
 
 class WatcherDeletedBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.available = self.enterContext(patch('app.app.library_available', return_value=True))
+
+    def test_unavailable_directory_ignores_deleted_events(self):
+        self.available.return_value = False
+        with patch('app.app.delete_files_by_filepaths_batch') as delete:
+            on_library_change([_event('deleted', '/games/Example.nsp')])
+        delete.assert_not_called()
+
     @patch('app.app.post_library_change')
     @patch('app.app.delete_files_by_filepaths_batch', return_value=(3, 3))
     def test_deleted_events_are_cleared_in_one_batch(self, batch_mock, post_mock):
