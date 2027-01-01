@@ -38,6 +38,26 @@ automatic maintenance in **Settings → Library**.
 - Filters out files smaller than 50 MB from the manual conversion dropdown.
 - The `Verbose` checkbox shows detailed task output; otherwise the task output stays clean.
 
+### By Content Type
+
+Keep the parent folder as the AeroFoil library path. In **Settings > Library**,
+pause **Auto-maintain library** if you want to preview moves before the next
+scheduled run. Under **Organization Naming**, select **By Content Type**.
+This replaces the active template. Use **Add template** first to keep a custom layout.
+
+In **Content > Manage**, run **Organize library** with **Dry run** checked.
+Review the planned paths, then clear **Dry run** and run it again to move the files.
+Point your frontend only at the library's `Base` folder.
+
+- `Base/` contains base games directly.
+- `Update/Example Title/` holds all update versions for that game.
+- `DLC/Example Title/` holds its DLC files.
+
+Filenames retain IDs and versions to distinguish releases. NUP packs stay intact
+under `NUP/{title}/`. Other mapped types go under `Other/{title}/`, and unidentified
+files stay in place. For scheduled organization, enable **Auto-maintain library**.
+Leave **Delete older updates during maintenance** off to keep multiple versions.
+
 ## Library browser UI
 
 - Card view: the Base/Update/DLC status icons are displayed above the action buttons.

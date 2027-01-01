@@ -539,6 +539,11 @@
                                 <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyLibraryNamingPreset('default')">Use Default Preset</button>
                                 <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyLibraryNamingPreset('flat')">Use Flat Preset</button>
                                 <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyLibraryNamingPreset('scene')">Use Scene Preset</button>
+                                <button type="button" class="btn btn-sm btn-outline-secondary" onclick="applyLibraryNamingPreset('byContentType')">By Content Type</button>
+                            </div>
+                            <div class="form-text">
+                                By Content Type puts games directly in <code>Base</code> and groups updates and DLC by game in <code>Update</code> and <code>DLC</code>.
+                                Point your frontend to <code>Base</code> only. Preview moves with Dry run in Content &gt; Manage.
                             </div>
                         </div>
 
@@ -1450,6 +1455,13 @@
                 folder: ".",
                 filename: "{title} [{title_id}] [UNKNOWN].{ext}"
             }
+        },
+        byContentType: {
+            base: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.base, folder: "Base" },
+            update: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.update, folder: "Update/{title}" },
+            dlc: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.dlc, folder: "DLC/{title}" },
+            nup: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.nup, folder: "NUP/{title}" },
+            other: { ...DEFAULT_LIBRARY_NAMING_TEMPLATE.other, folder: "Other/{title}" }
         },
         scene: {
             base: {

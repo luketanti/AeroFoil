@@ -381,7 +381,7 @@
 
     function organizeLibrary() {
         $('#organizeLibraryBtn').prop('disabled', true);
-        data = {
+        const data = {
             dry_run: $('#organizeDryRun').is(':checked'),
             verbose: $('#organizeVerbose').is(':checked')
         }
@@ -394,6 +394,11 @@
                 if (result['success']) {
                     const deletedFolders = result['folders_deleted'] != null ? result['folders_deleted'] : 0;
                     const failedFolders = result['folders_failed'] != null ? result['folders_failed'] : 0;
+                    if (data.dry_run) {
+                        showManageAlert(`Dry run complete. No changes made. Planned moves: ${result['moved']}. Empty folders to remove: ${deletedFolders}. Skipped: ${result['skipped']}.`, 'success');
+                        showManageOutput(result['details']);
+                        return;
+                    }
                     const folderNote = deletedFolders || failedFolders
                         ? ` Deleted ${deletedFolders} empty folders${failedFolders ? ` (${failedFolders} failed)` : ''}.`
                         : '';
