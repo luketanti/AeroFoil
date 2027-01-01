@@ -70,6 +70,18 @@ class GeneratedTitleMetadataTests(unittest.TestCase):
             self.assertTrue(titles._ensure_titles_index(str(self.root / 'titles.US.en.json')))
         load.assert_not_called()
 
+    def test_search_ignores_trademarks_without_changing_display_name(self):
+        item = {'id': TITLE_ID, 'name': 'Ex\u00e1mple\u2122 Title'}
+        source = self.root / 'titles.US.en.json'
+        source.write_text(json.dumps({TITLE_ID: item}), encoding='utf-8')
+        self.assertTrue(titles._ensure_titles_index(str(source)))
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed), patch.object(titles, '_titles_index_ready', indexed), \
+                    patch.object(titles, '_titles_by_title_id', {TITLE_ID: item}):
+                for query in ('example title', 'Example\u00ae Title', 'Example\u2120 Title', item['name'], TITLE_ID):
+                    results = titles.search_titles(query)
+                    self.assertEqual([row['name'] for row in results], [item['name']], query)
+
     def test_older_index_rebuilds_once_without_redownloading_data(self):
         source = str(self.root / 'titles.US.en.json')
         with patch.object(titles, 'TITLES_INDEX_SCHEMA_VERSION', 'rating-v1'):

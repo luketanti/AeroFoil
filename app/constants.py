@@ -315,4 +315,4 @@ ESRB_VALID_AGES = [item["age"] for item in ESRB_RATINGS]
 
 # Bump to force a one-time rebuild of the titles SQLite index when its on-disk
 # schema changes (the `screenshots` column was added in this version).
-TITLES_INDEX_SCHEMA_VERSION = 'screenshots-v2'
+TITLES_INDEX_SCHEMA_VERSION = 'search-v3'

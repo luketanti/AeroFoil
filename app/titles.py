@@ -256,7 +256,8 @@ def _coerce_rating(value):
     return rating if rating >= 0 else None
 
 def _normalize_title_search_text(value):
-    text = str(value or '')
+    # NFKD expands trademark and service marks into searchable TM and SM.
+    text = re.sub(r'[\u2122\u2120\u00ae]', '', str(value or ''))
     try:
         text = unicodedata.normalize('NFKD', text)
         text = text.encode('ascii', 'ignore').decode('ascii')

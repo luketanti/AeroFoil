@@ -245,7 +245,7 @@
       return [];
     }
     const results = Array.isArray(data.results) ? data.results : [];
-    return results.filter(r => r && r.in_library !== true);
+    return results.filter(Boolean);
   }
 
   function renderTitleSearchResults(boxId, results, onSelect) {
@@ -256,6 +256,7 @@
       const disabled = item.in_library === true;
       const a = document.createElement('button');
       a.type = 'button';
+      a.disabled = disabled;
       a.className = `list-group-item list-group-item-action ${disabled ? 'disabled' : ''}`;
       a.innerHTML = `
         <div class="d-flex justify-content-between align-items-start gap-2">

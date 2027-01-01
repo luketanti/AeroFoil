@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+from pathlib import Path
 import unittest
 import datetime
 from types import SimpleNamespace
@@ -25,6 +28,39 @@ class _FakeUser:
 
     def has_access(self, access):
         return access in {"shop", "admin", "backup"}
+
+
+class RequestSearchTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is required for browser logic tests')
+    def test_owned_matches_are_visible_but_only_missing_titles_are_selectable(self):
+        template = Path(__file__).resolve().parents[1] / 'app/templates/requests.html'
+        html = template.read_text(encoding='utf-8')
+        functions = html[html.index('async function fetchSearchResults'):html.index('let searchTimer')]
+        script = functions + '''
+            const assert = require('node:assert/strict');
+            const rows = [];
+            const document = {
+                getElementById: () => ({appendChild: row => rows.push(row)}),
+                createElement: () => ({addEventListener(event, handler) { this[event] = handler; }})
+            };
+            const escapeHtml = text => text;
+            const apiGet = async () => ({success: true, results: [
+                {name: 'Example Title', in_library: true},
+                {name: 'Example Title Two', in_library: false}
+            ]});
+            fetchSearchResults('Example').then(results => {
+                let selected = null;
+                renderTitleSearchResults('results', results, item => selected = item);
+                assert.equal(rows.length, 2);
+                assert.match(rows[0].innerHTML, /In library/);
+                assert.equal(rows[0].disabled, true);
+                rows[0].click();
+                assert.equal(selected, null);
+                rows[1].click();
+                assert.equal(selected.name, 'Example Title Two');
+            });
+        '''
+        subprocess.run(['node', '-'], input=script, text=True, check=True)
 
 
 class RequestFlowTests(unittest.TestCase):
