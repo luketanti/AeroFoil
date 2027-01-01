@@ -108,6 +108,7 @@ def _queue_torrent(client_type, client_cfg, download_url, timeout_seconds=15, **
         url=common_kwargs["url"],
         username=common_kwargs["username"],
         password=common_kwargs["password"],
+        api_key=common_kwargs["api_key"],
         download_url=effective_url,
         torrent_content=torrent_content,
         category=common_kwargs["category"],
@@ -124,6 +125,7 @@ def _list_active_torrent(client_type, client_cfg, timeout_seconds=15):
         url=common_kwargs["url"],
         username=common_kwargs["username"],
         password=common_kwargs["password"],
+        api_key=common_kwargs["api_key"],
         category=common_kwargs["category"],
         download_path=common_kwargs["download_path"],
         timeout_seconds=timeout_seconds,
@@ -141,6 +143,7 @@ def _list_completed_torrent(client_type, client_cfg, timeout_seconds=15):
         url=common_kwargs["url"],
         username=common_kwargs["username"],
         password=common_kwargs["password"],
+        api_key=common_kwargs["api_key"],
         category=common_kwargs["category"],
         download_path=common_kwargs["download_path"],
         timeout_seconds=timeout_seconds,
@@ -158,18 +161,20 @@ def _remove_torrent(client_type, client_cfg, item_id, timeout_seconds=15, delete
         url=common_kwargs["url"],
         username=common_kwargs["username"],
         password=common_kwargs["password"],
+        api_key=common_kwargs["api_key"],
         torrent_hash=item_id,
         timeout_seconds=timeout_seconds,
         delete_files=delete_files,
     )
 
 
-def _test_torrent(client_type, url, username=None, password=None, timeout_seconds=10, **_kwargs):
+def _test_torrent(client_type, url, username=None, password=None, timeout_seconds=10, api_key=None, **_kwargs):
     return test_torrent_client(
         client_type=client_type,
         url=url,
         username=username,
         password=password,
+        api_key=api_key,
         timeout_seconds=timeout_seconds,
     )
 
@@ -909,7 +914,7 @@ def get_download_client_diagnostics(protocol, client_cfg):
                 missing.append("password")
         elif adapter.client_type != "pneumatic" and not str(client_cfg.get("api_key") or "").strip():
             missing.append("api_key")
-    else:
+    elif not (adapter.client_type == "qbittorrent" and str(client_cfg.get("api_key") or "").strip()):
         if adapter.client_type == "tribler":
             if client_cfg.get("password") is None or str(client_cfg.get("password")).strip() == "":
                 missing.append("password")

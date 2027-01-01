@@ -10,6 +10,8 @@ from app.downloads.client import (
     get_download_client_diagnostics,
     get_download_client_capabilities,
     get_supported_download_clients,
+    list_active_downloads,
+    list_completed_downloads,
     queue_download,
     remove_active_download,
     remove_completed_download,
@@ -151,6 +153,50 @@ class QueueRoutingTests(unittest.TestCase):
         self.assertEqual(caps["protocol"], "usenet")
         self.assertEqual(caps["type"], "pneumatic")
         self.assertFalse(caps["supports_live_status"])
+
+    def test_qbittorrent_api_key_settings_and_diagnostics(self):
+        from app.settings import _normalize_download_settings
+
+        raw = {"type": "qbittorrent", "url": "https://example.test", "api_key": "  example-key  "}
+        cfg = _normalize_download_settings({"torrent_client": raw})["torrent_client"]
+        self.assertEqual(cfg["api_key"], "example-key")
+        self.assertEqual(get_download_client_diagnostics("torrent", cfg)["missing"], [])
+        cfg["api_key"] = " "
+        self.assertEqual(get_download_client_diagnostics("torrent", cfg)["missing"], ["username", "password"])
+        raw["type"] = "transmission"
+        self.assertNotIn("api_key", _normalize_download_settings({"torrent_client": raw})["torrent_client"])
+
+    @patch("requests.Session.send")
+    def test_qbittorrent_api_key_authenticates_all_operations(self, send):
+        cfg = {"type": "qbittorrent", "url": "https://example.test", "api_key": "example-key"}
+        torrent_hash = "a" * 40
+        magnet = "magnet:?xt=urn:btih:" + torrent_hash
+        response = send.return_value
+        response.status_code = 200
+        response.text = "v5.2.0"
+        self.assertTrue(test_download_client("qbittorrent", cfg["url"], "user", "pass", cfg["api_key"])[0])
+        response.text = "Ok."
+        response.json.return_value = [{"hash": torrent_hash}]
+        with patch("app.downloads.client.resolve_download_url", return_value=("magnet", magnet)):
+            self.assertTrue(queue_download("torrent", cfg, magnet)[0])
+        response.json.return_value = []
+        self.assertEqual(list_active_downloads("torrent", cfg), [])
+        self.assertEqual(list_completed_downloads("torrent", cfg), [])
+        self.assertTrue(remove_completed_download("torrent", cfg, torrent_hash)[0])
+        for call in send.call_args_list:
+            request = call.args[0]
+            self.assertNotIn("/auth/login", request.url)
+            self.assertEqual(request.headers.get("Authorization"), "Bearer example-key")
+
+    @patch("requests.Session.send")
+    def test_qbittorrent_blank_key_uses_login(self, send):
+        send.return_value.status_code = 200
+        send.return_value.text = "Ok."
+        self.assertTrue(test_download_client("qbittorrent", "https://example.test", "user", "pass", "  ")[0])
+        login = send.call_args_list[0].args[0]
+        self.assertTrue(login.url.endswith("/auth/login"))
+        self.assertEqual(login.body, "username=user&password=pass")
+        self.assertNotIn("Authorization", login.headers)
 
     def test_get_download_client_diagnostics_reports_missing_required_fields(self):
         diag = get_download_client_diagnostics("", {"type": "rtorrent", "url": ""})

@@ -138,6 +138,7 @@ DEFAULT_SETTINGS = {
         },
         "torrent_client": {
             "type": "qbittorrent",
+            "api_key": "",
             "url": "",
             "username": "",
             "password": "",

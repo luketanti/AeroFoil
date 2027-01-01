@@ -3023,7 +3023,6 @@
         const clientType = getInputVal("torrentClientTypeSelect");
         const usernameInput = $("#torrentClientUserInput");
         const passwordInput = $("#torrentClientPasswordInput");
-        const apiKeyInput = $("#torrentClientApiKeyInput");
         const userGroup = $("#torrentClientUserGroup");
         const passwordGroup = $("#torrentClientPasswordGroup");
         const apiKeyGroup = $("#torrentClientApiKeyGroup");
@@ -3042,7 +3041,9 @@
             usernamePlaceholder: "",
             passwordPlaceholder: ""
         };
-        if (clientType === "deluge") {
+        if (clientType === "qbittorrent") {
+            profile.showApiKey = true;
+        } else if (clientType === "deluge") {
             profile.showUsername = false;
         } else if (clientType === "aria2") {
             profile.showUsername = false;
@@ -3080,7 +3081,12 @@
         const required = [];
         if (profile.showUsername) required.push(profile.usernameLabel);
         if (profile.showPassword) required.push(profile.passwordLabel);
-        if (profile.showApiKey) required.push("API Key");
+        if (profile.showApiKey) {
+            $("#torrentClientRequirementsHint").text(
+                "Use a username and password or an API key (qBittorrent 5.2+). An API key takes precedence."
+            );
+            return;
+        }
         if (clientType === "blackhole") required.push("Client URL (watch folder path)", "Download path");
         $("#torrentClientRequirementsHint").text(
             required.length ? `Required fields for ${clientType}: ${required.join(", ")}.` : `Required fields for ${clientType}: Client URL.`

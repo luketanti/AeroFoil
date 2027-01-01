@@ -107,12 +107,16 @@ def _transmission_request(session, base, payload, timeout_seconds):
     return resp
 
 
-def _login_qbittorrent(session, base, username=None, password=None, timeout_seconds=10):
+def _login_qbittorrent(session, base, username=None, password=None, timeout_seconds=10, api_key=None):
     # qBittorrent Web API requires Referer/Origin on authenticated API requests in newer releases.
     base_ref = str(base or "").strip().rstrip("/") + "/"
     if base_ref:
         session.headers.setdefault("Referer", base_ref)
         session.headers.setdefault("Origin", base_ref.rstrip("/"))
+    api_key = str(api_key or "").strip()
+    if api_key:
+        session.headers["Authorization"] = f"Bearer {api_key}"
+        return True
     if not username and not password:
         return True
     login_resp = session.post(
@@ -189,12 +193,12 @@ def _build_rtorrent_add_commands(category=None, download_path=None):
     return commands
 
 
-def test_torrent_client(client_type, url, username=None, password=None, timeout_seconds=10):
+def test_torrent_client(client_type, url, username=None, password=None, timeout_seconds=10, api_key=None):
     if not url:
         return False, "Client URL is required."
     client_type = (client_type or "").lower()
     if client_type == "qbittorrent":
-        return _test_qbittorrent(url, username, password, timeout_seconds)
+        return _test_qbittorrent(url, username, password, timeout_seconds, api_key=api_key)
     if client_type == "transmission":
         return _test_transmission(url, username, password, timeout_seconds)
     if client_type == "deluge":
@@ -224,12 +228,12 @@ def test_torrent_client(client_type, url, username=None, password=None, timeout_
     return False, UNSUPPORTED_CLIENT_TYPE_MESSAGE
 
 
-def add_torrent(client_type, url, username=None, password=None, download_url=None, torrent_content=None, category=None, download_path=None, timeout_seconds=15, expected_name=None, update_only=False, dlc_only=False, exclude_russian=False, expected_update_number=None, expected_version=None):
+def add_torrent(client_type, url, username=None, password=None, download_url=None, torrent_content=None, category=None, download_path=None, timeout_seconds=15, expected_name=None, update_only=False, dlc_only=False, exclude_russian=False, expected_update_number=None, expected_version=None, api_key=None):
     if not download_url and not torrent_content:
         return False, "Download URL is required.", None
     client_type = (client_type or "").lower()
     if client_type == "qbittorrent":
-        return _add_qbittorrent(url, username, password, download_url, torrent_content, category, download_path, timeout_seconds, expected_name, update_only, dlc_only, exclude_russian, expected_update_number, expected_version)
+        return _add_qbittorrent(url, username, password, download_url, torrent_content, category, download_path, timeout_seconds, expected_name, update_only, dlc_only, exclude_russian, expected_update_number, expected_version, api_key=api_key)
     if client_type == "transmission":
         return _add_transmission(url, username, password, download_url, torrent_content, category, download_path, timeout_seconds, expected_name, update_only, dlc_only, exclude_russian, expected_update_number, expected_version)
     if client_type == "deluge":
@@ -281,10 +285,10 @@ def add_torrent(client_type, url, username=None, password=None, download_url=Non
     return False, UNSUPPORTED_CLIENT_TYPE_MESSAGE, None
 
 
-def list_completed(client_type, url, username=None, password=None, category=None, download_path=None, timeout_seconds=15):
+def list_completed(client_type, url, username=None, password=None, category=None, download_path=None, timeout_seconds=15, api_key=None):
     client_type = (client_type or "").lower()
     if client_type == "qbittorrent":
-        return _list_completed_qbittorrent(url, username, password, category, download_path, timeout_seconds)
+        return _list_completed_qbittorrent(url, username, password, category, download_path, timeout_seconds, api_key=api_key)
     if client_type == "transmission":
         return _list_completed_transmission(url, username, password, category, download_path, timeout_seconds)
     if client_type == "deluge":
@@ -314,10 +318,10 @@ def list_completed(client_type, url, username=None, password=None, category=None
     return []
 
 
-def list_active(client_type, url, username=None, password=None, category=None, download_path=None, timeout_seconds=15):
+def list_active(client_type, url, username=None, password=None, category=None, download_path=None, timeout_seconds=15, api_key=None):
     client_type = (client_type or "").lower()
     if client_type == "qbittorrent":
-        return _list_active_qbittorrent(url, username, password, category, download_path, timeout_seconds)
+        return _list_active_qbittorrent(url, username, password, category, download_path, timeout_seconds, api_key=api_key)
     if client_type == "transmission":
         return _list_active_transmission(url, username, password, category, download_path, timeout_seconds)
     if client_type == "deluge":
@@ -347,12 +351,12 @@ def list_active(client_type, url, username=None, password=None, category=None, d
     return []
 
 
-def remove_torrent(client_type, url, torrent_hash, username=None, password=None, timeout_seconds=15, delete_files=False):
+def remove_torrent(client_type, url, torrent_hash, username=None, password=None, timeout_seconds=15, delete_files=False, api_key=None):
     if not torrent_hash:
         return False, "Torrent hash is required."
     client_type = (client_type or "").lower()
     if client_type == "qbittorrent":
-        return _remove_qbittorrent(url, username, password, torrent_hash, timeout_seconds, delete_files=delete_files)
+        return _remove_qbittorrent(url, username, password, torrent_hash, timeout_seconds, delete_files=delete_files, api_key=api_key)
     if client_type == "transmission":
         return _remove_transmission(url, username, password, torrent_hash, timeout_seconds, delete_files=delete_files)
     if client_type == "deluge":
@@ -1605,10 +1609,10 @@ def _remove_freebox(url, app_id, app_token, torrent_hash, timeout_seconds, delet
     return True, "Freebox task removed."
 
 
-def _test_qbittorrent(url, username=None, password=None, timeout_seconds=10):
+def _test_qbittorrent(url, username=None, password=None, timeout_seconds=10, api_key=None):
     base = url.rstrip("/")
     session = _new_client_session()
-    if not _login_qbittorrent(session, base, username, password, timeout_seconds):
+    if not _login_qbittorrent(session, base, username, password, timeout_seconds, api_key=api_key):
         return False, "qBittorrent login failed."
     version_resp = session.get(f"{base}/api/v2/app/version", timeout=timeout_seconds)
     if version_resp.status_code != 200:
@@ -1870,10 +1874,10 @@ def _add_rtorrent(
     return True, "rTorrent accepted torrent.", torrent_hash
 
 
-def _add_qbittorrent(url, username, password, download_url, torrent_content, category, download_path, timeout_seconds, expected_name, update_only, dlc_only=False, exclude_russian=False, expected_update_number=None, expected_version=None):
+def _add_qbittorrent(url, username, password, download_url, torrent_content, category, download_path, timeout_seconds, expected_name, update_only, dlc_only=False, exclude_russian=False, expected_update_number=None, expected_version=None, api_key=None):
     base = url.rstrip("/")
     session = _new_client_session()
-    if not _login_qbittorrent(session, base, username, password, timeout_seconds):
+    if not _login_qbittorrent(session, base, username, password, timeout_seconds, api_key=api_key):
         return False, "qBittorrent login failed.", None
 
     data = {}
@@ -2138,10 +2142,10 @@ def _qb_is_active(item):
     return False
 
 
-def _list_active_qbittorrent(url, username, password, category, download_path, timeout_seconds):
+def _list_active_qbittorrent(url, username, password, category, download_path, timeout_seconds, api_key=None):
     base = url.rstrip("/")
     session = _new_client_session()
-    if not _login_qbittorrent(session, base, username, password, timeout_seconds):
+    if not _login_qbittorrent(session, base, username, password, timeout_seconds, api_key=api_key):
         raise DownloadClientError("qBittorrent login failed.")
 
     items = _fetch_qbittorrent_managed_items(
@@ -2467,10 +2471,10 @@ def _list_active_rtorrent(url, username, password, category, download_path, time
     return _list_rtorrent_with_state(url, username, password, category, download_path, timeout_seconds, include_completed=False)
 
 
-def _list_completed_qbittorrent(url, username, password, category, download_path, timeout_seconds):
+def _list_completed_qbittorrent(url, username, password, category, download_path, timeout_seconds, api_key=None):
     base = url.rstrip("/")
     session = _new_client_session()
-    if not _login_qbittorrent(session, base, username, password, timeout_seconds):
+    if not _login_qbittorrent(session, base, username, password, timeout_seconds, api_key=api_key):
         raise DownloadClientError("qBittorrent login failed.")
 
     def fetch_with_params(extra_params=None):
@@ -2619,10 +2623,10 @@ def _is_deluge_managed_label(label):
     return False
 
 
-def _remove_qbittorrent(url, username, password, torrent_hash, timeout_seconds, delete_files=False):
+def _remove_qbittorrent(url, username, password, torrent_hash, timeout_seconds, delete_files=False, api_key=None):
     base = url.rstrip("/")
     session = _new_client_session()
-    if not _login_qbittorrent(session, base, username, password, timeout_seconds):
+    if not _login_qbittorrent(session, base, username, password, timeout_seconds, api_key=api_key):
         return False, "qBittorrent login failed."
     resp = session.post(
         f"{base}/api/v2/torrents/delete",

@@ -307,7 +307,7 @@ def _normalize_download_client_config(raw_client, defaults, allow_credentials=Tr
         normalized['password'] = str(merged.get('password') or '')
     if allow_download_path:
         normalized['download_path'] = str(merged.get('download_path') or '').strip()
-    if allow_api_key:
+    if allow_api_key or normalized['type'] == 'qbittorrent':
         normalized['api_key'] = str(merged.get('api_key') or '').strip()
     return normalized
 
