@@ -1715,7 +1715,12 @@ def _get_active_template():
     naming_templates = _normalize_naming_templates(library.get('naming_templates'))
     active = naming_templates.get('active')
     templates = naming_templates.get('templates') or {}
-    return templates.get(active) or next(iter(templates.values()))
+    template = templates.get(active) or next(iter(templates.values()))
+    if library.get('apply_download_replacements') is True:
+        # Keep the rules with this run's template without changing saved presets.
+        rules = (app_settings.get('downloads') or {}).get('search_char_replacements')
+        return {**template, 'name_replacements': rules}
+    return template
 
 def _render_template(template, values):
     class _SafeFormatDict(dict):
@@ -1730,6 +1735,12 @@ def _build_destination(library_path, file_entry, app, title_name, dlc_name, acti
     if active_template is None:
         active_template = _get_active_template()
     title_id = app.title.title_id if app.title else None
+    rules = active_template.get('name_replacements')
+    if rules:
+        if title_name and title_name != (title_id or app.app_id):
+            title_name = apply_character_replacements(title_name, rules).strip()
+        if dlc_name and dlc_name != app.app_id:
+            dlc_name = apply_character_replacements(dlc_name, rules).strip()
     safe_title = _sanitize_component(title_name or title_id or app.app_id)
     safe_title_id = _sanitize_component(title_id or app.app_id)
     version = app.app_version or '0'

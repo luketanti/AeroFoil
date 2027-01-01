@@ -1,4 +1,28 @@
 {% extends "base.html" %}
+{% macro replacement_editor() %}
+<fieldset class="replacement-editor border rounded p-3 mb-3" disabled>
+    <legend class="float-none w-auto fs-6 fw-semibold px-1 mb-0">Search character replacements</legend>
+    <p class="form-text mt-0">Shared by Downloads and Organization Naming. Rules run from top to bottom. Leave the replacement empty to remove text.</p>
+    <div class="d-flex gap-2 small fw-semibold mb-1" aria-hidden="true">
+        <span class="col">Find</span><span class="col">Replace with</span><span style="width: 2rem"></span>
+    </div>
+    <div class="replacement-rows"></div>
+    <div class="d-flex gap-2 flex-wrap">
+        <button type="button" class="btn btn-sm btn-outline-secondary rule-add"><i class="bi bi-plus-lg"></i> Add rule</button>
+        <button type="button" class="btn btn-sm btn-link rule-defaults">Restore defaults</button>
+    </div>
+    <div class="row g-2 align-items-center mt-1">
+        <label class="col-md-6 small">Try a title
+            <input class="form-control form-control-sm rule-example" value="Examplé™ Title®" autocomplete="off">
+        </label>
+        <div class="col-md-6 small">Preview<output class="d-block fw-semibold text-break rule-preview" style="white-space: pre-wrap"></output></div>
+    </div>
+    <div class="d-flex gap-2 flex-wrap align-items-center mt-3">
+        <button type="button" class="btn btn-sm btn-primary rule-save" disabled>Save rules</button>
+        <span class="small rule-status" role="status"></span>
+    </div>
+</fieldset>
+{% endmacro %}
 {% block content %}
 {% include 'nav.html' %}
 
@@ -513,6 +537,18 @@
                             <h5 class="card-title">Organization Naming</h5>
                             <div class="text-muted small">Choose how identified content is organized into folders and filenames.</div>
                         </div>
+
+                        <div class="form-check form-switch mb-3">
+                            <input class="form-check-input" type="checkbox" id="libraryApplyDownloadReplacementsCheck"
+                                   aria-describedby="libraryReplacementsHint" onchange="submitLibrarySettings()">
+                            <label class="form-check-label" for="libraryApplyDownloadReplacementsCheck">Apply download character replacement rules to library names</label>
+                            <div class="form-text" id="libraryReplacementsHint">
+                                Apply the shared rules below to <code>{title}</code> and <code>{dlc_name}</code> in all folder and filename templates.
+                                The next organization or maintenance run may rename existing files. Preview changes with Dry run in Content &gt; Manage.
+                            </div>
+                        </div>
+
+                        {{ replacement_editor() }}
 
                         <div class="border rounded p-3 mb-3">
                             <div class="fw-semibold mb-2">Template selection</div>
@@ -1226,9 +1262,7 @@
                         </div>
                         <div class="row g-3 mt-1">
                             <div class="col-12">
-                                <label for="downloadsSearchCharReplacementsInput" class="form-label">Search character replacements</label>
-                                <textarea class="form-control" id="downloadsSearchCharReplacementsInput" rows="4" placeholder="™=&gt;&#10;®=&gt;&#10;’=&gt;'"></textarea>
-                                <div class="form-text">One rule per line in the form <code>from=&gt;to</code>. Leave <code>to</code> empty to remove the character.</div>
+                                {{ replacement_editor() }}
                             </div>
                         </div>
                     </div>
@@ -2973,45 +3007,113 @@
             .join('\n');
     }
 
-    function parseSearchCharReplacements(value) {
-        if (!value) {
-            return [];
-        }
-        const rules = [];
+    const replacementDefaults = {{ replacement_defaults | default([]) | tojson }};
+    const replacementEditors = $('.replacement-editor');
+    let replacementRules = [];
+    let savedRules = null;
+
+    function replacementError(rules) {
         const seen = new Set();
-        value.split('\n').forEach(line => {
-            const raw = (line || '').trim();
-            if (!raw) {
-                return;
-            }
-            let fromText = raw;
-            let toText = '';
-            if (raw.includes('=>')) {
-                const parts = raw.split('=>');
-                fromText = (parts.shift() || '').trim();
-                toText = parts.join('=>').trim();
-            } else if (raw.includes('=')) {
-                const parts = raw.split('=');
-                fromText = (parts.shift() || '').trim();
-                toText = parts.join('=').trim();
-            }
-            if (!fromText || seen.has(fromText)) {
-                return;
-            }
-            rules.push({ from: fromText, to: toText });
-            seen.add(fromText);
-        });
-        return rules;
+        for (const [index, rule] of rules.entries()) {
+            if (!rule.from) return 'Enter text to find in row ' + (index + 1) + ' or remove the row.';
+            if (seen.has(rule.from)) return 'Duplicate Find text in row ' + (index + 1) + '.';
+            seen.add(rule.from);
+        }
+        return '';
     }
 
-    function formatSearchCharReplacements(rules) {
-        if (!Array.isArray(rules) || !rules.length) {
-            return '';
+    function previewReplacements(text, rules) {
+        for (const rule of rules) {
+            if (rule.from) text = text.split(rule.from).join(rule.to);
         }
-        return rules
-            .map(rule => `${rule?.from || ''}=>${rule?.to || ''}`)
-            .filter(line => !line.startsWith('=>'))
-            .join('\n');
+        return text;
+    }
+
+    function refreshReplacements(message = '', failed = false) {
+        const error = replacementError(replacementRules);
+        const changed = JSON.stringify(replacementRules) !== savedRules;
+        replacementEditors.find('.rule-save').prop('disabled', !!error || !changed);
+        replacementEditors.find('.rule-status').toggleClass('text-danger', !!error || failed)
+            .text(error || message || (changed ? 'Unsaved changes' : ''));
+        replacementEditors.each(function () {
+            const example = $(this).find('.rule-example').val();
+            $(this).find('.rule-preview').text(error ? '—' : previewReplacements(example, replacementRules) || '(empty)');
+        });
+    }
+
+    function renderReplacements() {
+        const containers = replacementEditors.find('.replacement-rows').empty();
+        replacementRules.forEach((rule, index) => {
+            const row = $('<div class="d-flex gap-2 mb-2"></div>');
+            for (const key of ['from', 'to']) {
+                const label = key === 'from' ? 'Find' : 'Replace with';
+                $('<input type="text" class="form-control form-control-sm col" autocomplete="off">')
+                    .attr({'aria-label': label + ', row ' + (index + 1), placeholder: key === 'from' ? 'Text' : 'Remove'})
+                    .val(rule[key]).on('input', function () {
+                        rule[key] = this.value;
+                        const source = this;
+                        containers.each(function () {
+                            $(this).children().eq(index).find('input').eq(key === 'from' ? 0 : 1).not(source).val(rule[key]);
+                        });
+                        refreshReplacements();
+                    }).appendTo(row);
+            }
+            $('<button type="button" class="btn btn-sm btn-outline-danger flex-shrink-0" style="width: 2rem"><i class="bi bi-trash"></i></button>')
+                .attr('aria-label', 'Remove rule ' + (index + 1)).on('click', () => {
+                    replacementRules.splice(index, 1);
+                    renderReplacements();
+                }).appendTo(row);
+            containers.append(row);
+        });
+        refreshReplacements();
+    }
+
+    replacementEditors.find('.rule-add').on('click', function () {
+        replacementRules.push({from: '', to: ''});
+        renderReplacements();
+        $(this).closest('fieldset').find('.replacement-rows').children().last().find('input').first().trigger('focus');
+    });
+    replacementEditors.find('.rule-defaults').on('click', () => {
+        replacementRules = replacementDefaults.map(rule => ({...rule}));
+        renderReplacements();
+    });
+    replacementEditors.find('.rule-example').on('input', () => refreshReplacements());
+    replacementEditors.find('.rule-save').on('click', () => saveDownloadPayload({}));
+
+    function saveDownloadPayload(payload) {
+        if (savedRules === null) return;
+        const error = replacementError(replacementRules);
+        if (error) {
+            alert(error);
+            return;
+        }
+        const snapshot = JSON.stringify(replacementRules);
+        const changed = snapshot !== savedRules;
+        if (changed) payload.search_char_replacements = replacementRules;
+        replacementEditors.prop('disabled', true);
+        $('#submitDownloadSettingsBtn').prop('disabled', true);
+        if (changed) refreshReplacements('Saving…');
+        $.ajax({
+            url: '/api/settings/downloads',
+            type: 'POST',
+            data: JSON.stringify(payload),
+            contentType: 'application/json',
+            success(result) {
+                if (result?.success) {
+                    savedRules = snapshot;
+                    refreshReplacements(changed ? 'Rules saved' : '');
+                } else {
+                    refreshReplacements('Could not save settings. Try again.', true);
+                }
+            },
+            error() {
+                refreshReplacements('Could not save settings. Try again.', true);
+            },
+            complete() {
+                replacementEditors.prop('disabled', false);
+                $('#submitDownloadSettingsBtn').prop('disabled', false);
+            }
+        });
     }
 
     function parseIndexerIds(value) {
@@ -3204,7 +3306,6 @@
     }
 
     function submitDownloadSettings() {
-        $('#submitDownloadSettingsBtn').prop('disabled', true);
         const categoriesParsed = parseProwlarrCategories(getInputVal("prowlarrCategoriesInput"));
         let prowlarrTimeout = parseInt(getInputVal("prowlarrTimeoutInput"), 10);
         if (isNaN(prowlarrTimeout)) {
@@ -3220,10 +3321,9 @@
         setInputVal("prowlarrSearchLimitInput", prowlarrSearchLimit);
         if (categoriesParsed.invalid.length) {
             alert('Prowlarr categories must be numeric IDs only. Invalid values: ' + categoriesParsed.invalid.join(', '));
-            $('#submitDownloadSettingsBtn').prop('disabled', false);
             return;
         }
-        data = {
+        const data = {
             enabled: getCheckboxStatus("downloadsEnabledCheck"),
             interval_minutes: parseInt(getInputVal("downloadsIntervalInput"), 10),
             category: getInputVal("downloadsCategoryInput"),
@@ -3232,7 +3332,6 @@
             blacklist_terms: splitTerms(getInputVal("downloadsBlacklistTermsInput")),
             search_prefix: getInputVal("downloadsSearchPrefixInput"),
             search_suffix: getInputVal("downloadsSearchSuffixInput"),
-            search_char_replacements: parseSearchCharReplacements(getInputVal("downloadsSearchCharReplacementsInput")),
             prowlarr: {
                 url: getInputVal("prowlarrUrlInput"),
                 api_key: getInputVal("prowlarrApiKeyInput"),
@@ -3262,20 +3361,7 @@
             }
         };
 
-        $.ajax({
-            url: "/api/settings/downloads",
-            type: 'POST',
-            data: JSON.stringify(data),
-            contentType: "application/json",
-            success: function (result) {
-                if (!result['success']) {
-                    console.log('Not Success!');
-                }
-            },
-            complete: function () {
-                $('#submitDownloadSettingsBtn').prop('disabled', false);
-            }
-        });
+        saveDownloadPayload(data);
     }
 
     function submitLibrarySettings() {
@@ -3290,6 +3376,7 @@
             auto_maintenance: getCheckboxStatus("libraryAutoMaintenanceCheck"),
             maintenance_interval_minutes: intervalVal,
             maintenance_delete_updates: getCheckboxStatus("libraryMaintenanceDeleteUpdatesCheck"),
+            apply_download_replacements: getCheckboxStatus("libraryApplyDownloadReplacementsCheck"),
             naming_templates: libraryNamingTemplatesState,
         };
         $.ajax({
@@ -3621,6 +3708,7 @@
             $("#libraryAutoMaintenanceCheck").prop("checked", !!librarySettings['auto_maintenance']);
             setInputVal("libraryMaintenanceIntervalInput", librarySettings['maintenance_interval_minutes'] || 720);
             $("#libraryMaintenanceDeleteUpdatesCheck").prop("checked", librarySettings['maintenance_delete_updates'] !== false);
+            $("#libraryApplyDownloadReplacementsCheck").prop("checked", librarySettings['apply_download_replacements'] === true);
             setLibraryConversionStagingStatus(librarySettings);
             libraryNamingTemplatesState = normalizeLibraryNamingTemplates(librarySettings['naming_templates']);
             renderLibraryNamingTemplateSelect();
@@ -3686,10 +3774,11 @@
             setInputVal("downloadsBlacklistTermsInput", (downloadsSettings['blacklist_terms'] || []).join(', '));
             setInputVal("downloadsSearchPrefixInput", downloadsSettings['search_prefix'] || '');
             setInputVal("downloadsSearchSuffixInput", downloadsSettings['search_suffix'] || '');
-            setInputVal(
-                "downloadsSearchCharReplacementsInput",
-                formatSearchCharReplacements(downloadsSettings['search_char_replacements'] || [])
-            );
+            const rules = downloadsSettings['search_char_replacements'];
+            replacementRules = Array.isArray(rules) ? rules.map(rule => ({from: rule?.from || '', to: rule?.to || ''})) : [];
+            savedRules = JSON.stringify(replacementRules);
+            renderReplacements();
+            replacementEditors.prop('disabled', false);
             $("#downloadsEnabledCheck").prop("checked", !!downloadsSettings['enabled']);
             setInputVal("downloadsCategoryInput", downloadsSettings['category'] || downloadsSettings['torrent_client']?.['category'] || downloadsSettings['usenet_client']?.['category'] || 'aerofoil');
 

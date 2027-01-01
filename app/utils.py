@@ -130,6 +130,17 @@ def debounce(wait):
         return debounced
     return decorator
 
+def apply_character_replacements(value, rules):
+    text = str(value or '')
+    for rule in rules or []:
+        if not isinstance(rule, dict):
+            continue
+        source = str(rule.get('from') or '')
+        if source:
+            text = text.replace(source, str(rule.get('to') or ''))
+    return text
+
+
 def strip_search_trademarks(value):
     # Remove marks before Unicode normalization expands them into TM or SM.
     return re.sub(r'[\u2122\u2120\u00ae]', '', str(value or ''))

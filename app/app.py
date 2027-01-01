@@ -4365,6 +4365,7 @@ def settings_page():
     return render_template(
         'settings.html',
         title='Settings',
+        replacement_defaults=DEFAULT_SETTINGS['downloads']['search_char_replacements'],
         languages_from_titledb=languages,
         admin_account_created=admin_account_created(),
         valid_keys=app_settings['titles']['valid_keys'],
@@ -4719,21 +4720,8 @@ def admin_deny_request_api():
         return api_error(str(e), 500)
 
 
-def _apply_download_search_char_replacements(text, downloads_settings):
-    out = str(text or '')
-    for rule in (downloads_settings or {}).get('search_char_replacements') or []:
-        if not isinstance(rule, dict):
-            continue
-        from_text = str(rule.get('from') or '')
-        to_text = str(rule.get('to') or '')
-        if not from_text:
-            continue
-        out = out.replace(from_text, to_text)
-    return out
-
-
 def _normalize_download_search_query(text, downloads_settings=None):
-    normalized = _apply_download_search_char_replacements(text, downloads_settings)
+    normalized = apply_character_replacements(text, (downloads_settings or {}).get('search_char_replacements'))
     try:
         normalized = unicodedata.normalize('NFKD', normalized)
         normalized = normalized.encode('ascii', 'ignore').decode('ascii')

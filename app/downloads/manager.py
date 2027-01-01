@@ -31,7 +31,7 @@ from app.downloads.update_selection import NZB_UPDATE_SELECTION_ERROR, TORRENT_U
 from app.downloads.versioning import extract_internal_update_version
 from app.library import _ensure_unique_path, _sanitize_component, enqueue_cleanup_roots, enqueue_organize_paths
 from app.settings import load_settings
-from app.utils import get_supported_content_extension, is_supported_content_path, is_wrapped_content_path
+from app.utils import apply_character_replacements, get_supported_content_extension, is_supported_content_path, is_wrapped_content_path
 logger = logging.getLogger("downloads.manager")
 
 _state_lock = threading.Lock()
@@ -1313,22 +1313,10 @@ def _build_queries(update):
     title_name = update.get("title_name") or update["title_id"]
     downloads = load_settings().get("downloads", {})
 
-    def _apply_char_replacements(text):
-        out = str(text or "")
-        for rule in downloads.get("search_char_replacements") or []:
-            if not isinstance(rule, dict):
-                continue
-            from_text = str(rule.get("from") or "")
-            to_text = str(rule.get("to") or "")
-            if not from_text:
-                continue
-            out = out.replace(from_text, to_text)
-        return out
-
     def _normalize_query(text):
         if not text:
             return ""
-        text = _apply_char_replacements(text)
+        text = apply_character_replacements(text, downloads.get("search_char_replacements"))
         try:
             normalized = unicodedata.normalize("NFKD", text)
             normalized = normalized.encode("ascii", "ignore").decode("ascii")
