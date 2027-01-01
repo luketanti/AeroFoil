@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app.addons import Addons
+from app.utils import strip_search_trademarks
 
 from flask import Flask, jsonify, request
 from sqlalchemy import and_, case, func, or_
@@ -46,7 +47,7 @@ class TitlesSortCacheTests(unittest.TestCase):
             APP_TYPE_BASE=APP_TYPE_BASE, APP_TYPE_DLC=APP_TYPE_DLC, APP_TYPE_UPD=APP_TYPE_UPD,
             func=func, and_=and_, or_=or_, case=case, request=request, jsonify=jsonify,
             time=SimpleNamespace(time=self.clock), unicodedata=__import__('unicodedata'),
-            re=__import__('re'),
+            re=__import__('re'), strip_search_trademarks=strip_search_trademarks,
             titles=SimpleNamespace(titledb_session=lambda: nullcontext(True),
                                    get_game_info=self.info, get_all_existing_versions=lambda tid: []),
             TITLES_TOTAL_CACHE_TTL_S=300, TITLES_TOTAL_CACHE_MAX_ENTRIES=256,
@@ -124,6 +125,20 @@ class TitlesSortCacheTests(unittest.TestCase):
             self.assertEqual(self.get(args)["total"], 0)
             self.assertEqual(self.get(args)["total"], 1)
         self.assertEqual(self.get()["total"], 4)
+
+    def test_library_search_ignores_trademarks_in_titles_and_queries(self):
+        name = 'Ex\u00e1mple\u2122 Quest'
+        self.names[self.ids[0]] = name
+        for query in ('ExampleQuest', 'Example Quest', 'Example\u2120Quest', 'Example\u00aeQuest'):
+            with self.subTest(query=query):
+                result = self.get('search=' + query)
+                self.assertEqual([game['name'] for game in result['games']], [name])
+
+    def test_library_search_preserves_non_latin_letters(self):
+        name = '\u4f8b\u2122\u984c'
+        self.names[self.ids[0]] = name
+        result = self.get('search=\u4f8b\u984c')
+        self.assertEqual([game['name'] for game in result['games']], [name])
 
     def test_search_has_separate_cached_order(self):
         self.get()

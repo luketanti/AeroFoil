@@ -1091,7 +1091,7 @@ def _split_genres_value(raw):
     return out
 
 def _normalize_library_search_text(text):
-    value = str(text or '')
+    value = strip_search_trademarks(text)
     try:
         # Keep Unicode letters (e.g. CJK), but normalize width/compat forms.
         value = unicodedata.normalize('NFKC', value)

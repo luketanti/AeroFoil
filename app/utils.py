@@ -130,6 +130,11 @@ def debounce(wait):
         return debounced
     return decorator
 
+def strip_search_trademarks(value):
+    # Remove marks before Unicode normalization expands them into TM or SM.
+    return re.sub(r'[\u2122\u2120\u00ae]', '', str(value or ''))
+
+
 def allowed_file(filename):
     return '.' in filename and \
            filename.rsplit('.', 1)[1].lower() in ['keys', 'txt']
