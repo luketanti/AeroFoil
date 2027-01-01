@@ -6,6 +6,7 @@ import re
 import time
 import xmlrpc.client
 import hmac
+from contextlib import contextmanager
 from urllib.parse import urlencode, urlparse
 
 import requests
@@ -575,7 +576,7 @@ def _list_utorrent_with_state(url, username, password, category, download_path, 
         if not item:
             continue
         label = str(item.get("category") or "").strip()
-        if not _is_deluge_managed_label(label):
+        if not _is_colon_managed_label(label):
             continue
         if expected_label and label != expected_label:
             continue
@@ -1056,7 +1057,7 @@ def _list_flood(url, username, password, category, download_path, timeout_second
         tags = [str(v) for v in ((raw or {}).get("tags") or [])]
         if expected_tag and expected_tag not in tags:
             continue
-        if not expected_tag and not any(_is_deluge_managed_label(t) for t in tags):
+        if not expected_tag and not any(_is_colon_managed_label(t) for t in tags):
             continue
         item = _parse_flood_item(torrent_hash, raw, download_path=download_path)
         is_completed = item.get("status") == "completed" or item.get("progress", 0) >= 100.0
@@ -1201,7 +1202,7 @@ def _list_hadouken(url, username, password, category, download_path, timeout_sec
         label = str(item.get("category") or "").strip()
         if category and label != _build_rtorrent_managed_label(category):
             continue
-        if not category and label and not _is_deluge_managed_label(label):
+        if not category and label and not _is_colon_managed_label(label):
             continue
         is_completed = item.get("progress", 0) >= 100.0 or item.get("status") == "completed"
         if include_completed and not is_completed:
@@ -1634,11 +1635,8 @@ def _test_transmission(url, username=None, password=None, timeout_seconds=10):
     return True, "Transmission OK."
 
 
-def _deluge_json_rpc(url, password, method, params=None, timeout_seconds=10):
+def _deluge_json_rpc(session, url, method, params, timeout_seconds):
     base = url.rstrip("/")
-    session = _new_client_session()
-    if password is None:
-        password = ""
     payload = {
         "method": method,
         "params": params or [],
@@ -1653,21 +1651,40 @@ def _deluge_json_rpc(url, password, method, params=None, timeout_seconds=10):
     return True, data.get("result")
 
 
-def _deluge_login(url, password, timeout_seconds=10):
-    ok, result = _deluge_json_rpc(url, password, "auth.login", [password], timeout_seconds=timeout_seconds)
-    if not ok:
-        return False, result
-    return bool(result), result
+def _deluge_login(session, url, password, timeout_seconds):
+    return _deluge_json_rpc(session, url, "auth.login", [password or ""], timeout_seconds)
+
+
+@contextmanager
+def _deluge_session(url, password, timeout_seconds):
+    # Keep the Web UI cookie local to one operation, including any file polling.
+    with _new_client_session() as session:
+        ok, logged_in = _deluge_login(session, url, password, timeout_seconds)
+        if not ok or not logged_in:
+            yield None
+            return
+
+        def rpc(method, params=None):
+            ok, result = _deluge_json_rpc(session, url, method, params, timeout_seconds)
+            error = result.get("error") if not ok and isinstance(result, dict) else None
+            if isinstance(error, dict) and error.get("code") == 1:
+                # Replay only an explicit authentication rejection, never a transport failure.
+                authenticated, logged_in = _deluge_login(session, url, password, timeout_seconds)
+                if authenticated and logged_in:
+                    return _deluge_json_rpc(session, url, method, params, timeout_seconds)
+            return ok, result
+
+        yield rpc
 
 
 def _test_deluge(url, password=None, timeout_seconds=10):
-    ok, result = _deluge_login(url, password, timeout_seconds=timeout_seconds)
-    if not ok or not result:
-        return False, "Deluge login failed."
-    ok, result = _deluge_json_rpc(url, password, "daemon.info", [], timeout_seconds=timeout_seconds)
+    with _deluge_session(url, password, timeout_seconds) as rpc:
+        if rpc is None:
+            return False, "Deluge login failed."
+        ok, result = rpc("daemon.get_version")
     if not ok:
         return False, "Deluge returned an error."
-    version = None
+    version = result if isinstance(result, str) else None
     if isinstance(result, dict):
         version = result.get("daemon_version") or result.get("version")
     return True, f"Deluge OK{f' (v{version})' if version else ''}."
@@ -1689,10 +1706,17 @@ def _test_rtorrent(url, username=None, password=None, timeout_seconds=10):
 
 
 def _add_deluge(url, password, download_url, torrent_content, category, download_path, timeout_seconds, update_only, dlc_only=False, exclude_russian=False, expected_update_number=None, expected_version=None):
-    ok, logged_in = _deluge_login(url, password, timeout_seconds=timeout_seconds)
-    if not ok or not logged_in:
-        return False, "Deluge login failed.", None
+    with _deluge_session(url, password, timeout_seconds) as rpc:
+        if rpc is None:
+            return False, "Deluge login failed.", None
+        return _add_deluge_torrent(
+            rpc, download_url, torrent_content, category, download_path,
+            update_only, dlc_only, exclude_russian, expected_update_number, expected_version,
+        )
 
+
+def _add_deluge_torrent(rpc, download_url, torrent_content, category, download_path,
+                        update_only, dlc_only, exclude_russian, expected_update_number, expected_version):
     options = {}
     if update_only or dlc_only:
         options["add_paused"] = True
@@ -1700,44 +1724,35 @@ def _add_deluge(url, password, download_url, torrent_content, category, download
         options["download_location"] = download_path
 
     managed_label = _build_deluge_managed_label(category)
-    ok, result = _deluge_json_rpc(url, password, "label.add", [managed_label], timeout_seconds=timeout_seconds)
-    if not ok:
-        err = result.get("error") if isinstance(result, dict) else None
-        if not err or "already" not in str(err).lower():
+    ok, labels = rpc("label.get_labels")
+    if not ok or not isinstance(labels, list):
+        return False, "Deluge label error. Check that the Label plugin is enabled.", None
+    if managed_label not in labels:
+        ok, result = rpc("label.add", [managed_label])
+        if not ok and "already" not in str(result).lower():
             return False, "Deluge label error.", None
-    options["label"] = managed_label
 
     if torrent_content:
         metainfo = get_metainfo_base64(torrent_content)
         filename = f"aerofoil_{int(time.time())}.torrent"
-        ok, result = _deluge_json_rpc(
-            url,
-            password,
-            "core.add_torrent_file",
-            [filename, metainfo, options],
-            timeout_seconds=timeout_seconds
-        )
+        ok, result = rpc("core.add_torrent_file", [filename, metainfo, options])
     else:
-        ok, result = _deluge_json_rpc(
-            url,
-            password,
-            "core.add_torrent_url",
-            [download_url, options],
-            timeout_seconds=timeout_seconds
-        )
+        method = "core.add_torrent_magnet" if download_url.lower().startswith("magnet:") else "core.add_torrent_url"
+        ok, result = rpc(method, [download_url, options])
     if not ok:
         return False, "Deluge returned an error.", None
-    torrent_hash = None
-    if isinstance(result, str):
-        torrent_hash = result
-    elif isinstance(result, dict):
-        torrent_hash = result.get("id")
-    if not torrent_hash:
-        torrent_hash = _extract_magnet_hash(download_url) if download_url else None
+    torrent_hash = result.get("id") if isinstance(result, dict) else result
+    if not isinstance(torrent_hash, str) or not torrent_hash:
+        return False, "Deluge did not return a torrent ID.", None
 
-    if (update_only or dlc_only) and torrent_hash:
+    # The Label plugin assigns labels separately from the core add options.
+    ok, result = rpc("label.set_torrent", [torrent_hash, managed_label])
+    if not ok:
+        return False, "Deluge added the torrent but could not assign its label.", torrent_hash
+
+    if update_only or dlc_only:
         file_names = poll_update_file_names(
-            lambda: _fetch_deluge_file_names(url, password, torrent_hash, timeout_seconds),
+            lambda: _fetch_deluge_file_names(rpc, torrent_hash),
             sleep_fn=time.sleep,
         )
         if update_only:
@@ -1755,26 +1770,18 @@ def _add_deluge(url, password, download_url, torrent_content, category, download
             )
             no_match_error = TORRENT_DLC_SELECTION_ERROR
         if not keep_indices:
-            _remove_deluge(url, password, torrent_hash, timeout_seconds)
+            rpc("core.remove_torrent", [torrent_hash, False])
             return False, no_match_error, None
         priorities = [0] * len(file_names or [])
         for idx in keep_indices:
             if idx < len(priorities):
                 priorities[idx] = 1
-        _deluge_json_rpc(
-            url,
-            password,
-            "core.set_torrent_file_priorities",
-            [torrent_hash, priorities],
-            timeout_seconds=timeout_seconds
-        )
-        _deluge_json_rpc(
-            url,
-            password,
-            "core.resume_torrent",
-            [[torrent_hash]],
-            timeout_seconds=timeout_seconds
-        )
+        ok, _ = rpc("core.set_torrent_file_priorities", [torrent_hash, priorities])
+        if not ok:
+            return False, "Deluge could not set file priorities.", torrent_hash
+        ok, _ = rpc("core.resume_torrent", [[torrent_hash]])
+        if not ok:
+            return False, "Deluge could not resume the torrent.", torrent_hash
     return True, "Deluge accepted torrent.", torrent_hash
 
 
@@ -2253,22 +2260,15 @@ def _list_active_transmission(url, username, password, category, download_path, 
 
 
 def _list_active_deluge(url, password, category, download_path, timeout_seconds):
-    ok, logged_in = _deluge_login(url, password, timeout_seconds=timeout_seconds)
-    if not ok or not logged_in:
-        raise DownloadClientError("Deluge login failed.")
-
     fields = [
         "hash", "name", "save_path", "download_location", "state", "label", "progress",
         "download_payload_rate", "upload_payload_rate", "num_peers", "num_seeds", "eta",
         "total_size", "total_done"
     ]
-    ok, result = _deluge_json_rpc(
-        url,
-        password,
-        "core.get_torrents_status",
-        [{}, fields],
-        timeout_seconds=timeout_seconds
-    )
+    with _deluge_session(url, password, timeout_seconds) as rpc:
+        if rpc is None:
+            raise DownloadClientError("Deluge login failed.")
+        ok, result = rpc("core.get_torrents_status", [{}, fields])
     if not ok or not isinstance(result, dict):
         raise DownloadClientError("Deluge did not return its torrent list.")
     active = []
@@ -2276,9 +2276,7 @@ def _list_active_deluge(url, password, category, download_path, timeout_seconds)
         if not isinstance(data, dict):
             continue
         label = data.get("label")
-        if not _is_deluge_managed_label(label):
-            continue
-        if category and _build_deluge_managed_label(category) != label:
+        if not _is_deluge_managed_label(label, category):
             continue
         path = data.get("download_location") or data.get("save_path")
         name = data.get("name")
@@ -2335,7 +2333,7 @@ def _list_rtorrent_with_state(url, username, password, category, download_path, 
             password=password,
             session=session,
         )
-        if not ok_label or not _is_deluge_managed_label(label):
+        if not ok_label or not _is_colon_managed_label(label):
             continue
         if expected_label and str(label or "").strip().lower() != expected_label.lower():
             # Keep managed torrents even if the current category config changed after add.
@@ -2562,19 +2560,12 @@ def _list_completed_transmission(url, username, password, category, download_pat
 
 
 def _list_completed_deluge(url, password, category, download_path, timeout_seconds):
-    ok, logged_in = _deluge_login(url, password, timeout_seconds=timeout_seconds)
-    if not ok or not logged_in:
-        raise DownloadClientError("Deluge login failed.")
-
     state_filter = {"state": "Seeding"}
     fields = ["hash", "name", "save_path", "download_location", "state", "label"]
-    ok, result = _deluge_json_rpc(
-        url,
-        password,
-        "core.get_torrents_status",
-        [state_filter, fields],
-        timeout_seconds=timeout_seconds
-    )
+    with _deluge_session(url, password, timeout_seconds) as rpc:
+        if rpc is None:
+            raise DownloadClientError("Deluge login failed.")
+        ok, result = rpc("core.get_torrents_status", [state_filter, fields])
     if not ok or not isinstance(result, dict):
         raise DownloadClientError("Deluge did not return its torrent list.")
     completed = []
@@ -2582,9 +2573,7 @@ def _list_completed_deluge(url, password, category, download_path, timeout_secon
         if not isinstance(data, dict):
             continue
         label = data.get("label")
-        if not _is_deluge_managed_label(label):
-            continue
-        if category and _build_deluge_managed_label(category) != label:
+        if not _is_deluge_managed_label(label, category):
             continue
         path = data.get("download_location") or data.get("save_path")
         name = data.get("name")
@@ -2606,12 +2595,26 @@ def _list_completed_rtorrent(url, username, password, category, download_path, t
 
 
 def _build_deluge_managed_label(category):
-    if category:
-        return f"{AEROFOIL_MANAGED_TAG}:{category}"
-    return AEROFOIL_MANAGED_TAG
+    suffix = re.sub(r"[^a-z0-9_-]+", "_", str(category or "").strip().lower()).strip("_-")
+    if not suffix or suffix in MANAGED_TAGS:
+        return AEROFOIL_MANAGED_TAG
+    return f"{AEROFOIL_MANAGED_TAG}_{suffix}"
 
 
-def _is_deluge_managed_label(label):
+def _is_deluge_managed_label(label, category=None):
+    label = str(label or "").strip()
+    expected = _build_deluge_managed_label(category)
+    for tag in MANAGED_TAGS:
+        if label == tag:
+            return not category or expected == AEROFOIL_MANAGED_TAG
+        if label.startswith(f"{tag}_"):
+            return not category or AEROFOIL_MANAGED_TAG + label[len(tag):] == expected
+        if label.startswith(f"{tag}:"):
+            return not category or _build_deluge_managed_label(label[len(tag) + 1:]) == expected
+    return False
+
+
+def _is_colon_managed_label(label):
     if not label:
         return False
     label = str(label).strip()
@@ -2664,17 +2667,10 @@ def _remove_transmission(url, username, password, torrent_hash, timeout_seconds,
 
 
 def _remove_deluge(url, password, torrent_hash, timeout_seconds, delete_files=False):
-    ok, logged_in = _deluge_login(url, password, timeout_seconds=timeout_seconds)
-    if not ok or not logged_in:
-        return False, "Deluge login failed."
-
-    ok, result = _deluge_json_rpc(
-        url,
-        password,
-        "core.remove_torrent",
-        [torrent_hash, bool(delete_files)],
-        timeout_seconds=timeout_seconds
-    )
+    with _deluge_session(url, password, timeout_seconds) as rpc:
+        if rpc is None:
+            return False, "Deluge login failed."
+        ok, result = rpc("core.remove_torrent", [torrent_hash, bool(delete_files)])
     if not ok:
         return False, "Deluge returned an error."
     return True, "Deluge removed torrent."
@@ -3260,14 +3256,8 @@ def _select_qbittorrent_dlc_files(session, base, torrent_hash, timeout_seconds, 
     return True
 
 
-def _fetch_deluge_file_names(url, password, torrent_hash, timeout_seconds):
-    ok, status = _deluge_json_rpc(
-        url,
-        password,
-        "core.get_torrent_status",
-        [torrent_hash, ["files"]],
-        timeout_seconds=timeout_seconds,
-    )
+def _fetch_deluge_file_names(rpc, torrent_hash):
+    ok, status = rpc("core.get_torrent_status", [torrent_hash, ["files"]])
     if not ok or not isinstance(status, dict) or not status.get("files"):
         return []
     files = status.get("files") or []
