@@ -23,6 +23,12 @@ window.libraryImages = (() => {
             observer = new IntersectionObserver(entries => {
                 entries.forEach(entry => {
                     if (!entry.isIntersecting) return;
+                    const rect = entry.boundingClientRect;
+                    if (rect) {
+                        const visible = rect.bottom > 0 && rect.top < window.innerHeight
+                            && rect.right > 0 && rect.left < window.innerWidth;
+                        entry.target.fetchPriority = visible ? 'high' : 'low';
+                    }
                     observer.unobserve(entry.target);
                     load(entry.target);
                 });

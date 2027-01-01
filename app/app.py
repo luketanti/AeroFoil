@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.healthcheck import server_address
 from app.scheduler import init_scheduler
 from functools import wraps
+from types import MappingProxyType
 from app.file_watcher import Watcher, library_contains
 import threading
 import logging
@@ -375,6 +376,9 @@ def init():
         try:
             current_settings = load_settings()
             titledb.update_titledb(current_settings)
+            _invalidate_library_browse_caches()
+            with library_rebuild_lock:
+                library_rebuild_status['updated_at'] = time.time()
             logger.info("TitleDB update job completed.")
         except Exception as e:
             logger.error(f"Error during TitleDB update job: {e}")
@@ -547,19 +551,14 @@ _SHOP_ROOT_ENCRYPTED_CACHE_LIMIT = 8
 _SHOP_SECTIONS_ENCRYPTED_CACHE_LIMIT = 8
 _TITLES_METADATA_CACHE_VERSION = 4
 titles_metadata_cache_lock = threading.Lock()
-titles_metadata_cache = {
-    'version': _TITLES_METADATA_CACHE_VERSION,
-    'state_token': None,
-    'genres': [],
-    'title_name_map': {},
-    'genre_title_ids': {},
-    'unrecognized_title_ids': set(),
-    'rating_by_title_id': {},
-}
+titles_metadata_cache = {}
+library_browse_revision = 0
 titles_total_cache_lock = threading.Lock()
 titles_total_cache = {}
 titles_sorted_cache_lock = threading.Lock()
 titles_sorted_cache = {}
+library_cards_lock = threading.Lock()
+library_cards_cache = {}
 library_size_cache_lock = threading.Lock()
 library_size_cache = {
     'state_token': None,
@@ -1144,11 +1143,12 @@ def _build_titles_metadata_cache():
             }
 
         title_ids = [row.title_id for row in db.session.query(Titles.title_id).all() if row.title_id]
+        batch = titles.get_game_info_batch(title_ids)
         for tid in title_ids:
             normalized_tid = str(tid or '').strip().upper()
             if not normalized_tid:
                 continue
-            info = titles.get_game_info(normalized_tid) or {}
+            info = batch.get(tid) or {}
             name = str(info.get('name') or '').strip()
             title_name_map[normalized_tid] = _normalize_library_search_text(name)
             rating_by_title_id[normalized_tid] = _coerce_rating_value(info.get('rating'))
@@ -1169,41 +1169,57 @@ def _build_titles_metadata_cache():
         'rating_by_title_id': rating_by_title_id,
     }
 
-def _get_cached_titles_metadata():
-    state_token = _get_titledb_aware_state_token()
+def _invalidate_library_browse_caches():
+    global library_browse_revision
+    invalidate_library_cache_state_token()
     with titles_metadata_cache_lock:
-        if (
-            titles_metadata_cache.get('state_token') == state_token
-            and int(titles_metadata_cache.get('version') or 0) == _TITLES_METADATA_CACHE_VERSION
-        ):
-            return {
-                'genres': list(titles_metadata_cache.get('genres') or []),
-                'title_name_map': dict(titles_metadata_cache.get('title_name_map') or {}),
-                'genre_title_ids': {
-                    str(k): set(v or set())
-                    for k, v in (titles_metadata_cache.get('genre_title_ids') or {}).items()
-                },
-                'unrecognized_title_ids': set(titles_metadata_cache.get('unrecognized_title_ids') or set()),
-                'rating_by_title_id': dict(titles_metadata_cache.get('rating_by_title_id') or {}),
-            }
+        # In-flight readers may still publish an old snapshot. Its key must stay obsolete.
+        library_browse_revision += 1
+        titles_metadata_cache.clear()
+    with library_cards_lock:
+        library_cards_cache.clear()
+    with titles_sorted_cache_lock:
+        titles_sorted_cache.clear()
+    with titles_total_cache_lock:
+        titles_total_cache.clear()
+
+
+def _get_cached_titles_metadata():
+    state_token = (library_browse_revision, _get_titledb_aware_state_token())
+    with titles_metadata_cache_lock:
+        if (titles_metadata_cache.get('state_token') == state_token
+                and titles_metadata_cache.get('version') == _TITLES_METADATA_CACHE_VERSION):
+            return titles_metadata_cache['metadata']
 
     fresh = _build_titles_metadata_cache()
+    # Freeze once on publication so warm reads never copy the entire catalog.
+    metadata = MappingProxyType({
+        'genres': tuple(fresh['genres']),
+        'title_name_map': MappingProxyType(dict(fresh['title_name_map'])),
+        'genre_title_ids': MappingProxyType({
+            genre: frozenset(ids) for genre, ids in fresh['genre_title_ids'].items()
+        }),
+        'unrecognized_title_ids': frozenset(fresh['unrecognized_title_ids']),
+        'rating_by_title_id': MappingProxyType(dict(fresh['rating_by_title_id'])),
+    })
     with titles_metadata_cache_lock:
-        titles_metadata_cache['version'] = _TITLES_METADATA_CACHE_VERSION
-        titles_metadata_cache['state_token'] = state_token
-        titles_metadata_cache['genres'] = list(fresh.get('genres') or [])
-        titles_metadata_cache['title_name_map'] = dict(fresh.get('title_name_map') or {})
-        titles_metadata_cache['genre_title_ids'] = {
-            str(k): set(v or set())
-            for k, v in (fresh.get('genre_title_ids') or {}).items()
-        }
-        titles_metadata_cache['unrecognized_title_ids'] = set(fresh.get('unrecognized_title_ids') or set())
-        titles_metadata_cache['rating_by_title_id'] = dict(fresh.get('rating_by_title_id') or {})
-    return fresh
+        titles_metadata_cache.update(metadata=metadata, version=_TITLES_METADATA_CACHE_VERSION, state_token=state_token)
+    return metadata
+
 
 def _get_cached_library_genres():
-    metadata = _get_cached_titles_metadata()
-    return list(metadata.get('genres') or [])
+    return list(_get_cached_titles_metadata().get('genres') or [])
+
+
+def _cached_library_cards(state_token):
+    # Publish immutable snapshots. Keep at most one page (10,000 rows) per process.
+    with library_cards_lock:
+        if library_cards_cache.get('state') != state_token:
+            return {}
+        if TITLES_TOTAL_CACHE_TTL_S is not None:
+            if time.time() - library_cards_cache['timestamp'] >= TITLES_TOTAL_CACHE_TTL_S:
+                return {}
+        return library_cards_cache['cards']
 
 
 def _sort_library_rows_by_title_name(rows, title_name_map, descending=False):
@@ -1527,18 +1543,13 @@ def _build_shop_sections_payload(limit, full_catalog=False):
         .all()
     )
 
-    info_cache = {}
-
     with titles.titledb_session() as titledb_loaded:
-        def _get_info(lookup_id):
-            if not titledb_loaded:
-                return {}
-            key = (lookup_id or '').strip().upper()
-            if not key:
-                return {}
-            if key not in info_cache:
-                info_cache[key] = titles.get_game_info(key) or {}
-            return info_cache[key]
+        info_cache = {}
+        if titledb_loaded:
+            lookup_ids = {row.title_id.strip().upper() for row in rows if row.title_id}
+            lookup_ids.update(row.app_id.strip().upper() for row in rows
+                              if row.app_type == APP_TYPE_DLC and row.app_id)
+            info_cache = titles.get_game_info_batch(lookup_ids)
 
         def _build_item(row):
             title_id = (row.title_id or '').strip().upper() or None
@@ -1546,10 +1557,10 @@ def _build_shop_sections_payload(limit, full_catalog=False):
             if not app_id:
                 return None
 
-            base_info = _get_info(title_id) if title_id else {}
+            base_info = info_cache.get(title_id) or {}
             app_info = base_info
             if row.app_type == APP_TYPE_DLC:
-                app_info = _get_info(app_id) or base_info
+                app_info = info_cache.get(app_id) or base_info
 
             if titledb_loaded:
                 name = (app_info or {}).get('name') or app_id
@@ -6871,6 +6882,28 @@ def delete_save_api(title_id, save_id=None):
     }, message='Save backup deleted successfully.')
 
 
+def _library_filter_index(rows, sort_key, metadata):
+    """Expose only the parent-title search fields for rows visible in this response."""
+    names = metadata.get('title_name_map') or {}
+    unknown = metadata.get('unrecognized_title_ids') or set()
+    fields = {row.title_id: [names.get(row.title_id, ''), [], row.title_id in unknown]
+              for row in rows if row.title_id}
+    for genre, ids in (metadata.get('genre_title_ids') or {}).items():
+        for tid in fields.keys() & ids:
+            fields[tid][1].append(genre)
+
+    # Reuse the server's alphabetical order and send positions, not internal app IDs.
+    index = {'titles': fields}
+    # The legacy card payload coerces NULL to false, while SQL IS FALSE excludes NULL.
+    unknown_ownership = [i for i, row in enumerate(rows) if row.owned is None]
+    if unknown_ownership:
+        index['unknown_ownership'] = unknown_ownership
+    if sort_key in ('title_asc', 'title_desc'):
+        index['newest'] = sorted(range(len(rows)), reverse=True,
+                                 key=lambda i: (rows[i].title_db_id, rows[i].app_pk))
+    return index
+
+
 @app.route('/api/titles', methods=['GET'])
 @access_required('shop')
 def get_all_titles_api():
@@ -7187,7 +7220,7 @@ def get_all_titles_api():
         # Title sorts are applied after metadata lookup so ordering follows display names.
         query = query.order_by(Titles.title_id.asc(), Apps.app_id.asc())
 
-    state_token = _get_titledb_aware_state_token()
+    state_token = (library_browse_revision, _get_titledb_aware_state_token())
     count_cache_key = (
         state_token,
         search_normalized,
@@ -7201,36 +7234,34 @@ def get_all_titles_api():
         'unrecognized' if recognized == 'unrecognized' else ('recognized' if recognized == 'recognized' else ''),
         ('cap', cap, bool(block_unrated)) if cap is not None else 'nocap',
     )
-    total = None if addon_filter else _get_cached_titles_total(count_cache_key)
-    if total is None:
-        total = query.order_by(None).count()
-        if not addon_filter:
-            _store_titles_total(count_cache_key, total)
     start = (page - 1) * per_page
 
-    rows = []
-    rows_for_sort = []
-    base_title_fk_ids = set()
-    title_id_by_fk = {}
-    dlc_app_ids = set()
-    all_lookup_ids = set()
+    cache_cards = lite and not addon_filter and not addons.metadata and TITLES_TOTAL_CACHE_TTL_S != 0
+    cached_cards = _cached_library_cards(state_token) if cache_cards else {}
     info_cache = {}
     release_dates_by_title = {}
     if use_name_sort:
-        ordered_pks = None if addon_filter else _get_cached_titles_sorted(count_cache_key)
+        ordered_pks = None if addon_filter or addons.metadata else _get_cached_titles_sorted(count_cache_key)
         if ordered_pks is None:
+            # The sorted rows already contain every field needed for the first page request.
             rows_for_sort = query.order_by(None).all()
+            all_lookup_ids = set()
             all_lookup_ids.update([row.title_id for row in rows_for_sort if row.title_id])
             all_lookup_ids.update([row.app_id for row in rows_for_sort if row.app_type == APP_TYPE_DLC and row.app_id])
 
             with titles.titledb_session() as titledb_loaded:
                 if titledb_loaded:
-                    for lookup_id in all_lookup_ids:
-                        info_cache[lookup_id] = titles.get_game_info(lookup_id) or {}
+                    info_cache.update(titles.get_game_info_batch(all_lookup_ids))
+
+            names_changed = False
 
             def _row_sort_key(row):
+                nonlocal names_changed
                 title_info_local = info_cache.get(row.title_id) or {}
                 app_info_local = title_info_local if row.app_type == APP_TYPE_BASE else (info_cache.get(row.app_id) or title_info_local)
+                previous = cached_cards.get(row)
+                if previous and info_cache and previous['name'] != (app_info_local.get('name') or row.app_id):
+                    names_changed = True
                 display_name = (
                     app_info_local.get('name')
                     or title_info_local.get('name')
@@ -7246,27 +7277,48 @@ def get_all_titles_api():
 
             # always ascending in the cache - title_desc just reverses the cached order below
             rows_for_sort.sort(key=_row_sort_key)
+            if names_changed:
+                # A different filter refreshed names before the old order expired.
+                _invalidate_library_browse_caches()
+                cached_cards = {}
+                state_token = (library_browse_revision, _get_titledb_aware_state_token())
+                count_cache_key = (state_token, *count_cache_key[1:])
             ordered_pks = [row.app_pk for row in rows_for_sort]
-            if not addon_filter:
+            if not addon_filter and not addons.metadata:
                 _store_titles_sorted(count_cache_key, ordered_pks)
-
-        total = len(ordered_pks)
-        page_pks = ordered_pks[::-1] if sort_key == 'title_desc' else ordered_pks
-        page_pks = page_pks[start:start + per_page]
-        if page_pks:
-            page_rows_by_pk = {row.app_pk: row for row in query.filter(Apps.id.in_(page_pks)).all()}
-            rows = [page_rows_by_pk[pk] for pk in page_pks if pk in page_rows_by_pk]
+                _store_titles_total(count_cache_key, len(ordered_pks))
+            if sort_key == 'title_desc':
+                rows_for_sort.reverse()
+            rows = rows_for_sort[start:start + per_page]
         else:
+            if sort_key == 'title_desc':
+                ordered_pks.reverse()
+            page_pks = ordered_pks[start:start + per_page]
             rows = []
+            if page_pks:
+                page_rows_by_pk = {row.app_pk: row for row in query.filter(Apps.id.in_(page_pks)).all()}
+                rows = [page_rows_by_pk[pk] for pk in page_pks if pk in page_rows_by_pk]
+        total = len(ordered_pks)
     else:
+        total = None if addon_filter else _get_cached_titles_total(count_cache_key)
+        if total is None:
+            total = query.order_by(None).count()
+            if not addon_filter:
+                _store_titles_total(count_cache_key, total)
         rows = query.offset(start).limit(per_page).all()
 
-    base_title_fk_ids = {row.title_fk for row in rows if row.app_type == APP_TYPE_BASE and row.title_fk is not None}
-    title_id_by_fk = {row.title_fk: row.title_id for row in rows if row.title_fk is not None and row.title_id}
-    dlc_app_ids = {row.app_id for row in rows if row.app_type == APP_TYPE_DLC and row.app_id}
+    # Always run the filtered SQL first. Only reuse cards whose complete row still matches.
+    # A cold alphabetical sort already resolved fresh metadata for all matching rows.
+    if info_cache:
+        cached_cards = {}
+    pending = [row for row in rows if row not in cached_cards] if cached_cards else rows
+    base_title_fk_ids = {row.title_fk for row in pending if row.app_type == APP_TYPE_BASE and row.title_fk is not None}
+    title_id_by_fk = {row.title_fk: row.title_id for row in pending if row.title_fk is not None and row.title_id}
+    dlc_app_ids = {row.app_id for row in pending if row.app_type == APP_TYPE_DLC and row.app_id}
 
     update_rows = []
-    if base_title_fk_ids:
+    # Library cards only use the aggregate flags. Version history is for full responses.
+    if not lite and base_title_fk_ids:
         update_rows = (
             db.session.query(
                 Apps.title_id.label('title_fk'),
@@ -7290,7 +7342,7 @@ def get_all_titles_api():
         })
 
     dlc_rows = []
-    if dlc_app_ids:
+    if not lite and dlc_app_ids:
         dlc_rows = (
             db.session.query(
                 Apps.app_id.label('app_id'),
@@ -7317,17 +7369,17 @@ def get_all_titles_api():
     if missing_lookup_ids:
         with titles.titledb_session() as titledb_loaded:
             if titledb_loaded:
-                for lookup_id in missing_lookup_ids:
-                    info_cache[lookup_id] = titles.get_game_info(lookup_id) or {}
+                info_cache.update(titles.get_game_info_batch(missing_lookup_ids))
 
-    with titles.titledb_session() as titledb_loaded:
-        if titledb_loaded:
-            for title_fk, title_id in title_id_by_fk.items():
-                versions = titles.get_all_existing_versions(title_id) or []
-                release_dates_by_title[title_fk] = {
-                    int(v.get('version') or 0): v.get('release_date') or 'Unknown'
-                    for v in versions
-                }
+    if update_versions_by_title_fk:
+        with titles.titledb_session() as titledb_loaded:
+            if titledb_loaded:
+                for title_fk in update_versions_by_title_fk.keys() & title_id_by_fk.keys():
+                    versions = titles.get_all_existing_versions(title_id_by_fk[title_fk]) or []
+                    release_dates_by_title[title_fk] = {
+                        int(v.get('version') or 0): v.get('release_date') or 'Unknown'
+                        for v in versions
+                    }
 
     for title_fk, versions in update_versions_by_title_fk.items():
         release_dates = release_dates_by_title.get(title_fk) or {}
@@ -7339,6 +7391,9 @@ def get_all_titles_api():
 
     games = []
     for row in rows:
+        if row in cached_cards:
+            games.append(cached_cards[row])
+            continue
         title_info = info_cache.get(row.title_id) or {}
         app_info = title_info if row.app_type == APP_TYPE_BASE else (info_cache.get(row.app_id) or title_info)
         game = {
@@ -7349,8 +7404,6 @@ def get_all_titles_api():
             'category': app_info.get('category') or '',
             'genre': app_info.get('category') or '',
             'nsuId': app_info.get('nsuId'),
-            'description': app_info.get('description'),
-            'screenshots': app_info.get('screenshots') or [],
             'title_db_id': row.title_db_id,
             'title_id': row.title_id,
             'title_id_name': (title_info.get('name') or app_info.get('name') or row.title_id or row.app_id),
@@ -7369,10 +7422,13 @@ def get_all_titles_api():
             game['has_base'] = has_base
             game['has_latest_version'] = has_base and (max_update_version <= 0 or max_owned_update_version >= max_update_version)
             game['has_all_dlcs'] = (dlc_count <= 0) or (complete_dlc_count >= dlc_count)
-            game['version'] = list(update_versions_by_title_fk.get(row.title_fk, []))
         elif row.app_type == APP_TYPE_DLC:
             game['has_latest_version'] = int(row.dlc_max_owned_version or 0) >= int(row.dlc_max_version or 0)
-            game['version'] = list(dlc_versions_by_app_id.get(row.app_id, []))
+        if not lite:
+            game['description'] = app_info.get('description')
+            game['screenshots'] = app_info.get('screenshots') or []
+            game['version'] = (update_versions_by_title_fk.get(row.title_fk, [])
+                               if row.app_type == APP_TYPE_BASE else dlc_versions_by_app_id.get(row.app_id, []))
         games.append(game)
 
     newest, recommended = _get_discovery_sections(limit=12)
@@ -7393,7 +7449,11 @@ def get_all_titles_api():
             slim.pop('description', None)
             slim.pop('screenshots', None)
             return slim
-        games = [_lite(entry) for entry in games]
+        if cache_cards and pending and page_lookup_ids.issubset(info_cache) and len(rows) >= len(cached_cards):
+            with library_cards_lock:
+                # Reusing some entries must not extend their original lifetime.
+                timestamp = library_cards_cache.get('timestamp', time.time()) if cached_cards else time.time()
+                library_cards_cache.update(state=state_token, timestamp=timestamp, cards=dict(zip(rows, games)))
         newest = [_lite(entry) for entry in newest]
         recommended = [_lite(entry) for entry in recommended]
 
@@ -7406,7 +7466,7 @@ def get_all_titles_api():
             duration_ms=int((time.time() - start_ts) * 1000),
         )
 
-    return jsonify({
+    payload = {
         'total': int(total),
         'page': int(page),
         'per_page': int(per_page),
@@ -7416,7 +7476,12 @@ def get_all_titles_api():
             'newest': newest,
             'recommended': recommended,
         }
-    })
+    }
+    if (lite and request.args.get('local_index') == '1' and page == 1 and len(rows) == total
+            and not addon_filter and not addons.metadata and not nup_only and not initial
+            and not any(reg.hooks.filters.get('library.search') for reg in list(addons.registrations.values()))):
+        payload['local_index'] = _library_filter_index(rows, sort_key, titles_metadata or _get_cached_titles_metadata())
+    return jsonify(payload)
 
 
 def _build_library_download_files(app_entry):
@@ -7783,6 +7848,7 @@ def set_manual_title_info_api():
 
     # Refresh in-memory settings and invalidate library/shop caches so UI picks up overrides.
     reload_conf()
+    _invalidate_library_browse_caches()
     try:
         if os.path.exists(LIBRARY_CACHE_FILE):
             os.remove(LIBRARY_CACHE_FILE)
@@ -7794,13 +7860,6 @@ def set_manual_title_info_api():
         shop_sections_cache['limit'] = None
         shop_sections_cache['state_token'] = None
         shop_sections_cache['encrypted'] = {}
-    with titles_metadata_cache_lock:
-        titles_metadata_cache['version'] = _TITLES_METADATA_CACHE_VERSION
-        titles_metadata_cache['state_token'] = None
-        titles_metadata_cache['genres'] = []
-        titles_metadata_cache['title_name_map'] = {}
-        titles_metadata_cache['genre_title_ids'] = {}
-        titles_metadata_cache['unrecognized_title_ids'] = set()
     return jsonify({'success': True, 'title_id': title_id})
 
 @app.get('/api/library/size')
@@ -8311,7 +8370,7 @@ def _run_post_library_change():
             organize_pending_downloads()
             # Generate the library after organization tasks so cache/UI reflect final file layout.
             generate_library()
-            invalidate_library_cache_state_token()
+            _invalidate_library_browse_caches()
             with shop_sections_cache_lock:
                 shop_sections_cache['payload'] = None
                 shop_sections_cache['timestamp'] = 0
@@ -8319,13 +8378,6 @@ def _run_post_library_change():
                 shop_sections_cache['state_token'] = None
                 shop_sections_cache['encrypted'] = {}
             _invalidate_shop_root_cache()
-            with titles_metadata_cache_lock:
-                titles_metadata_cache['version'] = _TITLES_METADATA_CACHE_VERSION
-                titles_metadata_cache['state_token'] = None
-                titles_metadata_cache['genres'] = []
-                titles_metadata_cache['title_name_map'] = {}
-                titles_metadata_cache['genre_title_ids'] = {}
-                titles_metadata_cache['unrecognized_title_ids'] = set()
 
             # Media cache index can be repopulated on demand.
             with _media_cache_lock:

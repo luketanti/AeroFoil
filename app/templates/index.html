@@ -255,7 +255,7 @@
 
     <div class="grid-container" id="gridContainer">
         <div class="row g-3" id="gameGrid"></div>
-        <!-- <div class="row row-cols-1 row-cols-md-3 g-4" id="gameGrid"></div> -->
+        <div id="pendingLibraryTitles" class="visually-hidden" aria-hidden="true"></div>
     </div>
 
     <!-- Pagination controls -->
@@ -430,6 +430,7 @@
 {% endif %}
 
 <script src="{{ url_for('static', filename='library-images.js', v=static_asset_version) }}"></script>
+<script src="{{ url_for('static', filename='library-filter.js', v=static_asset_version) }}"></script>
 <script>
     let games;
     let filteredGames;
@@ -576,6 +577,7 @@
         params.set('page', String(currentPage));
         params.set('per_page', String(itemsPerPage));
         params.set('lite', '1');
+        params.set('local_index', '1');
         params.set('sort', currentSort);
         const collection = $('#addonLibraryFilter').val();
         if (collection) params.set('addon_filter', collection);
@@ -611,7 +613,8 @@
         return params.toString();
     }
 
-    function fetchGames() {
+    function fetchGames(query, allowLocal = false) {
+        const request = window.libraryFilter?.begin(query, allowLocal) || {query};
         const requestSeq = ++fetchGamesSeq;
         if (fetchGamesRequest && fetchGamesRequest.readyState !== 4) {
             try {
@@ -622,13 +625,25 @@
         }
 
         return new Promise((resolve, reject) => {
-            fetchGamesRequest = $.get(`/api/titles?${buildTitlesQuery()}`, function (data) {
+            fetchGamesRequest = $.get(`/api/titles?${request.query}`, function (data) {
                 if (requestSeq !== fetchGamesSeq) {
                     resolve(false);
                     return;
                 }
-                totalGames = data.total || 0;
-                games = data.games || [];
+                window.libraryFilter?.remember(request.query, data, request.revision);
+                if (request.query !== query) {
+                    const matches = window.libraryFilter.select(query);
+                    if (matches === null) {
+                        // The library grew past one page, changed mid-flight or now uses an add-on.
+                        resolve(fetchGames(query));
+                        return;
+                    }
+                    games = matches;
+                    totalGames = games.length;
+                } else {
+                    totalGames = data.total || 0;
+                    games = data.games || [];
+                }
                 filteredGames = games;
                 availableGenres = data.genres || [];
                 discoverySections = data.discovery || null;
@@ -662,19 +677,41 @@
     });
     window.addEventListener('aerofoil:refresh-library', () => refreshGames(true));
 
-    function refreshGames(resetPage = false, scrollToGrid = false) {
+    window.addEventListener('aerofoil:library-changing', () => window.libraryFilter?.reset());
+    window.addEventListener('pagehide', () => window.libraryFilter?.reset());
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) window.libraryFilter?.reset();
+    });
+
+    function refreshGames(resetPage = false, scrollToGrid = false, allowLocal = false) {
+        pendingInitial = '';
+        if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+            renderActiveFilters();
+        }
         if (resetPage) {
             currentPage = 1;
         }
+        const query = buildTitlesQuery();
+        const matches = allowLocal ? window.libraryFilter?.select(query) : null;
+        if (matches) {
+            games = filteredGames = matches;
+            totalGames = matches.length;
+            renderGames();
+            if (scrollToGrid) scrollToResults();
+            return Promise.resolve();
+        }
         showLoadingPlaceholders();
-        return fetchGames()
+        return fetchGames(query, allowLocal)
             .then((hasData) => {
                 if (!hasData) {
                     return;
                 }
                 populateGenreDropdown();
+                const waitingForLetter = pendingInitial;
                 renderGames();
-                if (scrollToGrid) {
+                if (scrollToGrid && !waitingForLetter) {
                     scrollToResults();
                 }
             })
@@ -685,8 +722,8 @@
 
     function showLoadError() {
         const gameGrid = $('#gameGrid');
-        gameGrid.removeClass('icon-grid list-view').addClass('row g-4');
-        gameGrid.empty();
+        libraryGrid.className = 'row g-3 g-4';
+        clearLibraryGrid();
         const errorCol = $(`
             <div class="col-12 text-center py-5">
                 <i class="bi bi-exclamation-triangle text-warning fs-1 d-block mb-3"></i>
@@ -705,7 +742,8 @@
     function showLoadingPlaceholders() {
         libraryImages.reset();
         const gameGrid = $('#gameGrid');
-        gameGrid.empty();
+        clearLibraryGrid();
+        libraryGrid.className = 'g-3';
 
         const count = Math.min(24, Math.max(parseInt(itemsPerPage || 0, 10), 1));
 
@@ -762,9 +800,10 @@
         }
 
         // Card view (default)
-        gameGrid.removeClass('icon-grid').addClass('row g-4');
+        gameGrid.addClass('row g-4');
+        adjustCardSizes();
         for (let i = 0; i < count; i++) {
-            const gameCol = $('<div class="col game-col"></div>').addClass(`col-${12 / getColumnsForCardSize(cardSize)}`);
+            const gameCol = $('<div class="col game-col"></div>');
             const card = $(`
                 <div class="card text-bg-dark game-card placeholder-card">
                     <div class="skeleton skeleton-banner"></div>
@@ -800,27 +839,55 @@
         applyCardSizeLimits();
         $('#libraryResultsSummary').text(`${totalGames.toLocaleString()} title${totalGames === 1 ? '' : 's'}`);
 
+        const grid = document.getElementById('gameGrid');
+        clearLibraryGrid();
         if (currentView === 'card') {
-            renderCardView();
+            grid.className = 'row g-3 g-4';
             adjustCardSizes();
+            renderCardView(grid);
         } else if (currentView === 'icon') {
-            renderIconView();
+            grid.className = 'icon-grid g-3';
             adjustIconSizes();
-        } else if (currentView === 'list') {
-            renderListView();
+            renderIconView(grid);
+        } else {
+            grid.className = 'list-view g-3';
+            renderListView(grid);
         }
 
-        libraryImages.observe(document.getElementById('gameGrid'));
+        updatePaginationControls(totalGames);
         libraryImages.observe(document.getElementById('discoverSection'));
-
-        // init version tooltips
-        const tooltipTriggerList = document.querySelectorAll('[data-bs-toggle="tooltip"]')
-        const tooltipList = [...tooltipTriggerList].map(tooltipTriggerEl => new bootstrap.Tooltip(tooltipTriggerEl))
-
-        // init version popovers
-        const popoverTriggerList = document.querySelectorAll('[data-bs-toggle="popover"]')
-        const popoverList = [...popoverTriggerList].map(popoverTriggerEl => new bootstrap.Popover(popoverTriggerEl))
     }
+
+    // Create Bootstrap instances only for controls that receive hover or focus.
+    const gridWidgets = new Set();
+    function prepareGridWidget(event) {
+        const target = event.target.closest('[data-bs-toggle="tooltip"], [data-bs-toggle="popover"]');
+        if (!target) return;
+        const widget = target.dataset.bsToggle === 'popover' ? bootstrap.Popover : bootstrap.Tooltip;
+        gridWidgets.add(widget.getOrCreateInstance(target));
+    }
+
+    function clearLibraryGrid() {
+        gridRender?.cancel();
+        gridRender = null;
+        document.getElementById('pendingLibraryTitles').replaceChildren();
+        clearTimeout(backdropTimer);
+        gridWidgets.forEach(widget => widget.dispose());
+        gridWidgets.clear();
+        document.getElementById('gameGrid').replaceChildren();
+    }
+
+    const libraryGrid = document.getElementById('gameGrid');
+    for (const type of ['mouseover', 'focusin', 'click']) {
+        libraryGrid.addEventListener(type, prepareGridWidget, true);
+    }
+    libraryGrid.addEventListener('error', event => {
+        const image = event.target;
+        if (image.tagName !== 'IMG' || image.dataset.triedFallback) return;
+        image.dataset.triedFallback = '1';
+        image.src = image.classList.contains('library-icon-img')
+            ? '/static/placeholder-icon.svg' : '/static/placeholder-banner.svg';
+    }, true);
 
     function setLibraryArtworkBackdrop(source) {
         const backdrop = $('#libraryArtworkBackdrop');
@@ -832,9 +899,14 @@
         backdrop.addClass('is-visible');
     }
 
-    $(document).on('mouseenter focusin', '.game-card, .library-icon-tile, .discover-tile', function () {
-        setLibraryArtworkBackdrop($(this).data('backdrop-src'));
-    });
+    let backdropTimer;
+    const artworkTiles = '.game-card, .library-icon-tile, .discover-tile';
+    $(document).on('mouseenter focusin', artworkTiles, function (event) {
+        clearTimeout(backdropTimer);
+        const source = this.dataset.backdropSrc;
+        if (event.type === 'focusin') setLibraryArtworkBackdrop(source);
+        else backdropTimer = setTimeout(() => setLibraryArtworkBackdrop(source), 120);
+    }).on('mouseleave focusout', artworkTiles, () => clearTimeout(backdropTimer));
 
     $(document).on('mouseleave', '#gameGrid, #discoverSection', function () {
         $('#libraryArtworkBackdrop').removeClass('is-visible');
@@ -891,14 +963,6 @@
     function getPrimaryGenre(game) {
         const parts = splitGenres(getGameGenre(game));
         return parts[0] || '';
-    }
-
-    function compareText(a, b) {
-        return String(a || '').localeCompare(String(b || ''), undefined, { sensitivity: 'base' });
-    }
-
-    function applySort() {
-        // Sorting is handled server-side via /api/titles.
     }
 
     function hashStringToInt32(str) {
@@ -958,43 +1022,25 @@
         return descriptors;
     }
 
-    function buildLibraryStatusBadge(status, game, options = {}) {
-        const badge = $('<span class="badge rounded-pill"></span>')
-            .addClass(`text-bg-${status.tone}`);
-
-        if (options.extraClasses) {
-            badge.addClass(options.extraClasses);
-        }
-
-        badge.text(status.label);
-
-        if (options.interactiveUpdates && status.key === 'updates' && game?.app_type !== 'DLC') {
-            badge.attr('title', `${String(game.name || '')} [${String(game.title_id || '')}] Updates`);
-            if (game.version !== undefined && game.version.length && Array.isArray(game.version)) {
-                const popoverContent = game.version.map(version =>
+    function buildLibraryStatusBadge(status, game, interactive = false) {
+        const badge = document.createElement('span');
+        badge.className = `badge rounded-pill text-bg-${status.tone}` + (interactive ? ' game-tag' : '');
+        badge.textContent = status.label;
+        if (interactive && status.key === 'updates' && game?.app_type !== 'DLC') {
+            badge.title = `${game.name || ''} [${game.title_id || ''}] Updates`;
+            badge.dataset.bsPlacement = 'top';
+            if (Array.isArray(game.version) && game.version.length) {
+                badge.dataset.bsToggle = 'popover';
+                badge.dataset.bsContent = game.version.map(version =>
                     `${version.release_date}: v${version.version} ${version.owned ? 'In Library' : 'Missing'}`
                 ).join('\n');
-                badge.popover({
-                    content: popoverContent,
-                    trigger: 'click',
-                    placement: 'top',
-                });
-                badge.css('cursor', 'pointer');
+                badge.style.cursor = 'pointer';
             } else {
-                badge.attr('data-bs-toggle', 'tooltip');
-                badge.attr('data-bs-placement', 'top');
-
-                if (game.version !== undefined && !game.version.length && Array.isArray(game.version)) {
-                    badge.attr('data-bs-title', 'Version v0');
-                } else {
-                    const displayVersion = getDisplayVersion(game);
-                    if (displayVersion !== '-') {
-                        badge.attr('data-bs-title', 'Version ' + displayVersion);
-                    }
-                }
+                badge.dataset.bsToggle = 'tooltip';
+                const displayVersion = Array.isArray(game.version) ? 'v0' : getDisplayVersion(game);
+                if (displayVersion !== '-') badge.dataset.bsTitle = 'Version ' + displayVersion;
             }
         }
-
         return badge;
     }
 
@@ -1076,6 +1122,7 @@
         rail.style.maxHeight = `${Math.max(120, window.innerHeight - top - 8)}px`;
     }
 
+    let discoverySignature;
     function renderDiscoverySections() {
         const wrapper = document.getElementById('discoverSection');
         if (!wrapper) return;
@@ -1098,6 +1145,12 @@
                 ? '<i class="bi bi-stars"></i> Show discovery'
                 : '<i class="bi bi-stars"></i> Hide discovery');
 
+        const signature = JSON.stringify([newest, recommended]);
+        if (signature === discoverySignature) {
+            syncLibraryAlphabetRailPosition();
+            return;
+        }
+        discoverySignature = signature;
         renderDiscoverRow('newlyAddedRow', newest);
         renderDiscoverRow('recommendedRow', recommended);
 
@@ -1120,8 +1173,16 @@
         requestAnimationFrame(syncLibraryAlphabetRailPosition);
     });
 
-    window.addEventListener('scroll', syncLibraryAlphabetRailPosition, { passive: true });
-    window.addEventListener('resize', syncLibraryAlphabetRailPosition);
+    let railFrame;
+    function scheduleRailPosition() {
+        if (railFrame) return;
+        railFrame = requestAnimationFrame(() => {
+            railFrame = null;
+            syncLibraryAlphabetRailPosition();
+        });
+    }
+    window.addEventListener('scroll', scheduleRailPosition, { passive: true });
+    window.addEventListener('resize', scheduleRailPosition);
 
     function initDiscoverScrollButtons(rowId) {
         const row = document.getElementById(rowId);
@@ -1180,150 +1241,169 @@
         }
     }
 
-    function renderCardView() {
-        // Render card view logic...
-        const gameGrid = $('#gameGrid');
-        gameGrid.removeClass('icon-grid').addClass('row g-4');
-        gameGrid.empty(); // Clear existing games
+    let gridRender = null;
+    let pendingInitial = '';
 
-        // Current page games already provided by the server.
-        paginatedGames = Array.isArray(filteredGames) ? filteredGames : [];
-
-        const fragment = document.createDocumentFragment();
-        paginatedGames.forEach(function (game) {
-            const gameCol = $('<div class="col game-col"></div>').addClass(`col-${12 / getColumnsForCardSize(cardSize)}`);
-
-            const card = $('<div class="card text-bg-dark game-card"></div>');
-
-            const cacheBannerSrc = game.title_id ? `/api/shop/banner/${game.title_id}?size=web` : '';
-            const bannerFallback = '/static/placeholder-banner.svg';
-            card.attr('data-backdrop-src', cacheBannerSrc || bannerFallback);
-            const img = $('<img class="card-img"></img>')
-                .attr('loading', 'lazy')
-                .attr('decoding', 'async')
-                .attr('src', bannerFallback)
-                .attr('data-library-src', cacheBannerSrc || bannerFallback);
-            img.on('error', function () {
-                if (!this.dataset.triedFallback) {
-                    this.dataset.triedFallback = '1';
-                    this.src = bannerFallback;
-                }
+    function startGridRender(games, appendBatch) {
+        let index = 0;
+        let frame = null;
+        function render(finish = false) {
+            const start = index;
+            const deadline = performance.now() + 6;
+            // Keep the first paint small, then yield regularly even on slower devices.
+            const limit = finish ? games.length : Math.min(games.length, start + (start ? 120 : 36));
+            appendBatch(() => {
+                if (index >= limit || (!finish && index > start && performance.now() >= deadline)) return null;
+                return games[index++];
             });
-            card.append(img);
-
-            const cardOverlay = $('<div class="card-img-overlay game-info"></div>');
-
-            const fullTitle = getLibraryDisplayTitle(game);
-            window.AeroFoil?.bindTitle(gameCol[0], game.title_id);
-            gameCol.attr('data-library-initial', getLibraryTitleInitial(fullTitle));
-            const title = $('<h5 class="card-title game-title"></h5>')
-                .text(fullTitle)
-                .attr('data-bs-toggle', 'tooltip')
-                .attr('data-bs-placement', 'top')
-                .attr('data-bs-title', fullTitle);
-            cardOverlay.append(title);
-
-            const description = $('<p class="card-text game-description"></p>');
-            const small = $('<small></small>').text(game.id);
-            description.append(small);
-            cardOverlay.append(description);
-
-            const genres = splitGenres(getGameGenre(game));
-            if (genres.length) {
-                const genreText = genres.join(', ');
-                const genreLine = $('<p class="card-text game-genre mb-0"></p>');
-                genreLine.append($('<small></small>').text(genreText));
-            cardOverlay.append(genreLine);
-            }
-
-            const tagsContainer = $('<div class="tags-container"></div>');
-
-            const statusBadges = $('<div class="game-status-icons"></div>');
-            getLibraryStatusDescriptors(game).forEach(status => {
-                statusBadges.append(buildLibraryStatusBadge(status, game, {
-                    extraClasses: 'game-tag',
-                    interactiveUpdates: true,
-                }));
-            });
-
-            if (statusBadges.children().length) {
-                tagsContainer.append(statusBadges);
-            }
-
-            const actionButtons = $('<div class="game-action-buttons"></div>');
-
-            const detailsBtn = $('<button type="button" class="btn btn-outline-light btn-sm"></button>')
-                .attr('data-bs-toggle', 'modal')
-                .attr('data-bs-target', '#detailsModal')
-                .attr('data-bs-app-id', game.app_id)
-                .attr('data-bs-app-type', game.app_type)
-                .html('<i class="bi bi-info-circle"></i> Details');
-            actionButtons.append(detailsBtn);
-
-            tagsContainer.append(actionButtons);
-
-            cardOverlay.append(tagsContainer);
-            card.append(cardOverlay);
-            gameCol.append(card);
-            fragment.appendChild(gameCol[0]);
-        });
-        gameGrid.append(fragment);
-        // Update pagination
-        updatePaginationControls(totalGames)
-
+            frame = index < games.length ? requestAnimationFrame(() => render()) : null;
+        }
+        function cancel() {
+            if (frame !== null) cancelAnimationFrame(frame);
+            frame = null;
+        }
+        render();
+        return {
+            cancel,
+            finish() {
+                if (frame === null) return;
+                cancel();
+                render(true);
+            },
+        };
     }
 
-    function renderIconView() {
-        // Render icon view logic...
-        const gameGrid = $('#gameGrid');
-        gameGrid.removeClass('row g-4').addClass('icon-grid');
-        gameGrid.empty(); // Clear existing games
-        paginatedGames = Array.isArray(filteredGames) ? filteredGames : [];
-
-        const fragment = document.createDocumentFragment();
-        paginatedGames.forEach(game => {
-            const iconBtn = $('<button type="button" class="btn btn-link p-0 game-icon-btn library-icon-tile text-start"></button>')
-                .attr('data-bs-toggle', 'modal')
-                .attr('data-bs-target', '#detailsModal')
-                .attr('data-bs-app-id', game.app_id)
-                .attr('data-bs-app-type', game.app_type);
-            const cacheIconSrc = game.title_id ? `/api/shop/icon/${game.title_id}?size=web` : '';
-            const cacheBannerSrc = game.title_id ? `/api/shop/banner/${game.title_id}?size=web` : '';
-            const iconFallback = '/static/placeholder-icon.svg';
-            iconBtn.attr('data-backdrop-src', cacheBannerSrc || iconFallback);
-            const fullTitle = getLibraryDisplayTitle(game);
-            const title = escapeHtml(fullTitle);
-            const parts = splitGenres(getGameGenre(game));
-            const genre = escapeHtml(parts.length > 3 ? `${parts.slice(0, 3).join(', ')}...` : parts.join(', '));
-
-            iconBtn.html(`
-                <div class="discover-tile-body">
-                    <img class="library-icon-img" src="${iconFallback}" data-library-src="${cacheIconSrc || iconFallback}" alt="" loading="lazy" decoding="async">
-                    <div class="discover-tile-title" data-bs-toggle="tooltip" data-bs-placement="top" data-bs-title="${title}">${title}</div>
-                    <div class="discover-tile-subtitle">${genre}</div>
-                </div>
-            `);
-
-            const img = iconBtn.find('img');
-            img.on('error', function () {
-                if (!this.dataset.triedFallback) {
-                    this.dataset.triedFallback = '1';
-                    this.src = iconFallback;
-                }
-            });
-            const item = $('<div class="library-icon-item"></div>');
-            item.attr('data-library-initial', getLibraryTitleInitial(fullTitle));
-            window.AeroFoil?.bindTitle(item[0], game.title_id);
-            item.append(iconBtn);
-
-            fragment.appendChild(item[0]);
+    // Native Find can also open from browser chrome without a page keydown.
+    window.addEventListener('beforeprint', () => gridRender?.finish());
+    window.addEventListener('blur', () => {
+        const render = gridRender;
+        requestAnimationFrame(() => {
+            if (render === gridRender && !document.hidden && !document.hasFocus()) render?.finish();
         });
+    });
+    document.addEventListener('keydown', event => {
+        if (event.defaultPrevented) return;
+        const find = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f';
+        const editing = event.target.isContentEditable || event.target.closest?.('input, textarea, select, [role="textbox"]');
+        if (find || event.key === 'F3' || (event.key === 'End' && !editing)) gridRender?.finish();
+    });
 
-        gameGrid.append(fragment);
-        // Adjust icon sizes based on the slider value
-        adjustIconSizes(cardSize);
-        // Update pagination
-        updatePaginationControls(totalGames)
+    // Keep unrendered titles in the searchable document even on browsers that
+    // don't signal Find. Retire only the affected text blocks after each batch.
+    function indexPendingTitles(titles) {
+        const root = document.getElementById('pendingLibraryTitles');
+        const blockSize = 120;
+        let offset = 0;
+        for (let i = 0; i < titles.length; i += blockSize) {
+            const block = document.createElement('div');
+            block.textContent = titles.slice(i, i + blockSize).join('\n');
+            root.appendChild(block);
+        }
+        return count => {
+            const end = offset + count;
+            while (offset < end) {
+                const boundary = Math.min(titles.length, offset - offset % blockSize + blockSize);
+                if (end >= boundary) root.firstChild.remove();
+                else root.firstChild.textContent = titles.slice(end, boundary).join('\n');
+                offset = Math.min(end, boundary);
+            }
+        };
+    }
+
+    // Parse the static markup once per view. Keep metadata out of the HTML parser.
+    function renderLibraryItems(container, markup, populate) {
+        const template = document.createElement('template');
+        template.innerHTML = markup;
+        const games = Array.isArray(filteredGames) ? filteredGames : [];
+        const titles = games.map(getLibraryDisplayTitle);
+        let rendered = 0;
+        let retireTitles;
+        gridRender = startGridRender(games, next => {
+            const start = rendered;
+            const fragment = document.createDocumentFragment();
+            let jumpTarget;
+            for (let game = next(); game; game = next()) {
+                const item = template.content.firstElementChild.cloneNode(true);
+                const title = titles[rendered++];
+                item.dataset.libraryInitial = getLibraryTitleInitial(title);
+                const heading = item.querySelector('[data-bs-toggle="tooltip"]');
+                heading.textContent = title;
+                heading.dataset.bsTitle = title;
+                const button = item.querySelector('button');
+                button.dataset.bsAppId = game.app_id ?? '';
+                button.dataset.bsAppType = game.app_type ?? '';
+                window.AeroFoil?.bindTitle(item, game.title_id);
+                populate(item, game, splitGenres(getGameGenre(game)));
+                fragment.appendChild(item);
+                if (pendingInitial && !jumpTarget && item.dataset.libraryInitial === pendingInitial) {
+                    jumpTarget = item;
+                }
+            }
+            libraryImages.observe(fragment);
+            container.appendChild(fragment);
+            if (retireTitles) retireTitles(rendered - start);
+            else if (rendered < games.length) retireTitles = indexPendingTitles(titles.slice(rendered));
+            if (rendered === games.length) pendingInitial = '';
+            if (jumpTarget) {
+                pendingInitial = '';
+                jumpTarget.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        });
+    }
+
+    function renderCardView(grid) {
+        renderLibraryItems(grid, `
+            <div class="col game-col">
+                <div class="card text-bg-dark game-card">
+                    <img class="card-img" loading="lazy" decoding="async" src="/static/placeholder-banner.svg" data-library-src="">
+                    <div class="card-img-overlay game-info">
+                        <h5 class="card-title game-title" data-bs-toggle="tooltip" data-bs-placement="top"></h5>
+                        <p class="card-text game-description"><small></small></p>
+                        <p class="card-text game-genre mb-0"><small></small></p>
+                        <div class="tags-container">
+                            <div class="game-status-icons"></div>
+                            <div class="game-action-buttons">
+                                <button type="button" class="btn btn-outline-light btn-sm" data-bs-toggle="modal" data-bs-target="#detailsModal">
+                                    <i class="bi bi-info-circle"></i> Details
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>`, (item, game, genres) => {
+            const banner = game.title_id ? `/api/shop/banner/${game.title_id}?size=web` : '/static/placeholder-banner.svg';
+            item.querySelector('.game-card').dataset.backdropSrc = banner;
+            item.querySelector('img').dataset.librarySrc = banner;
+            item.querySelector('.game-description small').textContent = game.id ?? '';
+            const genre = item.querySelector('.game-genre');
+            if (genres.length) genre.firstElementChild.textContent = genres.join(', ');
+            else genre.remove();
+            const badges = item.querySelector('.game-status-icons');
+            for (const status of getLibraryStatusDescriptors(game)) {
+                badges.appendChild(buildLibraryStatusBadge(status, game, true));
+            }
+            if (!badges.childElementCount) badges.remove();
+        });
+    }
+
+    function renderIconView(grid) {
+        renderLibraryItems(grid, `
+            <div class="library-icon-item">
+                <button type="button" class="btn btn-link p-0 game-icon-btn library-icon-tile text-start"
+                        data-bs-toggle="modal" data-bs-target="#detailsModal">
+                    <div class="discover-tile-body">
+                        <img class="library-icon-img" src="/static/placeholder-icon.svg" data-library-src="" alt="" loading="lazy" decoding="async">
+                        <div class="discover-tile-title" data-bs-toggle="tooltip" data-bs-placement="top"></div>
+                        <div class="discover-tile-subtitle"></div>
+                    </div>
+                </button>
+            </div>`, (item, game, genres) => {
+            const fallback = '/static/placeholder-icon.svg';
+            item.querySelector('button').dataset.backdropSrc = game.title_id ? `/api/shop/banner/${game.title_id}?size=web` : fallback;
+            item.querySelector('img').dataset.librarySrc = game.title_id ? `/api/shop/icon/${game.title_id}?size=web` : fallback;
+            item.querySelector('.discover-tile-subtitle').textContent = genres.length > 3
+                ? `${genres.slice(0, 3).join(', ')}...` : genres.join(', ');
+        });
     }
 
     function fetchLibrarySize() {
@@ -1340,68 +1420,47 @@
         });
     }
 
-    function renderListView() {
-        const gameGrid = $('#gameGrid');
-        gameGrid.removeClass('row g-4 icon-grid').addClass('list-view');
-        gameGrid.empty();
-
-        paginatedGames = Array.isArray(filteredGames) ? filteredGames : [];
-
-        const table = $(`
-            <table class="table table-dark table-hover align-middle">
-                <thead>
-                    <tr>
+    function renderListView(grid) {
+        grid.innerHTML = `
+            <div class="table-responsive">
+                <table class="table table-dark table-hover align-middle">
+                    <thead><tr>
                         <th scope="col">Title</th>
                         <th scope="col">Genres</th>
                         <th scope="col">Type</th>
                         <th scope="col">Version</th>
                         <th scope="col">Status</th>
                         <th scope="col">Actions</th>
-                    </tr>
-                </thead>
-                <tbody></tbody>
-            </table>
-        `);
-
-        const tbody = table.find('tbody');
-        paginatedGames.forEach(game => {
-            const title = getLibraryDisplayTitle(game);
-            const subtitle = getLibraryDisplaySubtitle(game);
-            const versionText = getDisplayVersion(game);
-            const statusWrap = $('<div class="d-flex flex-wrap gap-1"></div>');
-            getLibraryStatusDescriptors(game).forEach(status => {
-                statusWrap.append(buildLibraryStatusBadge(status, game));
-            });
-
-            const row = $(`
-                <tr>
-                    <td>
-                        <div class="fw-semibold" data-bs-toggle="tooltip" data-bs-placement="top" data-bs-title="${escapeHtml(title)}">${title}</div>
-                        <div class="text-muted small">${subtitle}</div>
-                    </td>
-                    <td class="text-muted small">${escapeHtml(splitGenres(getGameGenre(game)).join(', ')) || '-'}</td>
-                    <td>${game.app_type}</td>
-                    <td>${versionText}</td>
-                    <td></td>
-                    <td>
-                        <button type="button" class="btn btn-outline-light btn-sm"
-                            data-bs-toggle="modal" data-bs-target="#detailsModal"
-                            data-bs-app-id="${game.app_id}" data-bs-app-type="${game.app_type}">
-                            <i class="bi bi-info-circle"></i> Details
-                        </button>
-                    </td>
-                </tr>
-            `);
-            window.AeroFoil?.bindTitle(row[0], game.title_id);
-            row.attr('data-library-initial', getLibraryTitleInitial(title));
-            row.find('td').eq(4).append(statusWrap.children().length ? statusWrap : '-');
-            tbody.append(row);
+                    </tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>`;
+        renderLibraryItems(grid.querySelector('tbody'), `
+            <tr>
+                <td>
+                    <div class="fw-semibold" data-bs-toggle="tooltip" data-bs-placement="top"></div>
+                    <div class="text-muted small"></div>
+                </td>
+                <td class="text-muted small"></td>
+                <td></td>
+                <td></td>
+                <td><div class="d-flex flex-wrap gap-1"></div></td>
+                <td>
+                    <button type="button" class="btn btn-outline-light btn-sm" data-bs-toggle="modal" data-bs-target="#detailsModal">
+                        <i class="bi bi-info-circle"></i> Details
+                    </button>
+                </td>
+            </tr>`, (row, game, genres) => {
+            row.querySelector('.text-muted').textContent = getLibraryDisplaySubtitle(game);
+            row.cells[1].textContent = genres.join(', ') || '-';
+            row.cells[2].textContent = game.app_type ?? '';
+            row.cells[3].textContent = getDisplayVersion(game);
+            const badges = row.cells[4].firstElementChild;
+            for (const status of getLibraryStatusDescriptors(game)) {
+                badges.appendChild(buildLibraryStatusBadge(status, game));
+            }
+            if (!badges.childElementCount) row.cells[4].textContent = '-';
         });
-
-        const wrapper = $('<div class="table-responsive"></div>');
-        wrapper.append(table);
-        gameGrid.append(wrapper);
-        updatePaginationControls(totalGames);
     }
 
     function getColumnsForCardSize(size) {
@@ -1691,11 +1750,8 @@
     }
 
     function adjustCardSizes() {
-        const gameGrid = $('#gameGrid');
-        const gameCols = gameGrid.find('.game-col');
-        gameCols.each(function () {
-            $(this).removeClass().addClass(`col game-col col-${12 / getColumnsForCardSize(cardSize)}`);
-        });
+        libraryGrid.classList.remove('row-cols-1', 'row-cols-2', 'row-cols-3', 'row-cols-4', 'row-cols-6');
+        libraryGrid.classList.add(`row-cols-${getColumnsForCardSize(cardSize)}`);
     }
 
     function adjustIconSizes() {
@@ -1888,7 +1944,7 @@
     }
 
     function recomputeFilteredGames(scrollToGrid = false) {
-        refreshGames(true, scrollToGrid);
+        return refreshGames(true, scrollToGrid, true);
     }
 
     function getLibraryTitleInitial(title) {
@@ -1900,9 +1956,8 @@
 
     function scrollToLibraryInitial(initial) {
         const target = document.querySelector(`#gameGrid [data-library-initial="${initial}"]`);
-        if (!target) {
-            return;
-        }
+        pendingInitial = target ? '' : initial;
+        if (!target) return;
         target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
@@ -1968,8 +2023,7 @@
             if (currentSort !== 'title_asc') {
                 currentSort = 'title_asc';
                 localStorage.setItem('sortMethod', currentSort);
-                refreshGames(true).then(() => scrollToLibraryInitial(initial));
-                return;
+                recomputeFilteredGames();
             }
             scrollToLibraryInitial(initial);
         });
@@ -1984,7 +2038,7 @@
         $('.sort-option').click(function () {
             currentSort = $(this).data('sort');
             localStorage.setItem('sortMethod', currentSort);
-            refreshGames(true);
+            recomputeFilteredGames();
         });
 
         $('#genreDropdownMenu').on('click', '.genre-option', function () {
@@ -2020,6 +2074,7 @@
         $('.view-toggle-btn').click(function () {
             $('.view-toggle-btn').removeClass("active"); 
             $(this).addClass("active");
+            const previousQuery = buildTitlesQuery();
             const view = $(this).data('view');
             localStorage.setItem('currentView', view)
             if (view === 'card') {
@@ -2032,7 +2087,8 @@
 
             cardSize = loadCardSizeForView(currentView);
             applyCardSizeLimits();
-            renderGames();
+            if (previousQuery !== buildTitlesQuery()) recomputeFilteredGames();
+            else renderGames();
         });
         
         // Handle filter menu changes
@@ -2055,9 +2111,10 @@
                 clearTimeout(searchDebounceTimer);
             }
             searchDebounceTimer = setTimeout(function () {
+                searchDebounceTimer = null;
                 renderActiveFilters();
                 recomputeFilteredGames();
-            }, SEARCH_DEBOUNCE_MS);
+            }, window.libraryFilter?.canSearch() ? 60 : SEARCH_DEBOUNCE_MS);
         });
 
         if (canManageDownloads) {
@@ -3161,10 +3218,7 @@
                     });
                     renderGameInfoModalFromTitleDb(merged, titleId, merged.name);
                     $('#manualTitleInfoStatus').text('Saved.').removeClass('text-muted text-danger').addClass('text-success');
-                    fetchGames().then(() => {
-                        recomputeFilteredGames();
-                        renderGenresDropdown();
-                    }).catch(() => {});
+                    refreshGames(true);
                 }).fail(function () {
                     $('#manualTitleInfoStatus').text('Saved, but refresh failed.').removeClass('text-muted text-success').addClass('text-danger');
                 });

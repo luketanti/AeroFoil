@@ -32,7 +32,11 @@ assert.ok(images.every(i => i.src === 'placeholder'));
 assert.equal(options.rootMargin, '240px');
 callback([{target: images[0], isIntersecting: false}]);
 assert.equal(images[0].src, 'placeholder');
-callback([{target: images[0], isIntersecting: true}]);
+context.window.innerHeight = 600;
+context.window.innerWidth = 800;
+callback([{target: images[0], isIntersecting: true,
+    boundingClientRect: {top: 10, bottom: 60, left: 10, right: 60}}]);
+assert.equal(images[0].fetchPriority, 'high');
 assert.equal(images[0].src, '/image/0');
 assert.equal(images[0].dataset.librarySrc, undefined);
 assert.equal(observed.size, 999);
@@ -54,7 +58,7 @@ assert.ok(images.every((image, i) => image.src === `/image/${i}`));
         self.assertIn("filename='library-images.js'", template)
         self.assertEqual(template.count('data-library-src'), 3)
         self.assertIn('const count = Math.min(24,', template)
-        self.assertIn("libraryImages.observe(document.getElementById('gameGrid'))", template)
+        self.assertIn("libraryImages.observe(fragment)", template)
         self.assertIn("libraryImages.observe(document.getElementById('discoverSection'))", template)
 
 

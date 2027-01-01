@@ -10,6 +10,7 @@ import threading
 import time
 import shutil
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from app import titledb
 from app import media_cache
@@ -206,7 +207,7 @@ def _titles_sources_signature(paths):
     return "|".join(parts)
 
 def _should_prefer_english_metadata(app_settings=None):
-    settings = app_settings or load_settings()
+    settings = app_settings or _batch_settings.get() or load_settings()
     titles_settings = (settings or {}).get('titles') or {}
     return bool(titles_settings.get('prefer_english_metadata'))
 
@@ -1320,7 +1321,7 @@ def identify_file(filepath):
 
 def _get_manual_title_override(title_id):
     try:
-        settings = load_settings()
+        settings = _batch_settings.get() or load_settings()
         title_settings = settings.get('titles') or {}
         overrides = title_settings.get('effective_manual_overrides')
         if not isinstance(overrides, dict):
@@ -1357,7 +1358,81 @@ def _apply_manual_title_override(title_id, info):
         out['screenshots'] = [str(u).strip() for u in screenshots if str(u or '').strip()][:12]
     return out
 
+_batch_settings = ContextVar('batch_settings', default=None)
+_batch_indexes = ContextVar('batch_indexes', default=None)
+_TITLE_SELECT = (
+    "SELECT name, banner_url, icon_url, title_id, category, nsu_id, description, rating, screenshots "
+    "FROM titles WHERE title_id "
+)
+
+
+def _decode_title_row(row, title_key):
+    return {
+        'name': row[0] or '',
+        'bannerUrl': row[1] or '',
+        'iconUrl': row[2] or '',
+        'id': row[3] or title_key,
+        'category': row[4] or '',
+        'nsuId': row[5],
+        'description': row[6],
+        'rating': row[7],
+        'screenshots': _normalize_screenshots(json.loads(row[8] or '[]')),
+    }
+
+
+def _read_title_batch(keys, path, cache, lock):
+    with lock:
+        results = {key: cache.get(key) for key in keys}
+    missing = [key for key, value in results.items() if value is None]
+    if not missing:
+        return results
+    # Keep misses local to this batch, including titles absent from the English index.
+    conn = _open_versions_index_db(path)
+    try:
+        for start in range(0, len(missing), 500):
+            chunk = missing[start:start + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            for row in conn.execute(_TITLE_SELECT + f"IN ({placeholders})", chunk):
+                results[row[3]] = _decode_title_row(row, row[3])
+    finally:
+        conn.close()
+    with lock:
+        cache.update((key, results[key]) for key in missing if results[key] is not None)
+        while len(cache) > _TITLE_LOOKUP_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+    return results
+
+
+def get_game_info_batch(title_ids):
+    """Resolve a batch within a TitleDB session using the normal fallback and override rules."""
+    ids = list(dict.fromkeys(title_ids))
+    if not ids:
+        return {}
+    keys = {str(tid).strip().upper() for tid in ids}
+    settings = load_settings()
+    indexes = {}
+    try:
+        if _titles_index_ready:
+            indexes[_titles_index_file] = _read_title_batch(
+                keys, _titles_index_file, _title_lookup_cache, _title_lookup_cache_lock)
+        if _english_titles_index_ready and _should_prefer_english_metadata(settings):
+            indexes[_english_titles_index_file] = _read_title_batch(
+                keys, _english_titles_index_file, _english_title_lookup_cache, _english_title_lookup_cache_lock)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        logger.warning('Title batch unavailable, falling back to individual lookups', exc_info=True)
+    index_token = _batch_indexes.set(indexes)
+    settings_token = _batch_settings.set(settings)
+    try:
+        return {tid: get_game_info(tid) or {} for tid in ids}
+    finally:
+        _batch_settings.reset(settings_token)
+        _batch_indexes.reset(index_token)
+
+
 def _get_title_info_from_index_file(title_key, index_file, cache_store, cache_lock):
+    batch = (_batch_indexes.get() or {}).get(index_file)
+    if batch is not None and title_key in batch:
+        return dict(batch[title_key]) if batch[title_key] else None
     with cache_lock:
         cached = cache_store.get(title_key)
         if isinstance(cached, dict):
@@ -1367,8 +1442,7 @@ def _get_title_info_from_index_file(title_key, index_file, cache_store, cache_lo
         conn = _open_versions_index_db(index_file)
         try:
             row = conn.execute(
-                "SELECT name, banner_url, icon_url, title_id, category, nsu_id, description, rating, screenshots "
-                "FROM titles WHERE title_id = ? LIMIT 1",
+                _TITLE_SELECT + "= ? LIMIT 1",
                 (title_key,),
             ).fetchone()
         finally:
@@ -1380,17 +1454,7 @@ def _get_title_info_from_index_file(title_key, index_file, cache_store, cache_lo
     if not row:
         return None
 
-    info = {
-        'name': row[0] or '',
-        'bannerUrl': row[1] or '',
-        'iconUrl': row[2] or '',
-        'id': row[3] or title_key,
-        'category': row[4] or '',
-        'nsuId': row[5],
-        'description': row[6],
-        'rating': row[7],
-        'screenshots': _normalize_screenshots(json.loads(row[8] or '[]')),
-    }
+    info = _decode_title_row(row, title_key)
     with cache_lock:
         cache_store[title_key] = info
         if len(cache_store) > _TITLE_LOOKUP_CACHE_MAX:

@@ -149,6 +149,7 @@
                 return;
             }
 
+            let lastLibraryUpdate;
             function pollLibraryStatus() {
                 if (document.hidden || pollLibraryStatus.inFlight) {
                     return;
@@ -162,6 +163,11 @@
                     const titledbUpdating = !!status['titledb_updating'];
                     const scanActive = !!status['scan_in_progress'];
                     const rebuildActive = !!status['in_progress'];
+                    if (titledbUpdating || scanActive || rebuildActive ||
+                            (lastLibraryUpdate !== undefined && lastLibraryUpdate !== status.updated_at)) {
+                        window.dispatchEvent(new Event('aerofoil:library-changing'));
+                    }
+                    lastLibraryUpdate = status.updated_at;
 
                     rebuildEl.classList.remove('d-none');
                     if (titledbUpdating) {
