@@ -68,7 +68,7 @@ class TitlesSortCacheTests(unittest.TestCase):
         source = ast.parse(Path('app/app.py').read_text(encoding='utf-8'))
         wanted = {'_invalidate_library_browse_caches', 'get_all_titles_api', '_library_filter_index', '_cached_library_cards', '_get_cached_titles_sorted', '_store_titles_sorted',
                   '_get_cached_titles_total', '_store_titles_total',
-                  '_normalize_library_search_text', '_search_matches_normalized_text'}
+                  '_normalize_library_search_text', '_search_matches_normalized_text', '_matches_library_name'}
         nodes = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
         nodes.append(next(n for n in ast.walk(source)
                           if isinstance(n, ast.FunctionDef) and n.name == 'update_titledb_job'))

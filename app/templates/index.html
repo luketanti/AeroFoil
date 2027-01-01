@@ -93,7 +93,7 @@
                         <span class="d-none d-sm-inline ms-2" id="filterDropdownBtnLabel">Filters</span>
                         <span class="badge rounded-pill text-bg-light text-primary ms-2 d-none" id="filterDropdownBtnCount">0</span>
                     </button>
-                    <ul class="dropdown-menu p-2" id="filterDropdownMenu" aria-labelledby="filterDropdownBtn" style="min-width: 18rem;">
+                    <ul class="dropdown-menu p-2" id="filterDropdownMenu" aria-labelledby="filterDropdownBtn" style="min-width: 18rem; max-height: 75vh; overflow-y: auto;">
                         <li><h6 class="dropdown-header px-2">Type</h6></li>
                         <li class="px-2 py-1">
                             <div class="form-check">
@@ -114,7 +114,7 @@
                         <li class="px-2 py-1">
                             <div class="form-check">
                                 <input class="form-check-input library-filter-option" type="radio" name="filterOwnership" value="" id="filterCheckOwnershipAll" checked>
-                                <label class="form-check-label" for="filterCheckOwnershipAll">All</label>
+                                <label class="form-check-label" for="filterCheckOwnershipAll">All tracked titles</label>
                             </div>
                             <div class="form-check">
                                 <input class="form-check-input library-filter-option" type="radio" name="filterOwnership" value="owned" id="filterCheckOwned">
@@ -122,7 +122,12 @@
                             </div>
                             <div class="form-check">
                                 <input class="form-check-input library-filter-option" type="radio" name="filterOwnership" value="missing" id="filterCheckMissing">
-                                <label class="form-check-label" for="filterCheckMissing">Missing</label>
+                                <label class="form-check-label" for="filterCheckMissing">Missing from tracked titles</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input library-filter-option" type="radio" name="filterOwnership" value="unowned" id="filterCheckUnowned">
+                                <label class="form-check-label" for="filterCheckUnowned">Not owned (TitleDB)</label>
+                                <div class="small text-muted">Browse base games you do not own in your selected region.</div>
                             </div>
                         </li>
                         <li><hr class="dropdown-divider"></li>
@@ -468,11 +473,13 @@
             options: {
                 owned: '#filterCheckOwned',
                 missing: '#filterCheckMissing',
+                unowned: '#filterCheckUnowned',
             },
             chipPrefix: 'Ownership',
             labels: {
                 owned: 'In Library',
-                missing: 'Missing',
+                missing: 'Missing from tracked titles',
+                unowned: 'Not owned (TitleDB)',
             },
         },
         updates: {
@@ -531,6 +538,7 @@
             Missing: 'missing',
             owned: 'owned',
             missing: 'missing',
+            unowned: 'unowned',
         },
         updates: {
             'Up to date': 'up_to_date',
@@ -572,6 +580,11 @@
         alertBox.text(message || '');
     }
 
+    let catalogInitial = '';
+    function browsingCatalog() {
+        return activeFilters.ownership === 'unowned';
+    }
+
     function buildTitlesQuery() {
         const params = new URLSearchParams();
         params.set('page', String(currentPage));
@@ -579,8 +592,6 @@
         params.set('lite', '1');
         params.set('local_index', '1');
         params.set('sort', currentSort);
-        const collection = $('#addonLibraryFilter').val();
-        if (collection) params.set('addon_filter', collection);
 
         const searchText = ($('#textFilter').val() || '').trim();
         if (searchText) {
@@ -589,6 +600,14 @@
         if (selectedGenre) {
             params.set('genre', selectedGenre);
         }
+        if (browsingCatalog()) {
+            params.set('owned', 'unowned');
+            params.set('sort', currentSort === 'title_desc' ? 'title_desc' : 'title_asc');
+            if (catalogInitial) params.set('initial', catalogInitial);
+            return params.toString();
+        }
+        const collection = $('#addonLibraryFilter').val();
+        if (collection) params.set('addon_filter', collection);
         if (activeFilters.type) {
             params.set('types', activeFilters.type);
         } else if (currentView === 'icon') {
@@ -643,6 +662,7 @@
                 } else {
                     totalGames = data.total || 0;
                     games = data.games || [];
+                    if (browsingCatalog()) currentPage = data.page || 1;
                 }
                 filteredGames = games;
                 availableGenres = data.genres || [];
@@ -733,6 +753,9 @@
                 </button>
             </div>
         `);
+        if (browsingCatalog()) {
+            errorCol.find('p').text('TitleDB is unavailable. Check your region settings and retry after the next TitleDB update.');
+        }
         errorCol.find('.library-retry-btn').on('click', function () {
             refreshGames();
         });
@@ -841,7 +864,20 @@
 
         const grid = document.getElementById('gameGrid');
         clearLibraryGrid();
-        if (currentView === 'card') {
+        if (!totalGames && (browsingCatalog() || activeFilters.ownership === 'missing')) {
+            grid.className = 'text-center text-muted py-5';
+            if (browsingCatalog()) {
+                grid.textContent = 'No unowned base games match this selection.';
+            } else {
+                grid.textContent = 'No missing items match your tracked titles. ';
+                const browse = document.createElement('button');
+                browse.type = 'button';
+                browse.className = 'btn btn-link p-0 align-baseline';
+                browse.textContent = 'Browse unowned base games in TitleDB';
+                browse.addEventListener('click', () => document.getElementById('filterCheckUnowned').click());
+                grid.appendChild(browse);
+            }
+        } else if (currentView === 'card') {
             grid.className = 'row g-3 g-4';
             adjustCardSizes();
             renderCardView(grid);
@@ -993,7 +1029,7 @@
         if (game?.owned !== undefined) {
             descriptors.push({
                 key: 'ownership',
-                label: game.owned ? 'In Library' : 'Missing',
+                label: game.catalog_only ? 'Not owned' : (game.owned ? 'In Library' : 'Missing'),
                 tone: game.owned ? 'success' : 'warning',
             });
         }
@@ -1670,12 +1706,12 @@
         // This prevents a blank grid when currentPage is out of range.
         if (currentPage > totalPages) {
             currentPage = totalPages;
-            refreshGames(false);
+            refreshGames(false, browsingCatalog());
             return;
         }
         if (currentPage < 1) {
             currentPage = 1;
-            refreshGames(false);
+            refreshGames(false, browsingCatalog());
             return;
         }
 
@@ -1688,7 +1724,7 @@
             e.preventDefault();
             if (currentPage > 1) {
                 currentPage--;
-                refreshGames(false);
+                refreshGames(false, browsingCatalog());
             }
         });
         paginationControls.append(prevButton);
@@ -1729,7 +1765,7 @@
                     return;
                 }
                 currentPage = pageRef;
-                refreshGames(false);
+                refreshGames(false, browsingCatalog());
             });
             paginationControls.append(pageButton);
         });
@@ -1743,7 +1779,7 @@
             e.preventDefault();
             if (currentPage < totalPages) {
                 currentPage++;
-                refreshGames(false);
+                refreshGames(false, browsingCatalog());
             }
         });
         paginationControls.append(nextButton);
@@ -1859,13 +1895,24 @@
     }
 
     function renderActiveFilters() {
+        const catalog = browsingCatalog();
+        itemsPerPage = catalog ? 100 : LIBRARY_SINGLE_PAGE_SIZE;
+        if (!catalog) catalogInitial = '';
+        $('#filterDropdownMenu .library-filter-option:not([name="filterOwnership"]), #addonLibraryFilter, .sort-option[data-sort="newest"]')
+            .prop('disabled', catalog);
+        $('#libraryHeading').text(catalog ? 'Not owned' : 'My Library');
+        $('#libraryHeading + p').text(catalog
+            ? 'Base games from your TitleDB region. Library-only filters are paused.'
+            : 'Browse, filter, and manage your titles.');
+        $('#textFilter').attr('placeholder', catalog ? 'Search unowned games...' : 'Search your library...');
         const bar = $('#activeFiltersBar');
         if (!bar.length) {
             return;
         }
 
         const chips = [];
-        if ($('#addonLibraryFilter').val()) {
+        if (catalogInitial) chips.push(`Starts with: ${catalogInitial}`);
+        if (!catalog && $('#addonLibraryFilter').val()) {
             chips.push(escapeHtml($('#addonLibraryFilter option:selected').text()));
         }
         const searchText = ($('#textFilter').val() || '').trim();
@@ -1877,6 +1924,7 @@
         }
 
         Object.entries(FILTER_GROUPS).forEach(([groupKey, group]) => {
+            if (catalog && groupKey !== 'ownership') return;
             const label = getFilterLabel(groupKey, activeFilters[groupKey]);
             if (label) {
                 chips.push(`${group.chipPrefix}: ${escapeHtml(label)}`);
@@ -2020,6 +2068,12 @@
             const button = $(this);
             button.addClass('active').attr('aria-pressed', 'true');
             setTimeout(() => button.removeClass('active').attr('aria-pressed', 'false'), 800);
+            if (browsingCatalog()) {
+                catalogInitial = catalogInitial === initial ? '' : initial;
+                renderActiveFilters();
+                recomputeFilteredGames(true);
+                return;
+            }
             if (currentSort !== 'title_asc') {
                 currentSort = 'title_asc';
                 localStorage.setItem('sortMethod', currentSort);
@@ -2105,6 +2159,7 @@
 
         // Listen to input changes in the text filter input
         $("#textFilter").on("input", function () {
+            catalogInitial = '';
             const attributeText = $(this).val();
             localStorage.setItem('searchTerm', attributeText);
             if (searchDebounceTimer) {
@@ -2450,6 +2505,18 @@
             metaContainer.append(metaWrap);
         }
         $('#detailsMeta').empty().append(metaContainer);
+
+        if (game.catalog_only) {
+            const actions = $('#detailsVersions').empty();
+            actions.append($('<p class="text-muted"></p>').text('This base game is not in your library.'));
+            if (canManageDownloads) {
+                actions.append($('<button type="button" class="btn btn-warning btn-sm manual-base-download-btn">Search base game</button>')
+                    .data('title-id', game.title_id).data('title-query', title));
+            }
+            setDetailsStatus('', 'muted');
+            window.AeroFoil?.details(game.title_id);
+            return;
+        }
 
         const versions = Array.isArray(game.version) ? game.version : [];
         const parseReleaseDateValue = (value) => {
@@ -3005,6 +3072,7 @@
                 showDetailsLoading();
                 renderGameInfoModalFromTitleDb(null, '', 'Loading game info...');
             }
+            if (initial?.catalog_only) return;
             fetchGameDetails(appId, appType)
                 .then(game => {
                     renderDetails(game);

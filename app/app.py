@@ -1107,7 +1107,10 @@ def _normalize_library_search_text(text):
     return re.sub(r"\s+", " ", value).strip()
 
 def _search_matches_normalized_text(query_normalized, field_value):
-    hay = _normalize_library_search_text(field_value)
+    return _matches_library_name(query_normalized, _normalize_library_search_text(field_value))
+
+
+def _matches_library_name(query_normalized, hay):
     if not hay:
         return False
     if query_normalized in hay:
@@ -6904,6 +6907,78 @@ def _library_filter_index(rows, sort_key, metadata):
     return index
 
 
+_base_catalog_lock = threading.Lock()
+_base_catalog_cache = {}
+
+
+def _get_base_catalog():
+    # Keep one compact catalog. Ownership and age limits are evaluated on every request.
+    with _base_catalog_lock:
+        key = (library_browse_revision, _get_titledb_aware_state_token())
+        if not addons.metadata and _base_catalog_cache.get('key') == key:
+            return _base_catalog_cache['rows']
+        with titles.titledb_session() as loaded:
+            if not loaded:
+                raise RuntimeError('TitleDB unavailable')
+            rows = []
+            for tid, info in titles.base_catalog():
+                name = str(info['name']).strip()
+                genres = tuple(_split_genres_value(info.get('category')))
+                rows.append((tid, name, _normalize_library_search_text(name), genres,
+                             _coerce_rating_value(info.get('rating'))))
+            rows.sort(key=lambda row: (row[1].lower(), row[0]))
+            if not addons.metadata:
+                _base_catalog_cache.update(key=(key[0], _get_titledb_aware_state_token()), rows=rows)
+            return rows
+
+
+def _unowned_titles_page(page, per_page, sort_key, search, genre, initial, cap, block_unrated):
+    try:
+        catalog = _get_base_catalog()
+    except Exception:
+        logger.exception('Could not read the TitleDB base game catalog')
+        return jsonify({'error': 'catalog_unavailable'}), 503
+
+    owned_ids = {
+        tid.upper() for tid, in db.session.query(Titles.title_id)
+        .join(Apps, Apps.title_id == Titles.id)
+        .filter(Apps.app_type == APP_TYPE_BASE, Apps.owned.is_(True)).distinct() if tid
+    }
+    query = _normalize_library_search_text(addons.filter_text('library.search', search)) if search else ''
+    wanted = genre.lower()
+    genres = {}
+    matches = []
+    for tid, name, normalized, categories, rating in catalog:
+        if tid in owned_ids or not _title_allowed(cap, rating, block_unrated):
+            continue
+        for category in categories:
+            genres.setdefault(category.lower(), category)
+        if wanted and not any(category.lower() == wanted for category in categories):
+            continue
+        if initial:
+            first = name[:1].upper()
+            letter = first if 'A' <= first <= 'Z' else ('#' if first.isascii() and first.isdigit() else '@')
+            if letter != initial:
+                continue
+        if query and query not in tid.lower() and not _matches_library_name(query, normalized):
+            continue
+        matches.append((tid, name, categories))
+
+    if sort_key == 'title_desc':
+        matches.reverse()
+    per_page = min(per_page, 100)
+    page = min(page, max(1, (len(matches) + per_page - 1) // per_page))
+    start = (page - 1) * per_page
+    games = [
+        {'id': tid, 'title_id': tid, 'app_id': tid, 'app_type': APP_TYPE_BASE,
+         'name': name, 'title_id_name': name, 'category': ', '.join(categories),
+         'owned': False, 'catalog_only': True}
+        for tid, name, categories in matches[start:start + per_page]
+    ]
+    return jsonify({'page': page, 'per_page': per_page, 'total': len(matches), 'games': games,
+                    'genres': sorted(genres.values(), key=str.lower), 'discovery': None})
+
+
 @app.route('/api/titles', methods=['GET'])
 @access_required('shop')
 def get_all_titles_api():
@@ -6927,6 +7002,8 @@ def get_all_titles_api():
     allowed_types = set()
     # Per-user ESRB age filter for the web browse view.
     cap, block_unrated = _user_rating_cap()
+    if owned == 'unowned':
+        return _unowned_titles_page(page, per_page, sort_key, search, genre, initial, cap, block_unrated)
 
     size_subquery = (
         db.session.query(

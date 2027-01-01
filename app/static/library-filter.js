@@ -15,7 +15,7 @@ window.libraryFilter = (() => {
         const params = new URLSearchParams(query);
         // Renew a previously complete search source once, even if typing aborts the first request.
         const expired = snapshot && !ready() && !snapshot.params.has('search');
-        const renew = allowLocal && (expired || renewing) && params.has('search') &&
+        const renew = allowLocal && params.get('owned') !== 'unowned' && (expired || renewing) && params.has('search') &&
             params.get('page') === '1' && !params.has('format') && !params.has('addon_filter') &&
             normalizeSearch(params.get('search')) !== null;
         reset();
@@ -60,7 +60,7 @@ window.libraryFilter = (() => {
     function select(query) {
         if (!ready()) return null;
         const p = new URLSearchParams(query);
-        if (p.get('page') !== '1' || p.has('addon_filter') || p.has('format')) return null;
+        if (p.get('owned') === 'unowned' || p.get('page') !== '1' || p.has('addon_filter') || p.has('format')) return null;
         // A saved filter may have narrowed the original request. Never broaden past it.
         const source = snapshot.params;
         for (const key of ['types', 'owned', 'search', 'genre', 'recognized']) {

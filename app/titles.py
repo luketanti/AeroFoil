@@ -1879,6 +1879,39 @@ def get_game_info(title_id):
         })
 
 
+def _base_catalog_rows(path):
+    conn = _open_versions_index_db(path)
+    try:
+        for tid, name, category, rating in conn.execute(
+            "SELECT title_id, name, category, rating FROM titles "
+            "WHERE length(title_id) = 16 AND title_id LIKE '%000'"
+        ):
+            if re.fullmatch(r'[0-9A-F]{16}', tid):
+                yield tid, {'name': name, 'category': category, 'rating': rating}
+    finally:
+        conn.close()
+
+
+def base_catalog():
+    """Read the selected region's base games without loading artwork or descriptions."""
+    if not _titles_index_ready:
+        raise RuntimeError('TitleDB index unavailable')
+    settings = load_settings()
+    english = {}
+    if _english_titles_index_ready and _should_prefer_english_metadata(settings):
+        english = dict(_base_catalog_rows(_english_titles_index_file))
+    token = _batch_settings.set(settings)
+    try:
+        for tid, info in _base_catalog_rows(_titles_index_file):
+            if tid in english:
+                info = _merge_preferred_title_info(info, english[tid])
+            info = _apply_manual_title_override(tid, info)
+            if info.get('name'):
+                yield tid, info
+    finally:
+        _batch_settings.reset(token)
+
+
 def search_titles(query, limit=20):
     """Search the loaded TitleDB by name or title id.
 
