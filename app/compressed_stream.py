@@ -101,7 +101,9 @@ def _ncz_layout(source, header_module):
         sections.insert(0, header_module.FakeSection(
             NCZ_HEADER_SIZE, sections[0].offset - NCZ_HEADER_SIZE,
         ))
-    size = NCZ_HEADER_SIZE + sum(section.size for section in sections)
+    # The first section may start inside the raw header (e.g. at 0xC00), so
+    # summing section sizes would count the overlapping bytes twice.
+    size = max(NCZ_HEADER_SIZE, max(section.offset + section.size for section in sections))
     return header, sections, size
 
 
@@ -231,7 +233,15 @@ def _pfs0_header(files, data_start=None, string_table_size=None):
 
 
 def _hfs0_header(files):
-    return _container_header(b'HFS0', files, 0x40, 0x28, pad_to_0x20=False)
+    # Entry offsets must account for the padding written after the header.
+    return _container_header(
+        b'HFS0',
+        files,
+        0x40,
+        0x28,
+        pad_to_0x20=False,
+        data_start=HFS0_RESERVED_HEADER_SIZE,
+    )
 
 
 def _container_header(
