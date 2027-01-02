@@ -2,7 +2,7 @@ import io
 import struct
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import zstandard
 
@@ -66,6 +66,39 @@ class _Container:
         return 0x40
 
 
+class _Partition(list):
+    def __init__(self, name, entries):
+        super().__init__(entries)
+        self._path = name
+
+
+def _ncz_with_section_inside_header(payload):
+    section = struct.pack('<QQQQ', 0xC00, 0x3400 + len(payload), 0, 0) + (b'\0' * 32)
+    return (
+        b'H' * 0x4000
+        + b'NCZSECTN'
+        + struct.pack('<Q', 1)
+        + section
+        + zstandard.ZstdCompressor().compress(payload)
+    )
+
+
+def _read_hfs0(data, offset):
+    """Resolve entries the way an installer does, from the header alone."""
+    magic, count, string_size = struct.unpack_from('<4sII', data, offset)
+    if magic != b'HFS0':
+        raise AssertionError(f'No HFS0 header at {offset:#x}')
+    names_offset = offset + 0x10 + count * 0x40
+    data_offset = names_offset + string_size
+    entries = {}
+    for index in range(count):
+        start, size, name = struct.unpack_from('<QQI', data, offset + 0x10 + index * 0x40)
+        name_start = names_offset + name
+        name_end = data.index(b'\0', name_start)
+        entries[data[name_start:name_end].decode()] = (data_offset + start, size)
+    return entries
+
+
 class CompressedStreamTests(unittest.TestCase):
     def test_streams_solid_ncz_as_raw_nca(self):
         payload = b'compressed-section' * 100
@@ -111,6 +144,45 @@ class CompressedStreamTests(unittest.TestCase):
             data = b''.join(compressed_stream._iter_nsz_range('Example.nsz', 0xF005, 0xF00A))
 
         self.assertEqual(data, b'second')
+
+    def test_ncz_size_ignores_section_bytes_inside_header(self):
+        payload = b'compressed-section' * 100
+        source = io.BytesIO(_ncz_with_section_inside_header(payload))
+        with patch('app.compressed_stream._load_nsz', side_effect=_nsz_components):
+            data = b''.join(compressed_stream.iter_decompressed_ncz(source))
+            self.assertEqual(data, b'H' * 0x4000 + payload)
+            self.assertEqual(compressed_stream.decompressed_ncz_size(source), len(data))
+
+    def test_virtual_xcz_offsets_resolve_to_entry_data(self):
+        container = _Container([])
+        container.hfs0 = [
+            _Partition('update', [
+                _Entry('first.ncz', _ncz_with_section_inside_header(b'update-data')),
+                _Entry('second.nca', b'second'),
+            ]),
+            _Partition('secure', [
+                _Entry('ticket.tik', b'ticket'),
+                _Entry('content.ncz', _ncz(b'secure-data')),
+            ]),
+        ]
+        with patch('app.compressed_stream._open', return_value=container), \
+                patch('app.compressed_stream._load_nsz', side_effect=_nsz_components), \
+                patch('builtins.open', mock_open(read_data=b'P' * 0xF000)):
+            data = b''.join(compressed_stream._iter_xcz('Example.xcz'))
+            size = compressed_stream._xcz_size('Example.xcz')
+
+        self.assertEqual(len(data), size)
+        root = _read_hfs0(data, 0xF000)
+        contents = {}
+        for partition in ('update', 'secure'):
+            for name, (start, length) in _read_hfs0(data, root[partition][0]).items():
+                contents[name] = data[start:start + length]
+        self.assertEqual(contents, {
+            'first.nca': b'H' * 0x4000 + b'update-data',
+            'second.nca': b'second',
+            'ticket.tik': b'ticket',
+            'content.nca': b'H' * 0x4000 + b'secure-data',
+        })
 
     def test_virtual_names_match_uncompressed_formats(self):
         self.assertEqual(compressed_stream.virtual_filename('Example.nsz'), 'Example.nsp')
