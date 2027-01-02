@@ -148,6 +148,8 @@ DEFAULT_SETTINGS = {
             "min_seeders": 2,
             "remove_completed_torrents_on_finish": True,
             "use_hardlinks_when_seeding": False,
+            "wait_for_unpackerr": False,
+            "unpackerr_timeout_minutes": 60,
         },
         "usenet_client": {
             "type": "sabnzbd",

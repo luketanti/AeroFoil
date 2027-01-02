@@ -361,6 +361,16 @@ def _normalize_download_settings(downloads):
         raw_torrent_client.get('use_hardlinks_when_seeding'),
         default=(defaults.get('torrent_client', {}) or {}).get('use_hardlinks_when_seeding', False),
     )
+    merged['torrent_client']['wait_for_unpackerr'] = _coerce_bool(
+        raw_torrent_client.get('wait_for_unpackerr'),
+        default=(defaults.get('torrent_client', {}) or {}).get('wait_for_unpackerr', False),
+    )
+    merged['torrent_client']['unpackerr_timeout_minutes'] = _coerce_int(
+        raw_torrent_client.get('unpackerr_timeout_minutes'),
+        default=(defaults.get('torrent_client', {}) or {}).get('unpackerr_timeout_minutes', 60),
+        minimum=1,
+        maximum=10080,
+    )
     raw_usenet_client = dict(raw_downloads.get('usenet_client') or {})
     merged['usenet_client'] = _normalize_download_client_config(
         raw_usenet_client,

@@ -1357,6 +1357,15 @@
                             <label class="form-check-label" for="torrentClientHardlinksWhenSeedingCheck">Use hardlinks instead of copying when seeding</label>
                             <div class="form-text">Requires the torrent download and library paths to be on the same share or volume. AeroFoil copies files automatically when a hardlink is unavailable.</div>
                         </div>
+                        <div class="form-check form-switch mb-3">
+                            <input class="form-check-input" type="checkbox" id="torrentClientWaitForUnpackerrCheck">
+                            <label class="form-check-label" for="torrentClientWaitForUnpackerrCheck">Wait for Unpackerr to extract archives</label>
+                            <div class="form-text">When a finished torrent only contains archives (rar, zip, 7z), AeroFoil waits for Unpackerr to extract them instead of marking the download as stuck. Configure Unpackerr to watch the torrent download path as a folder.</div>
+                        </div>
+                        <div class="mb-3" id="torrentClientUnpackerrFields">
+                            <label for="torrentClientUnpackerrTimeoutInput" class="form-label">Unpackerr wait timeout (minutes)</label>
+                            <input type="number" min="1" class="form-control" id="torrentClientUnpackerrTimeoutInput">
+                        </div>
                         <div class="d-flex align-items-center gap-3">
                             <button type="button" id="testTorrentClientBtn" class="btn btn-outline-secondary"
                                 onClick='testTorrentClientSettings()'>Test torrent client</button>
@@ -3349,7 +3358,9 @@
                 download_path: getInputVal("torrentClientPathInput"),
                 min_seeders: parseInt(getInputVal("torrentClientMinSeedersInput"), 10),
                 remove_completed_torrents_on_finish: getCheckboxStatus("torrentClientRemoveOnFinishCheck"),
-                use_hardlinks_when_seeding: getCheckboxStatus("torrentClientHardlinksWhenSeedingCheck")
+                use_hardlinks_when_seeding: getCheckboxStatus("torrentClientHardlinksWhenSeedingCheck"),
+                wait_for_unpackerr: getCheckboxStatus("torrentClientWaitForUnpackerrCheck"),
+                unpackerr_timeout_minutes: parseInt(getInputVal("torrentClientUnpackerrTimeoutInput"), 10)
             },
             usenet_client: {
                 type: getInputVal("usenetClientTypeSelect"),
@@ -3799,6 +3810,8 @@
             setInputVal("torrentClientMinSeedersInput", torrentSettings['min_seeders'] ?? 2);
             $("#torrentClientRemoveOnFinishCheck").prop("checked", torrentSettings['remove_completed_torrents_on_finish'] !== false);
             $("#torrentClientHardlinksWhenSeedingCheck").prop("checked", !!torrentSettings['use_hardlinks_when_seeding']);
+            $("#torrentClientWaitForUnpackerrCheck").prop("checked", !!torrentSettings['wait_for_unpackerr']);
+            setInputVal("torrentClientUnpackerrTimeoutInput", torrentSettings['unpackerr_timeout_minutes'] ?? 60);
             usenetSettings = downloadsSettings['usenet_client'] || {};
             setInputVal("usenetClientUrlInput", usenetSettings['url'] || '');
             setInputVal("usenetClientUserInput", usenetSettings['username'] || '');
